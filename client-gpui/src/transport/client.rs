@@ -1817,6 +1817,11 @@ impl HostSessionClient {
         self.active_session_id.load(Ordering::SeqCst) == id
     }
 
+    /// The live desktop session, or 0 when none is open.
+    pub fn current_session_id(&self) -> u64 {
+        self.active_session_id.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn clipboard_still_holds(&self, id: u64, arrived: Arrived) -> bool {
         self.active.lock().as_ref().is_some_and(|handle| {
             self.is_current_session(id) && handle.outbound.lock().still_holds(arrived)

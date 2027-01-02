@@ -116,18 +116,15 @@ fn in_path(name: &str) -> bool {
 
 #[cfg(target_os = "windows")]
 impl PowerExecutor for SystemPower {
-    fn preflight(&self, action: PowerAction) -> Result<(), PowerFailure> {
-        match action {
-            // Suspend needs no privilege; shutdown needs SeShutdownPrivilege.
-            PowerAction::Sleep => Ok(()),
-            PowerAction::Shutdown => enable_shutdown_privilege().map_err(|()| {
-                PowerFailure::PermissionDenied
-            }),
-        }
+    fn preflight(&self, _action: PowerAction) -> Result<(), PowerFailure> {
+        // Probe the shutdown privilege for both actions so a permission
+        // problem is reported before the Host acknowledges the request.
+        with_shutdown_privilege(|| Ok(()))
     }
 
     fn execute(&self, action: PowerAction) -> Result<(), PowerFailure> {
         use windows_sys::Win32::{
+            Foundation::ERROR_PRIVILEGE_NOT_HELD,
             Foundation::GetLastError,
             System::{
                 Power::SetSuspendState,
@@ -135,16 +132,15 @@ impl PowerExecutor for SystemPower {
             },
         };
         match action {
-            PowerAction::Shutdown => {
-                let _ = enable_shutdown_privilege();
+            PowerAction::Shutdown => with_shutdown_privilege(|| {
                 if unsafe { ExitWindowsEx(EWX_SHUTDOWN | EWX_FORCEIFHUNG, 0) } != 0 {
                     Ok(())
-                } else if unsafe { GetLastError() } == 1314 {
+                } else if unsafe { GetLastError() } == ERROR_PRIVILEGE_NOT_HELD {
                     Err(PowerFailure::PermissionDenied)
                 } else {
                     Err(PowerFailure::Failed)
                 }
-            }
+            }),
             // Suspend to RAM, following the system's own sleep settings.
             PowerAction::Sleep => {
                 if unsafe { SetSuspendState(0, 1, 0) } != 0 {
@@ -157,10 +153,14 @@ impl PowerExecutor for SystemPower {
     }
 }
 
+/// Runs `run` with `SeShutdownPrivilege` enabled, then restores the
+/// token's previous privilege state and closes the token handle on every
+/// exit. `ERROR_NOT_ALL_ASSIGNED` means the token cannot hold the
+/// privilege at all, which is a permission refusal, not a transient error.
 #[cfg(target_os = "windows")]
-fn enable_shutdown_privilege() -> Result<(), ()> {
+fn with_shutdown_privilege<T>(run: impl FnOnce() -> Result<T, PowerFailure>) -> Result<T, PowerFailure> {
     use windows_sys::Win32::{
-        Foundation::{GetLastError, HANDLE, LUID},
+        Foundation::{CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID},
         Security::{
             AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
             SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -169,40 +169,49 @@ fn enable_shutdown_privilege() -> Result<(), ()> {
     };
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        ) == 0
-        {
-            return Err(());
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
+            return Err(PowerFailure::PermissionDenied);
         }
-        let mut luid = LUID { LowPart: 0, HighPart: 0 };
-        if LookupPrivilegeValueW(std::ptr::null(), SE_SHUTDOWN_NAME, &mut luid) == 0 {
-            return Err(());
-        }
-        let privileges = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: luid,
-                Attributes: SE_PRIVILEGE_ENABLED,
-            }],
-        };
-        let mut previous: TOKEN_PRIVILEGES = std::mem::zeroed();
-        let mut previous_len: u32 = std::mem::size_of::<TOKEN_PRIVILEGES>() as u32;
-        let ok = AdjustTokenPrivileges(
-            token,
-            0,
-            &privileges,
-            previous_len,
-            &mut previous,
-            &mut previous_len,
-        );
-        if ok == 0 || GetLastError() == 1308 {
-            // ERROR_NOT_ALL_ASSIGNED: the token cannot hold the privilege.
-            return Err(());
-        }
-        Ok(())
+        let result = (|| {
+            let mut luid = LUID { LowPart: 0, HighPart: 0 };
+            if LookupPrivilegeValueW(std::ptr::null(), SE_SHUTDOWN_NAME, &mut luid) == 0 {
+                return Err(PowerFailure::PermissionDenied);
+            }
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            let mut previous: TOKEN_PRIVILEGES = std::mem::zeroed();
+            let mut previous_len: u32 = std::mem::size_of::<TOKEN_PRIVILEGES>() as u32;
+            let enabled = AdjustTokenPrivileges(
+                token,
+                0,
+                &privileges,
+                previous_len,
+                &mut previous,
+                &mut previous_len,
+            );
+            if enabled == 0 || GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+                return Err(PowerFailure::PermissionDenied);
+            }
+            let outcome = run();
+            // Restore the token's previous privilege state on every exit.
+            let mut restore_len: u32 = std::mem::size_of::<TOKEN_PRIVILEGES>() as u32;
+            let _ = AdjustTokenPrivileges(
+                token,
+                0,
+                &previous,
+                restore_len,
+                std::ptr::null_mut(),
+                &mut restore_len,
+            );
+            outcome
+        })();
+        let _ = CloseHandle(token);
+        result
     }
 }
 
@@ -302,13 +311,18 @@ fn hardware_evidence(interface: &Interface) -> bool {
 /// The Host's physical interfaces, for wake-on-LAN. Best effort: an empty
 /// list simply means the client cannot wake this Host yet.
 pub fn physical_interfaces() -> Vec<PhysicalInterface> {
-    select_physical(&netdev::get_interfaces())
+    select_physical(&netdev::get_interfaces(), &hardware_evidence)
 }
 
 /// Keep only interfaces a wake packet could reach: up, not loopback,
 /// point-to-point or tunnel-like, with a usable MAC and a plausible
-/// hardware-backed name. Wired and wireless are both kept.
-pub fn select_physical(interfaces: &[Interface]) -> Vec<PhysicalInterface> {
+/// hardware-backed name. Wired and wireless are both kept. `evidence`
+/// confirms the adapter is backed by hardware; production checks `/sys`
+/// on Linux, tests supply their own.
+pub fn select_physical(
+    interfaces: &[Interface],
+    evidence: &dyn Fn(&Interface) -> bool,
+) -> Vec<PhysicalInterface> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut selected: Vec<PhysicalInterface> = interfaces
         .iter()
@@ -326,7 +340,7 @@ pub fn select_physical(interfaces: &[Interface]) -> Vec<PhysicalInterface> {
                         | InterfaceType::FastEthernetT
                         | InterfaceType::Unknown
                 )
-                && hardware_evidence(i)
+                && evidence(i)
         })
         .filter_map(|i| {
             let mac = i.mac_addr.as_ref()?;
@@ -461,6 +475,11 @@ mod tests {
         }
     }
 
+    /// Tests confirm hardware themselves; production checks `/sys` on Linux.
+    fn select(interfaces: &[Interface]) -> Vec<PhysicalInterface> {
+        select_physical(interfaces, &|_| true)
+    }
+
     fn iface(name: &str, if_type: InterfaceType, mac: Option<&str>) -> Interface {
         let mut i = Interface::dummy();
         i.name = name.into();
@@ -479,7 +498,7 @@ mod tests {
             iface("zzwlan0", InterfaceType::Wireless80211, Some("aa:bb:cc:dd:ee:02")),
             iface("zzlo", InterfaceType::Loopback, Some("00:00:00:00:00:00")),
         ];
-        let selected = select_physical(&interfaces);
+        let selected = select(&interfaces);
         assert_eq!(selected.len(), 2);
         assert_eq!(selected[0].kind, PhysicalInterfaceKind::Ethernet);
         assert_eq!(selected[1].kind, PhysicalInterfaceKind::Wireless);
@@ -497,13 +516,7 @@ mod tests {
             iface("en2", InterfaceType::Ethernet, Some("ff:ff:ff:ff:ff:ff")),
             iface("en3", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:13")),
         ];
-        // Synthetic names have no /sys evidence on Linux, so the safe
-        // direction there is to drop them all.
-        if cfg!(target_os = "linux") {
-            assert!(select_physical(&interfaces).is_empty());
-            return;
-        }
-        let selected = select_physical(&interfaces);
+        let selected = select(&interfaces);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].mac_address, "aa:bb:cc:dd:ee:13");
     }
@@ -514,7 +527,7 @@ mod tests {
             iface("zzeth0", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:20")),
             iface("zzeth1", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:20")),
         ];
-        assert_eq!(select_physical(&interfaces).len(), 1);
+        assert_eq!(select(&interfaces).len(), 1);
     }
 
     #[test]
@@ -525,6 +538,11 @@ mod tests {
         assert_eq!(fake.calls.lock().unwrap().as_slice(), &[PowerAction::Shutdown, PowerAction::Sleep]);
         *fake.preflight_failure.lock().unwrap() = Some(PowerFailure::PermissionDenied);
         assert_eq!(fake.preflight(PowerAction::Shutdown), Err(PowerFailure::PermissionDenied));
+        // The privilege probe covers sleep as well as shutdown.
+        assert_eq!(fake.preflight(PowerAction::Sleep), Err(PowerFailure::PermissionDenied));
+        *fake.execute_failure.lock().unwrap() = Some(PowerFailure::Failed);
+        assert_eq!(fake.execute(PowerAction::Shutdown), Err(PowerFailure::Failed));
+        assert_eq!(fake.execute(PowerAction::Sleep), Err(PowerFailure::Failed));
     }
 
     #[test]

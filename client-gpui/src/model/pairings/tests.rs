@@ -656,3 +656,42 @@ fn wake_interfaces_are_recorded_backfilled_and_replaced() {
     files.end();
     assert_eq!(files.other().load().hosts.len(), 1);
 }
+
+#[test]
+fn an_empty_refresh_clears_stale_wake_interfaces() {
+    use deskpane_protocol::{PhysicalInterface, PhysicalInterfaceKind};
+    let wired = PhysicalInterface {
+        name: "Ethernet".into(),
+        mac_address: "aa:bb:cc:dd:ee:01".into(),
+        kind: PhysicalInterfaceKind::Ethernet,
+    };
+    let mut record = host("a", "1");
+    record.wake_interfaces = vec![wired];
+    let files = Files::new(&[record]);
+    let pairings = &files.pairings;
+    // The Host reports no physical interfaces any more.
+    assert!(pairings.set_wake_interfaces("a", &[]));
+    pairings.wait_idle();
+    assert!(pairings.shown().hosts[0].wake_interfaces.is_empty());
+    files.end();
+    assert!(files.other().load().hosts[0].wake_interfaces.is_empty());
+    assert!(files.json()["hosts"][0].get("wakeInterfaces").is_none());
+}
+
+#[test]
+fn re_pairing_with_no_interfaces_clears_the_old_record() {
+    use deskpane_protocol::{PhysicalInterface, PhysicalInterfaceKind};
+    let wired = PhysicalInterface {
+        name: "Ethernet".into(),
+        mac_address: "aa:bb:cc:dd:ee:01".into(),
+        kind: PhysicalInterfaceKind::Ethernet,
+    };
+    let mut old = host("a", "1");
+    old.wake_interfaces = vec![wired];
+    let files = Files::new(&[old]);
+    let pairings = &files.pairings;
+    // Paired again, this time the Host reported no interfaces.
+    pairings.pair(host("a", "2"), None, 0);
+    files.end();
+    assert!(files.other().load().hosts[0].wake_interfaces.is_empty());
+}

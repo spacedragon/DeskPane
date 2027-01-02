@@ -10,6 +10,7 @@ mod paste_tests;
 mod pairings;
 mod online_preview;
 mod power;
+use power::PendingPowerOffs;
 mod preview;
 mod virtual_display_log;
 pub(in crate::ui) mod visits;
@@ -358,9 +359,10 @@ pub struct AppController {
     /// Last negotiated `power` capability, by Host ID. Absent until a
     /// connection has reported it, which is what keeps old Hosts hidden.
     pub power_capable_by_host: std::collections::HashMap<String, bool>,
-    /// Hosts a power action was accepted for, by Host ID. The disconnect
-    /// that follows is expected, not a link failure to retry.
-    powering_off: std::collections::HashMap<String, deskpane_protocol::PowerAction>,
+    /// Accepted power requests whose disconnect has not been seen yet,
+    /// bound to a pairing and connection generation and expiring. See
+    /// `controller/power.rs`.
+    pending_power_off: PendingPowerOffs,
     pub network_video_codec: Option<VideoCodec>,
     pub network_video_encoder: Option<String>,
     pub network_video_chroma: Option<VideoChroma>,
@@ -800,7 +802,7 @@ impl AppController {
             host_supports_video_stream: false,
             host_supports_audio_stream: false,
             power_capable_by_host: Default::default(),
-            powering_off: Default::default(),
+            pending_power_off: Default::default(),
             network_video_codec: None,
             network_video_encoder: None,
             network_video_chroma: None,
@@ -2311,6 +2313,7 @@ impl AppController {
     }
 
     fn on_periodic_tick(&mut self, ticks: u64) {
+        self.pending_power_off.expire(Instant::now());
         if self.network_video_active() {
             self.sync_cursor_visibility();
             if let Some(ack) = self.stream.receipt() {
@@ -2666,6 +2669,8 @@ impl AppController {
                     return;
                 }
                 self.host_routes(routes);
+                // A new session supersedes any earlier power expectation.
+                self.pending_power_off.clear_for(&host_id);
                 self.power_capable_by_host.insert(host_id.clone(), welcome.capabilities.power);
                 if let Some(interfaces) = &welcome.physical_interfaces {
                     // Refresh on every connection: a Host may have gained
@@ -3290,13 +3295,18 @@ impl AppController {
             }
             HostClientEvent::Refused { session_id, why } => self.refused(session_id, why),
             HostClientEvent::CodeFinished(id, result, saved) => self.code_finished(id, result, saved, cx),
-            HostClientEvent::Disconnected { mut reason, .. } => {
+            HostClientEvent::Disconnected { mut reason, session_id, .. } => {
                 let explain = self.explain_end(&mut reason);
                 // A power action we sent and the Host accepted explains
-                // this disconnect: do not retry it as a link failure.
+                // this disconnect: do not retry it as a link failure. The
+                // expectation is bound to this pairing and session, and
+                // expires, so a later genuine drop still reconnects.
                 let session_host_id = self.session_host_id().map(str::to_owned);
-                let expected_power_off = session_host_id
-                    .and_then(|id| self.powering_off.remove(&id).map(|action| (id, action)));
+                let expected_power_off = session_host_id.as_deref().and_then(|host_id| {
+                    let fingerprint = self.host(host_id).map(|h| h.cert_fingerprint.clone())?;
+                    self.pending_power_off.take_if_expected(host_id, &fingerprint, session_id, Instant::now())
+                        .map(|action| (host_id.to_owned(), action))
+                });
                 if let Some((host_id, action)) = &expected_power_off {
                     self.manual_disconnect = true;
                     let name = self.host(host_id).map_or_else(|| host_id.clone(), |h| h.host_name.clone());

@@ -2244,10 +2244,11 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
         host_name,
         auth_token: Some(token),
         reason: None,
+        // Always send the list (possibly empty) on approval: an empty
+        // list is authoritative and clears stale wake records.
         physical_interfaces: tokio::task::spawn_blocking(crate::power::physical_interfaces)
             .await
-            .ok()
-            .filter(|list| !list.is_empty()),
+            .ok(),
     }));
     // The transaction outlives the request to roll back an undelivered grant.
     let (ready, handoff) = tokio::sync::oneshot::channel();
@@ -3227,13 +3228,11 @@ async fn handle_control_session<S>(
         power: access == Access::App && hello.capabilities.power && crate::power::SystemPower::supported(),
         local_synced_cursor,
     };
-    // Enumerate off the async worker: interface discovery can take
-    // tens of milliseconds and must not stall other sessions.
+    // Always send the list (possibly empty) when the client asked for
+    // power: an empty list is authoritative, unlike an omitted field
+    // from an older Host, and clears stale wake records.
     let physical_interfaces = if access == Access::App && hello.capabilities.power {
-        tokio::task::spawn_blocking(crate::power::physical_interfaces)
-            .await
-            .ok()
-            .filter(|list| !list.is_empty())
+        tokio::task::spawn_blocking(crate::power::physical_interfaces).await.ok()
     } else {
         None
     };

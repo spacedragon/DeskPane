@@ -110,6 +110,12 @@ impl Change {
                 // The new token may belong to another name, or to the general one
                 // of this app. Then the record has no such key.
                 host.remove("clientId");
+                // An empty wake list is authoritative (the Host reported no
+                // physical interfaces), unlike a missing key, so drop any
+                // stale entry instead of keeping it through the merge.
+                if record.wake_interfaces.is_empty() {
+                    host.remove("wakeInterfaces");
+                }
                 if *settings {
                     // Without a choice of a screen the record has no such key.
                     host.remove("selectedDisplayId");
@@ -135,7 +141,11 @@ impl Change {
             }
             Self::WakeInterfaces { host_id, grants, interfaces } => {
                 let index = granted(&saved, host_id, grants)?;
-                hosts[index]["wakeInterfaces"] = serde_json::to_value(interfaces)?;
+                if interfaces.is_empty() {
+                    hosts[index].as_object_mut().expect("pairing object").remove("wakeInterfaces");
+                } else {
+                    hosts[index]["wakeInterfaces"] = serde_json::to_value(interfaces)?;
+                }
             }
             Self::Routes(routes) => {
                 let index = position(&saved, routes.host_id())?.ok_or_else(missing)?;
@@ -326,7 +336,7 @@ impl Pairings {
             return false;
         }
         let current = self.shown().hosts.iter().find(|h| h.host_id == host_id).map(|h| h.wake_interfaces.clone());
-        if current.as_deref() == Some(interfaces) {
+        if current.as_deref() == Some(interfaces) || (interfaces.is_empty() && current.is_none()) {
             return false;
         }
         let grants = self.grants(host_id);
