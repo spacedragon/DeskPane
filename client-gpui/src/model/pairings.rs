@@ -47,6 +47,14 @@ pub enum Change {
     Display { host_id: String, grants: Vec<Grant>, display_id: String },
     /// The computer name of a Host that was saved without one.
     Name { host: PairedHostRecord, name: String },
+    /// The physical network interfaces a Host reported on a connection,
+    /// replacing whatever was recorded at pairing (or nothing, for older
+    /// pairings).
+    WakeInterfaces {
+        host_id: String,
+        grants: Vec<Grant>,
+        interfaces: Vec<deskpane_protocol::PhysicalInterface>,
+    },
     Routes(Box<RouteRefresh>),
 }
 
@@ -124,6 +132,10 @@ impl Change {
             Self::Name { host, name } => {
                 let index = granted(&saved, &host.host_id, &[Grant::of(host)])?;
                 hosts[index]["hostName"] = name.trim().into();
+            }
+            Self::WakeInterfaces { host_id, grants, interfaces } => {
+                let index = granted(&saved, host_id, grants)?;
+                hosts[index]["wakeInterfaces"] = serde_json::to_value(interfaces)?;
             }
             Self::Routes(routes) => {
                 let index = position(&saved, routes.host_id())?.ok_or_else(missing)?;
@@ -303,6 +315,27 @@ impl Pairings {
     pub fn set_display(self: &Arc<Self>, host_id: &str, display_id: String) {
         let grants = self.grants(host_id);
         self.change(Change::Display { host_id: host_id.to_owned(), grants, display_id });
+    }
+
+    /// Records the physical interfaces a Host just reported, if they differ
+    /// from what is saved. Returns whether a change was queued. A Host the
+    /// Pairings store does not know (for example a test's in-memory list)
+    /// is left alone, since the write would fail anyway.
+    pub fn set_wake_interfaces(self: &Arc<Self>, host_id: &str, interfaces: &[deskpane_protocol::PhysicalInterface]) -> bool {
+        if !self.shown().hosts.iter().chain(self.newest().hosts.iter()).any(|h| h.host_id == host_id) {
+            return false;
+        }
+        let current = self.shown().hosts.iter().find(|h| h.host_id == host_id).map(|h| h.wake_interfaces.clone());
+        if current.as_deref() == Some(interfaces) {
+            return false;
+        }
+        let grants = self.grants(host_id);
+        self.change(Change::WakeInterfaces {
+            host_id: host_id.to_owned(),
+            grants,
+            interfaces: interfaces.to_vec(),
+        });
+        true
     }
 
     pub fn change(self: &Arc<Self>, change: Change) {

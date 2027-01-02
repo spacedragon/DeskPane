@@ -41,6 +41,11 @@ pub struct PairedHostRecord {
     /// The Host derived it from the device key. Others use `clientId` below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Physical network interfaces of the Host, recorded at pairing and
+    /// refreshed on every connection, for wake-on-LAN. Absent for devices
+    /// paired before this was recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_interfaces: Vec<deskpane_protocol::PhysicalInterface>,
 }
 
 impl PairedHostRecord {
@@ -523,6 +528,7 @@ mod pairing_races {
                     clipboard_enabled: false,
                     selected_display_id: None,
                     client_id: None,
+                    wake_interfaces: Vec::new(),
                 };
                 snapshot = store.upsert_host(host, &snapshot).unwrap();
             }
@@ -613,6 +619,7 @@ fn unpair_rejects_missing_replaced_and_ambiguous_pairings() {
         clipboard_enabled: false,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
     };
     let original = store.upsert_host(host.clone(), &store.load()).unwrap();
     #[cfg(unix)]
@@ -1045,6 +1052,7 @@ fn unpairing_forgets_every_setting_of_that_device_only() {
         host_id: "gone".into(), host_name: "Test".into(), address: "192.0.2.1".into(), port: 1,
         cert_fingerprint: String::new(), auth_token: "fixture".into(),
         clipboard_enabled: true, selected_display_id: None, client_id: None,
+        wake_interfaces: Vec::new(),
     };
     prefs.initialize_profiles(&[host], Default::default());
     assert_eq!(prefs.profile(Some("gone")).stats_mode(), StatsMode::Off);
@@ -1846,6 +1854,7 @@ fn a_temporary_visit_is_never_written() {
         clipboard_enabled: false,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
     };
     let pairs = PairingStore::new(dir.path().join("client_hosts.json"));
     assert!(pairs.upsert_host(host, &pairs.load()).is_err());

@@ -84,6 +84,7 @@ async fn exercise() {
         clipboard_enabled: true,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
     };
     let (client, events) = HostSessionClient::new(Arc::new(IrohTransport::new(key)));
     let connect = async || {

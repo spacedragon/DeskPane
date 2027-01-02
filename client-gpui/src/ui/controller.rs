@@ -9,6 +9,7 @@ mod images;
 mod paste_tests;
 mod pairings;
 mod online_preview;
+mod power;
 mod preview;
 mod virtual_display_log;
 pub(in crate::ui) mod visits;
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_channel::{Receiver, Sender};
 use deskpane_protocol::{
     AUDIO_CHANNELS, AUDIO_FRAME_DURATION_MS, AUDIO_SAMPLE_RATE_HZ, AppScene, AudioCodec,
-    AudioStreamState, BROADCAST_STREAM_ID, CaptureTarget, ClipboardUpdate, DisplayInfo, MessageBody, RequestIdr,
+    AudioStreamState, BROADCAST_STREAM_ID, CaptureTarget, ClipboardUpdate, DisplayInfo, MessageBody, PowerAction, RequestIdr,
     Scene, SelectDisplay, StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, VideoChroma, VideoCodec,
     VideoPolicy, VideoStreamState, WireMessage,
 };
@@ -354,6 +355,12 @@ pub struct AppController {
     // Network video & audio stream state (stream_id = 0 for video; a new ID for every audio start)
     pub host_supports_video_stream: bool,
     pub host_supports_audio_stream: bool,
+    /// Last negotiated `power` capability, by Host ID. Absent until a
+    /// connection has reported it, which is what keeps old Hosts hidden.
+    pub power_capable_by_host: std::collections::HashMap<String, bool>,
+    /// Hosts a power action was accepted for, by Host ID. The disconnect
+    /// that follows is expected, not a link failure to retry.
+    powering_off: std::collections::HashMap<String, deskpane_protocol::PowerAction>,
     pub network_video_codec: Option<VideoCodec>,
     pub network_video_encoder: Option<String>,
     pub network_video_chroma: Option<VideoChroma>,
@@ -792,6 +799,8 @@ impl AppController {
             render_fps_frames: 0,
             host_supports_video_stream: false,
             host_supports_audio_stream: false,
+            power_capable_by_host: Default::default(),
+            powering_off: Default::default(),
             network_video_codec: None,
             network_video_encoder: None,
             network_video_chroma: None,
@@ -2657,6 +2666,14 @@ impl AppController {
                     return;
                 }
                 self.host_routes(routes);
+                self.power_capable_by_host.insert(host_id.clone(), welcome.capabilities.power);
+                if let Some(interfaces) = &welcome.physical_interfaces {
+                    // Refresh on every connection: a Host may have gained
+                    // or lost a network interface since pairing. The change
+                    // counts in the Pairings view at once and is saved by
+                    // its writer; `change_written` then refreshes the list.
+                    self.pairings.set_wake_interfaces(&host_id, interfaces);
+                }
                 let host = self.store_data.hosts.iter().find(|host| host.host_id == host_id);
                 if let Some(name) = host.and_then(|host| missing_name(host, &welcome.host_name)) {
                     self.change_pairings(name);
@@ -3275,6 +3292,20 @@ impl AppController {
             HostClientEvent::CodeFinished(id, result, saved) => self.code_finished(id, result, saved, cx),
             HostClientEvent::Disconnected { mut reason, .. } => {
                 let explain = self.explain_end(&mut reason);
+                // A power action we sent and the Host accepted explains
+                // this disconnect: do not retry it as a link failure.
+                let session_host_id = self.session_host_id().map(str::to_owned);
+                let expected_power_off = session_host_id
+                    .and_then(|id| self.powering_off.remove(&id).map(|action| (id, action)));
+                if let Some((host_id, action)) = &expected_power_off {
+                    self.manual_disconnect = true;
+                    let name = self.host(host_id).map_or_else(|| host_id.clone(), |h| h.host_name.clone());
+                    let message = match action {
+                        PowerAction::Shutdown => tr::power_shutting_down(name),
+                        PowerAction::Sleep => tr::power_sleeping(name),
+                    };
+                    self.push_notice(NoticeLevel::Info, message);
+                }
                 self.host_update.disconnected();
                 self.preview.clear();
                 self.app_scene = None;
@@ -3437,6 +3468,7 @@ impl AppController {
             clipboard_enabled: true,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: outcome.physical_interfaces.unwrap_or_default(),
         };
         self.save_pairing(record, None);
     }
@@ -5845,6 +5877,7 @@ mod tests {
             auth_token: "tok".into(),
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
             clipboard_enabled: false,
         };
         data = store.upsert_host(make("h1", deskpane_host::config::UNNAMED), &data).unwrap();

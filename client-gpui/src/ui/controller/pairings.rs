@@ -34,7 +34,7 @@ impl AppController {
         })
     }
 
-    fn sync_pairing_records(&mut self) {
+    pub(super) fn sync_pairing_records(&mut self) {
         self.store_data = self.pairings.shown();
         self.mcp.sync_paired_hosts(&self.store_data);
         self.previews.reconcile(&self.store_data.hosts, &self.store_data.client_id);
@@ -86,7 +86,7 @@ impl AppController {
                 self.show_pairings();
                 self.sync_selected_host_standby_prefs();
             }
-            Change::Name { .. } | Change::Routes(_) => self.show_pairings(),
+            Change::Name { .. } | Change::Routes(_) | Change::WakeInterfaces { .. } => self.show_pairings(),
         }
     }
 

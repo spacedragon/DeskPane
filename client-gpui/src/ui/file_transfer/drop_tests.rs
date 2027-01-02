@@ -86,6 +86,7 @@ impl Host {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
         };
         Self {
             tokio: Some(tokio),

@@ -80,6 +80,7 @@ fn sample_host(
         clipboard_enabled: false,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
     };
     let apps = Arc::new(MockRemoteAppBackend::with_sample_apps());
     let mut host = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
@@ -208,6 +209,7 @@ async fn replacement_pairing_loads_before_the_previous_catalog_reply() {
         clipboard_enabled: false,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
     };
     let new = PairedHostRecord {
         auth_token: "new".into(),
@@ -318,6 +320,7 @@ async fn respond(mut peer: tokio::io::DuplexStream, token: &str) {
         terminal: None,
         file_transfer: None,
         remote_app: None,
+        physical_interfaces: None,
         app_catalog: Some(Box::new(AppCatalogWelcome {
             session_id: token.into(),
             apps: vec![deskpane_protocol::RemoteAppEntry {
@@ -421,6 +424,7 @@ fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
         clipboard_enabled: false,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
     };
     let new = PairedHostRecord {
         auth_token: "new".into(),

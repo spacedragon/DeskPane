@@ -212,6 +212,7 @@ mod tests {
             auth_token: "fixture".into(),
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
             clipboard_enabled: false,
         };
         let fresh = |id| {

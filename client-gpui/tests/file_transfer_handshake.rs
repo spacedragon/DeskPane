@@ -57,6 +57,7 @@ async fn rejection(reply: Option<ErrorMessage>) -> (Option<ErrorCode>, String, b
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
         },
         "test".into(),
         "Test".into(),

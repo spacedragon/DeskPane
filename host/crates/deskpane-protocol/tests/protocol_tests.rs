@@ -728,6 +728,68 @@ fn hello_and_welcome_from_before_terminals_still_decode() {
 }
 
 #[test]
+fn power_session_and_physical_interfaces_are_optional_and_roundtrip() {
+    use deskpane_protocol::{
+        Capabilities, Hello, PairResponse, PhysicalInterface, PhysicalInterfaceKind, PowerAction,
+        PowerResult, SessionRequest, Welcome,
+    };
+    let interfaces = vec![PhysicalInterface {
+        name: "Ethernet".into(),
+        mac_address: "aa:bb:cc:dd:ee:ff".into(),
+        kind: PhysicalInterfaceKind::Ethernet,
+    }];
+    let hello = Hello {
+        client_id: "c".into(),
+        client_name: "Client".into(),
+        auth_token: "t".into(),
+        capabilities: Capabilities { power: true, ..Default::default() },
+        session: Some(SessionRequest::Power { action: PowerAction::Shutdown }),
+    };
+    let framed = encode_frame(&WireMessage::v1(MessageBody::Hello(hello.clone()))).unwrap();
+    let decoded = decode_frame(&framed).unwrap();
+    assert_eq!(decoded, WireMessage::v1(MessageBody::Hello(hello.clone())));
+    assert_eq!(serde_json::to_value(&hello.session).unwrap()["kind"], "power");
+    assert_eq!(serde_json::to_value(&hello.session).unwrap()["action"], "shutdown");
+    assert!(serde_json::to_string(&Capabilities::default()).unwrap().contains("\"power\":false") == false);
+    let result = WireMessage::v1(MessageBody::PowerResult(PowerResult {
+        accepted: false,
+        reason: Some("power_permission_denied".into()),
+    }));
+    assert_eq!(decode_frame(&encode_frame(&result).unwrap()).unwrap(), result);
+    // PairResponse and Welcome carry the interfaces only when present.
+    let pair = PairResponse {
+        approved: true,
+        host_id: "h".into(),
+        host_name: "Host".into(),
+        auth_token: Some("t".into()),
+        reason: None,
+        physical_interfaces: Some(interfaces.clone()),
+    };
+    assert_eq!(serde_json::from_str::<PairResponse>(&serde_json::to_string(&pair).unwrap()).unwrap(), pair);
+    let legacy_pair = r#"{"approved":true,"host_id":"h","host_name":"Host","auth_token":"t","reason":null}"#;
+    assert!(serde_json::from_str::<PairResponse>(legacy_pair).unwrap().physical_interfaces.is_none());
+    let welcome = Welcome {
+        route_ticket: None,
+        session_id: "s".into(),
+        host_id: "h".into(),
+        host_name: "Host".into(),
+        capabilities: Capabilities::default(),
+        heartbeat_interval_ms: 2000,
+        heartbeat_timeout_ms: 6000,
+        control_enabled: true,
+        clipboard_enabled: false,
+        selected_display: None,
+        displays: vec![],
+        terminal: None,
+        file_transfer: None,
+        app_catalog: None,
+        remote_app: None,
+        physical_interfaces: Some(interfaces),
+    };
+    assert_eq!(serde_json::from_str::<Welcome>(&serde_json::to_string(&welcome).unwrap()).unwrap(), welcome);
+}
+
+#[test]
 fn opt_in_scene_and_pcm_messages_are_bounded_and_legacy_safe() {
     use deskpane_protocol::{AudioCodec, Capabilities, Scene, StartAudioStream};
     let legacy = serde_json::to_value(Capabilities::default()).unwrap();
@@ -1636,6 +1698,7 @@ fn remote_app_protocol_roundtrip_validation_and_backward_compat() {
             windows: vec![win.clone()],
         })),
         remote_app: None,
+        physical_interfaces: None,
     };
     let msg = WireMessage::v1(MessageBody::Welcome(catalog_welcome));
     let raw = encode_frame(&msg).unwrap();

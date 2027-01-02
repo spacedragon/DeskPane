@@ -276,6 +276,10 @@ pub enum MessageBody {
     RemoteAppTakeover,
     DesktopSnapshot(DesktopSnapshot),
     SnapshotAllowed,
+    /// The answer to a one-shot `SessionRequest::Power`. The Host sends it
+    /// before acting, so an accepted request may still be followed by a
+    /// disconnect that the client treats as expected.
+    PowerResult(PowerResult),
     Error(ErrorMessage),
 }
 
@@ -467,6 +471,10 @@ pub struct Capabilities {
     /// Optional per-process audio isolation (Process Loopback) for single-app sessions.
     #[serde(default, skip_serializing_if = "is_false")]
     pub remote_app_audio: bool,
+    /// The Host can shut down or put itself to sleep for a paired app
+    /// client, over a one-shot `SessionRequest::Power` connection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub power: bool,
     /// The Host supports cursor suppression at startup and live SetCursorMode
     /// changes. DXGI can omit the overlay and WGC can disable cursor capture.
     /// The Linux portal embeds its cursor and does not opt in.
@@ -517,6 +525,7 @@ impl Default for Capabilities {
             remote_apps: false,
             remote_app_audio: false,
             local_synced_cursor: false,
+            power: false,
         }
     }
 }
@@ -534,6 +543,43 @@ pub struct PairResponse {
     pub host_id: String,
     pub host_name: String,
     pub auth_token: Option<String>,
+    pub reason: Option<String>,
+    /// Physical network interfaces of the Host, for wake-on-LAN. Absent
+    /// from older Hosts and from rejected requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_interfaces: Option<Vec<PhysicalInterface>>,
+}
+/// One physical network interface of a Host, as recorded by a client for
+/// wake-on-LAN. Loopback, tunnel/VPN and virtual interfaces are excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalInterface {
+    pub name: String,
+    /// Lowercase colon-separated hex, e.g. `aa:bb:cc:dd:ee:ff`.
+    pub mac_address: String,
+    pub kind: PhysicalInterfaceKind,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicalInterfaceKind {
+    Ethernet,
+    Wireless,
+    Other,
+}
+/// What a paired app client asks a Host to do with its own power state.
+/// Sleep follows the Host's own sleep/hibernate setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    Shutdown,
+    Sleep,
+}
+/// The Host's answer to a `SessionRequest::Power`. `accepted` means the
+/// Host will act; `reason` is a stable code when it refuses, for example
+/// `power_permission_denied`, `power_unsupported` or `power_failed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerResult {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -581,6 +627,10 @@ pub enum SessionRequest {
     Snapshot,
     /// Check whether a previously sent still is still authorized. No capture.
     CheckSnapshot,
+    /// One shutdown or sleep request, then the connection ends. Only a
+    /// long-term paired app client is authorized; the Host answers with
+    /// `PowerResult` before acting.
+    Power { action: PowerAction },
 }
 
 impl SessionRequest {
@@ -593,7 +643,8 @@ impl SessionRequest {
             | Self::AppCatalog
             | Self::RemoteApp { .. } => None,
             | Self::Snapshot
-            | Self::CheckSnapshot => None,
+            | Self::CheckSnapshot
+            | Self::Power { .. } => None,
         }
     }
 }
@@ -634,6 +685,11 @@ pub struct Welcome {
     pub app_catalog: Option<Box<AppCatalogWelcome>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_app: Option<Box<RemoteAppWelcome>>,
+    /// Physical network interfaces of the Host, refreshed on every
+    /// connection so a client can wake it later. Absent from older Hosts
+    /// and from non-app clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_interfaces: Option<Vec<PhysicalInterface>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

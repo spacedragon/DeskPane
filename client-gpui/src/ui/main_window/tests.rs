@@ -1,6 +1,6 @@
 use deskpane_i18n as tr;
 use super::{
-    DeviceAction, SidebarNav, app_settings::sidebar_entry, device_actions,
+    DeviceAction, PowerSegment, SidebarNav, app_settings::sidebar_entry, device_actions,
     frosted_preview_image_bounds, tcp_entries,
 };
 use gpui_kit::{ParentElement, Styled, div};
@@ -89,7 +89,15 @@ struct ActionProbe(Vec<DeviceAction>);
 
 impl Render for ActionProbe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        device_actions(true, window, cx, |probe, action, _, _| probe.0.push(action))
+        device_actions(
+            true,
+            PowerSegment::Hidden,
+            false,
+            window,
+            cx,
+            |probe, action, _, _| probe.0.push(action),
+            |_, _, cx| cx.notify(),
+        )
     }
 }
 
@@ -175,9 +183,15 @@ struct TcpProbe(Vec<DeviceAction>);
 
 impl Render for TcpProbe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let actions = device_actions(false, window, cx, |probe: &mut Self, action, _, _| {
-            probe.0.push(action);
-        });
+        let actions = device_actions(
+            false,
+            PowerSegment::Hidden,
+            false,
+            window,
+            cx,
+            |probe: &mut Self, action, _, _| probe.0.push(action),
+            |_, _, cx| cx.notify(),
+        );
         let entries = tcp_entries(cx, |probe: &mut Self, action, _, _| probe.0.push(action));
         div().size_full().flex().flex_col().child(div().h(px(220.)).child(entries)).child(actions)
     }
@@ -219,5 +233,63 @@ fn without_a_picture_the_page_offers_the_terminal_and_files() {
     view.read_with(cx, |probe, _| {
         use DeviceAction::*;
         assert_eq!(probe.0, [Terminal, Files, Terminal, Files, Settings]);
+    });
+}
+
+/// The action row with a power segment that opens a menu.
+#[derive(Default)]
+struct PowerProbe {
+    actions: Vec<DeviceAction>,
+    open: bool,
+}
+
+impl Render for PowerProbe {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.open;
+        let actions = device_actions(
+            true,
+            PowerSegment::Online,
+            open,
+            window,
+            cx,
+            |probe, action, _, _| {
+                // As the real view, choosing a power action closes the menu.
+                if matches!(action, DeviceAction::PowerShutdown | DeviceAction::PowerSleep | DeviceAction::PowerOn) {
+                    probe.open = false;
+                }
+                probe.actions.push(action);
+            },
+            |probe, _, cx| {
+                probe.open = !probe.open;
+                cx.notify();
+            },
+        );
+        // As in the hero card, the bar sits at the bottom, with room above
+        // for the menu.
+        div().size_full().flex().flex_col().child(div().flex_1()).child(actions)
+    }
+}
+
+#[test]
+fn power_segment_opens_a_menu_with_shutdown_and_sleep() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| PowerProbe::default());
+    let width = 646.;
+    cx.simulate_resize(size(px(width), px(300.)));
+    cx.run_until_parked();
+    // Five equal segments: watch, terminal, files, power, settings.
+    let power_point = point(px(width * 0.7), px(268.));
+    cx.simulate_mouse_move(power_point, None, Modifiers::none());
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(probe.open));
+    // The menu sits above the power segment, right-aligned to it.
+    let menu_x = px(width * 0.8 - 110.);
+    cx.simulate_click(point(menu_x, px(166.)), Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| {
+        assert_eq!(probe.actions, [DeviceAction::PowerShutdown]);
+        assert!(!probe.open);
     });
 }

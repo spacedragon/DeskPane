@@ -1388,6 +1388,86 @@ message!(device_settings,
     "Device settings",
     "设备设置",
     "裝置設定");
+message!(power,
+    "Power",
+    "电源",
+    "電源");
+message!(power_hint,
+    "Shut down, sleep, or wake this computer",
+    "关机、睡眠或唤醒这台电脑",
+    "關機、睡眠或喚醒這台電腦");
+message!(power_shutdown,
+    "Shut down",
+    "关机",
+    "關機");
+message!(power_sleep,
+    "Sleep",
+    "睡眠",
+    "睡眠");
+message!(power_on,
+    "Power on",
+    "开机",
+    "開機");
+message!(power_confirm_title(action: Display, name: Display),
+    "{action} “{name}”?",
+    "对“{name}”{action}？",
+    "對「{name}」{action}？");
+message!(power_confirm_shutdown,
+    "The computer will shut down. You will need to turn it on again to use it.",
+    "这台电脑将关机。之后需要重新开机才能使用。",
+    "這台電腦將關機。之後需要重新開機才能使用。");
+message!(power_confirm_sleep,
+    "The computer will go to sleep. It will wake when you use it again.",
+    "这台电脑将进入睡眠。之后使用时会自动唤醒。",
+    "這台電腦將進入睡眠。之後使用時會自動喚醒。");
+message!(power_confirm_wake,
+    "Send a wake signal to this computer over the local network.",
+    "向这台电脑发送局域网唤醒信号。",
+    "向這台電腦發送區域網路喚醒訊號。");
+message!(power_cancel,
+    "Cancel",
+    "取消",
+    "取消");
+message!(power_confirm_action,
+    "Confirm",
+    "确认",
+    "確認");
+message!(power_sent(action: Display, name: Display),
+    "Sent: {action} “{name}”",
+    "已发送：对“{name}”{action}",
+    "已傳送：對「{name}」{action}");
+message!(power_denied,
+    "This computer does not allow this device to control its power.",
+    "这台电脑不允许此设备控制电源。",
+    "這台電腦不允許此裝置控制電源。");
+message!(power_unsupported,
+    "This computer cannot be turned off or put to sleep from here.",
+    "这台电脑不支持从这里关机或睡眠。",
+    "這台電腦不支援從這裡關機或睡眠。");
+message!(power_failed,
+    "The computer did not respond. Try again later.",
+    "这台电脑没有回应，请稍后再试。",
+    "這台電腦沒有回應，請稍後再試。");
+message!(power_wake_sent(name: Display),
+    "Wake signal sent to “{name}”.",
+    "已向“{name}”发送唤醒信号。",
+    "已向「{name}」傳送喚醒訊號。");
+message!(power_wake_failed(name: Display),
+    "Could not send a wake signal to “{name}”.",
+    "无法向“{name}”发送唤醒信号。",
+    "無法向「{name}」傳送喚醒訊號。");
+message!(power_no_wake_info,
+    "Wake information is not recorded yet. Connect once, then you can wake this computer from here.",
+    "尚未记录唤醒信息。先连接一次，之后就可以从这里唤醒这台电脑。",
+    "尚未記錄喚醒資訊。先連線一次，之後就可以從這裡喚醒這台電腦。");
+message!(power_sleeping(name: Display),
+    "“{name}” is going to sleep.",
+    "“{name}”正在进入睡眠。",
+    "「{name}」正在進入睡眠。");
+message!(power_shutting_down(name: Display),
+    "“{name}” is shutting down.",
+    "“{name}”正在关机。",
+    "「{name}」正在關機。");
 message!(settings_hint,
     "Video source, display, audio, clipboard and control",
     "视频源、显示器、音频、剪贴板和远程控制",

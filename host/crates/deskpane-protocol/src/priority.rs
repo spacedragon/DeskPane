@@ -95,6 +95,7 @@ impl MessagePriority {
             | MessageBody::RemoteAppQuitResult(_)
             | MessageBody::RemoteAppTakeover
             | MessageBody::FileTransferCancel(_)
+            | MessageBody::PowerResult(_)
             | MessageBody::Error(_) => Self::Control,
             MessageBody::InputEvent(_) | MessageBody::Gamepad(_) => Self::Input,
             MessageBody::VideoTrace(_)

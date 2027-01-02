@@ -582,6 +582,7 @@ mod tests {
             host_name: "Host".into(),
             auth_token: Some("fixture".into()),
             reason: None,
+            physical_interfaces: None,
         }));
         write_message(&mut writer, &reply).await.unwrap();
         writer.finish().unwrap();

@@ -19,6 +19,7 @@ pub struct HostCapabilities {
     pub audio_stream: bool,
     pub independent_terminal: bool,
     pub file_transfer: bool,
+    pub power: bool,
     pub terminal_shell: String,
     pub terminal_authorization: &'static str,
     pub transports: Vec<&'static str>,
@@ -41,6 +42,7 @@ impl HostCapabilities {
             #[cfg(not(unix))]
             independent_terminal: cfg!(windows) && !crate::elevation::current_elevation_status().is_elevated(),
             file_transfer: true,
+            power: crate::power::SystemPower::supported(),
             terminal_shell: if cfg!(target_os = "linux") {
                 "$SHELL, falling back to /bin/sh; root is refused".into()
             } else if cfg!(windows) {

@@ -1673,6 +1673,7 @@ mod mcp_ui_tests {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: Some("mac-ui".into()),
+            wake_interfaces: Vec::new(),
         };
         let store_data = ClientStoreData {
             client_id: "mac-ui".into(),

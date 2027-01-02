@@ -263,6 +263,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }),
         app_catalog: None,
         remote_app: None,
+        physical_interfaces: None,
     }));
 
     if write_message(stream, &welcome).await.is_err() {

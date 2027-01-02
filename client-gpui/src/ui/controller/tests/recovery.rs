@@ -364,6 +364,7 @@ fn loopback_with_updater(
         clipboard_enabled: true,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
     };
 
     (dir, host, server, record, IrohTransport::new(key))
