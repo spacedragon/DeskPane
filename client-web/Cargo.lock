@@ -956,6 +956,7 @@ dependencies = [
  "deskpane-protocol",
  "evdev",
  "libc",
+ "netdev 0.42.0",
  "openh264-sys2",
  "parking_lot",
  "png",

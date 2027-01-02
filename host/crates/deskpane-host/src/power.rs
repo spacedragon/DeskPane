@@ -477,10 +477,9 @@ mod tests {
             iface("wlan0", InterfaceType::Wireless80211, Some("aa:bb:cc:dd:ee:02")),
             iface("lo", InterfaceType::Loopback, Some("00:00:00:00:00:00")),
         ];
-        #[cfg(target_os = "linux")]
-        {
-            // No /sys evidence for these synthetic names on Linux; the
-            // filter then drops them, which is the safe direction.
+        // Synthetic names have no /sys evidence on Linux, so the safe
+        // direction there is to drop them all.
+        if cfg!(target_os = "linux") {
             assert!(select_physical(&interfaces).is_empty());
             return;
         }
@@ -502,8 +501,9 @@ mod tests {
             iface("en2", InterfaceType::Ethernet, Some("ff:ff:ff:ff:ff:ff")),
             iface("en3", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:13")),
         ];
-        #[cfg(target_os = "linux")]
-        {
+        // Synthetic names have no /sys evidence on Linux, so the safe
+        // direction there is to drop them all.
+        if cfg!(target_os = "linux") {
             assert!(select_physical(&interfaces).is_empty());
             return;
         }
@@ -518,8 +518,7 @@ mod tests {
             iface("eth0", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:20")),
             iface("eth1", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:20")),
         ];
-        #[cfg(target_os = "linux")]
-        {
+        if cfg!(target_os = "linux") {
             assert!(select_physical(&interfaces).is_empty());
             return;
         }

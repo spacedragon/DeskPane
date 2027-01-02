@@ -750,7 +750,7 @@ fn power_session_and_physical_interfaces_are_optional_and_roundtrip() {
     assert_eq!(decoded, WireMessage::v1(MessageBody::Hello(hello.clone())));
     assert_eq!(serde_json::to_value(&hello.session).unwrap()["kind"], "power");
     assert_eq!(serde_json::to_value(&hello.session).unwrap()["action"], "shutdown");
-    assert!(serde_json::to_string(&Capabilities::default()).unwrap().contains("\"power\":false") == false);
+    assert!(!serde_json::to_string(&Capabilities::default()).unwrap().contains("\"power\":false"));
     let result = WireMessage::v1(MessageBody::PowerResult(PowerResult {
         accepted: false,
         reason: Some("power_permission_denied".into()),
