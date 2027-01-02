@@ -176,8 +176,11 @@ pub struct RemoteAppRegistry {
     /// Permits owned by individual blocking window-capture tasks so hung calls
     /// stay strictly bounded without starving healthy windows.
     snapshot_workers: Arc<tokio::sync::Semaphore>,
-    /// Windows whose blocking capture call timed out and has not returned yet.
-    stuck_snapshot_windows: Arc<Mutex<HashSet<String>>>,
+    /// Windows with an active blocking capture task. Registered when the
+    /// `SnapshotWorkerGuard` is created (before spawning) and removed strictly
+    /// on `Drop`, so a completion racing with a timeout can never leak a stale
+    /// marker.
+    in_flight_snapshot_windows: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Default for RemoteAppRegistry {
@@ -189,23 +192,22 @@ impl Default for RemoteAppRegistry {
             snapshot_workers: Arc::new(tokio::sync::Semaphore::new(
                 REMOTE_APP_MAX_SNAPSHOT_WORKERS,
             )),
-            stuck_snapshot_windows: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_snapshot_windows: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
 
 /// Moved into each blocking window-capture task so both the worker permit and
-/// any stuck-window marker are automatically released only when the OS call
-/// actually returns.
+/// the in-flight window registration are tied strictly to the task's lifetime.
 pub struct SnapshotWorkerGuard {
     _permit: tokio::sync::OwnedSemaphorePermit,
-    stuck_windows: Arc<Mutex<HashSet<String>>>,
+    in_flight_windows: Arc<Mutex<HashSet<String>>>,
     window_id: String,
 }
 
 impl Drop for SnapshotWorkerGuard {
     fn drop(&mut self) {
-        self.stuck_windows.lock().unwrap().remove(&self.window_id);
+        self.in_flight_windows.lock().unwrap().remove(&self.window_id);
     }
 }
 
@@ -254,27 +256,35 @@ impl RemoteAppRegistry {
         self.snapshot_workers.clone()
     }
 
-    pub fn is_snapshot_window_stuck(&self, window_id: &str) -> bool {
-        self.stuck_snapshot_windows
+    pub fn is_snapshot_window_in_flight(&self, window_id: &str) -> bool {
+        self.in_flight_snapshot_windows
             .lock()
             .unwrap()
             .contains(window_id)
     }
 
-    pub fn mark_snapshot_window_stuck(&self, window_id: String) {
-        self.stuck_snapshot_windows.lock().unwrap().insert(window_id);
-    }
-
-    pub fn make_snapshot_worker_guard(
+    /// Atomically registers `window_id` as in-flight before the blocking task
+    /// is spawned. Returns `None` (releasing `permit`) if a capture for that
+    /// window is already running.
+    pub fn try_begin_snapshot_worker(
         &self,
         permit: tokio::sync::OwnedSemaphorePermit,
         window_id: String,
-    ) -> SnapshotWorkerGuard {
-        SnapshotWorkerGuard {
-            _permit: permit,
-            stuck_windows: self.stuck_snapshot_windows.clone(),
-            window_id,
+    ) -> Option<SnapshotWorkerGuard> {
+        let inserted = self
+            .in_flight_snapshot_windows
+            .lock()
+            .unwrap()
+            .insert(window_id.clone());
+        if !inserted {
+            drop(permit);
+            return None;
         }
+        Some(SnapshotWorkerGuard {
+            _permit: permit,
+            in_flight_windows: self.in_flight_snapshot_windows.clone(),
+            window_id,
+        })
     }
 
     fn publish_grants(inner: &mut Inner) {

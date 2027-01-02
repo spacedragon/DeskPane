@@ -504,7 +504,7 @@ pub async fn handle_app_catalog_session<S>(
                                     }
                                     let backend = runtime.remote_app_backend.clone();
                                     let wid_capture = wid.clone();
-                                    let image = if runtime.remote_apps.is_snapshot_window_stuck(&wid) {
+                                    let image = if runtime.remote_apps.is_snapshot_window_in_flight(&wid) {
                                         None
                                     } else if let Ok(Ok(worker_permit)) = tokio::time::timeout(
                                         remaining.min(Duration::from_millis(250)),
@@ -512,24 +512,25 @@ pub async fn handle_app_catalog_session<S>(
                                     )
                                     .await
                                     {
-                                        let worker_guard = runtime
+                                        if let Some(worker_guard) = runtime
                                             .remote_apps
-                                            .make_snapshot_worker_guard(worker_permit, wid.clone());
-                                        let handle = tokio::task::spawn_blocking(move || {
-                                            let _guard = worker_guard;
-                                            backend.capture_window_snapshot(&wid_capture)
-                                        });
-                                        match tokio::time::timeout(remaining, handle).await {
-                                            Ok(Ok(img)) => img,
-                                            Ok(Err(_)) => None,
-                                            Err(_) => {
-                                                // Blocking thread still owns its permit and will
-                                                // clear this stuck marker only when it exits.
-                                                runtime
-                                                    .remote_apps
-                                                    .mark_snapshot_window_stuck(wid.clone());
-                                                None
+                                            .try_begin_snapshot_worker(worker_permit, wid.clone())
+                                        {
+                                            let handle = tokio::task::spawn_blocking(move || {
+                                                let _guard = worker_guard;
+                                                backend.capture_window_snapshot(&wid_capture)
+                                            });
+                                            match tokio::time::timeout(remaining, handle).await {
+                                                Ok(Ok(img)) => img,
+                                                Ok(Err(_)) | Err(_) => {
+                                                    // The blocking thread owns `worker_guard` (both
+                                                    // its permit and in-flight registration) and
+                                                    // releases both strictly on Drop when it exits.
+                                                    None
+                                                }
                                             }
+                                        } else {
+                                            None
                                         }
                                     } else {
                                         // All bounded snapshot worker permits are occupied by stuck

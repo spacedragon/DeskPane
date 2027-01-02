@@ -456,7 +456,7 @@ async fn hung_window_snapshot_keeps_permit_skips_reentry_and_allows_other_window
         got[&healthy].is_some(),
         "healthy window must still get snapshot while one window is hung"
     );
-    assert!(rt.remote_apps.is_snapshot_window_stuck(&hung1));
+    assert!(rt.remote_apps.is_snapshot_window_in_flight(&hung1));
     assert_eq!(rt.remote_apps.snapshot_worker_semaphore().available_permits(), 1);
 
     // 2. Repeated refresh skips the already-stuck window without spawning another blocking call.
@@ -528,12 +528,114 @@ async fn hung_window_snapshot_keeps_permit_skips_reentry_and_allows_other_window
     }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     while rt.remote_apps.snapshot_worker_semaphore().available_permits() < 2
-        || rt.remote_apps.is_snapshot_window_stuck(&hung1)
-        || rt.remote_apps.is_snapshot_window_stuck(&hung2)
+        || rt.remote_apps.is_snapshot_window_in_flight(&hung1)
+        || rt.remote_apps.is_snapshot_window_in_flight(&hung2)
     {
         assert!(tokio::time::Instant::now() < deadline, "permits did not clean up");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+
+    // 5. After unblock, previously hung windows capture cleanly again on the next refresh.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![hung1.clone()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    got.clear();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                got.insert(snap.window_id, snap.image);
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(
+        got[&hung1].is_some(),
+        "recovered window must capture cleanly once its worker guard drops"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_worker_guard_drop_at_timeout_race_never_leaks_in_flight_marker() {
+    use deskpane_host::remote_app::registry::{REMOTE_APP_MAX_SNAPSHOT_WORKERS, RemoteAppRegistry};
+
+    let registry = RemoteAppRegistry::new();
+    let wid = "win:00003000:6000:1".to_string();
+
+    // 1. Registering the guard marks the window in-flight immediately (before spawning),
+    //    and a concurrent duplicate registration is rejected while releasing its permit.
+    let p1 = registry
+        .snapshot_worker_semaphore()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let guard = registry
+        .try_begin_snapshot_worker(p1, wid.clone())
+        .expect("first registration must succeed");
+    assert!(registry.is_snapshot_window_in_flight(&wid));
+    assert_eq!(
+        registry.snapshot_worker_semaphore().available_permits(),
+        REMOTE_APP_MAX_SNAPSHOT_WORKERS - 1
+    );
+
+    let p2 = registry
+        .snapshot_worker_semaphore()
+        .acquire_owned()
+        .await
+        .unwrap();
+    assert!(
+        registry.try_begin_snapshot_worker(p2, wid.clone()).is_none(),
+        "duplicate registration for an in-flight window must be rejected"
+    );
+    assert_eq!(
+        registry.snapshot_worker_semaphore().available_permits(),
+        REMOTE_APP_MAX_SNAPSHOT_WORKERS - 1,
+        "rejected registration must release its permit immediately"
+    );
+
+    // 2. Simulate the blocking task finishing right at the timeout boundary:
+    //    the timeout expires just as the blocking task drops its guard.
+    //    Because registration is strictly tied to guard creation/Drop (no post-timeout
+    //    mark call), the window is immediately clear for subsequent snapshots.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::task::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        drop(guard);
+        let _ = done_tx.send(());
+    });
+    let timed_out = tokio::time::timeout(Duration::from_millis(15), handle)
+        .await
+        .is_err();
+    assert!(timed_out, "caller observed timeout while blocking task was running");
+    done_rx.await.unwrap();
+
+    assert!(
+        !registry.is_snapshot_window_in_flight(&wid),
+        "dropping guard after timeout must leave zero stale in-flight marker"
+    );
+    assert_eq!(
+        registry.snapshot_worker_semaphore().available_permits(),
+        REMOTE_APP_MAX_SNAPSHOT_WORKERS
+    );
+
+    // 3. Subsequent capture for the same window can begin immediately.
+    let p3 = registry
+        .snapshot_worker_semaphore()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let next_guard = registry
+        .try_begin_snapshot_worker(p3, wid.clone())
+        .expect("window must be immediately re-capturable after guard drop");
+    drop(next_guard);
+    assert!(!registry.is_snapshot_window_in_flight(&wid));
 }
 
 #[tokio::test]

@@ -512,7 +512,11 @@ fn render_preview_tile<V: 'static>(
                 running_window_tile_label(&window, same_app_count, same_app_index);
             let tooltip_text = running_window_tooltip(&window);
             let subtitle = running_window_subtitle(&window);
-            let aria_label = tr::remote_app_open_tile(&display_name);
+            let aria_label = if !window.attachable || window.minimized {
+                tooltip_text.clone()
+            } else {
+                tr::remote_app_open_tile(&display_name)
+            };
 
             let ctrl_click = controller.clone();
             let ctrl_key = controller.clone();

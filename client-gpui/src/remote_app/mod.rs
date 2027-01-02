@@ -94,10 +94,18 @@ pub(crate) fn running_window_tooltip(win: &RemoteWindowInfo) -> String {
     } else {
         format!("{title} — {app}")
     };
-    if let Some(reason) = &win.unavailable_reason {
+    if let Some(reason) = &win.unavailable_reason
+        && !reason.trim().is_empty()
+    {
         format!("{header} · {}", deskpane_i18n::peer_message(reason))
+    } else if win.protected {
+        format!("{header} · {}", deskpane_i18n::app_window_protected())
+    } else if win.elevated {
+        format!("{header} · {}", deskpane_i18n::app_window_elevated())
     } else if win.minimized {
         format!("{header} · {}", deskpane_i18n::app_window_minimized())
+    } else if !win.attachable {
+        format!("{header} · {}", deskpane_i18n::remote_app_restricted())
     } else {
         header
     }
@@ -1638,5 +1646,33 @@ mod tests {
         let plain = window("Terminal", "Terminal");
         assert_eq!(running_window_tile_label(&plain, 2, 1), "Terminal #1");
         assert_eq!(running_window_tile_label(&plain, 2, 2), "Terminal #2");
+
+        // Restricted and minimized windows include both title and specific reason in tooltip.
+        let mut elevated = window("Task Manager", "Task Manager");
+        elevated.elevated = true;
+        elevated.attachable = false;
+        elevated.unavailable_reason = Some("deskpane:app_window_elevated".into());
+        assert_eq!(
+            running_window_tooltip(&elevated),
+            format!("Task Manager · {}", deskpane_i18n::app_window_elevated())
+        );
+
+        let mut protected = window("Private Stream", "VideoPlayer");
+        protected.protected = true;
+        protected.attachable = false;
+        assert_eq!(
+            running_window_tooltip(&protected),
+            format!(
+                "Private Stream — VideoPlayer · {}",
+                deskpane_i18n::app_window_protected()
+            )
+        );
+
+        let mut minimized = window("Design.fig", "Figma");
+        minimized.minimized = true;
+        assert_eq!(
+            running_window_tooltip(&minimized),
+            format!("Design.fig — Figma · {}", deskpane_i18n::app_window_minimized())
+        );
     }
 }

@@ -70,10 +70,15 @@ pub fn soft_frost_bgra(
     max_png_bytes: usize,
 ) -> Option<PreviewImage> {
     let (sw, sh) = (width as usize, height as usize);
+    let row_bytes = sw.checked_mul(4)?;
+    let required_len = sh
+        .checked_sub(1)?
+        .checked_mul(stride)?
+        .checked_add(row_bytes)?;
     if !(PREVIEW_IMAGE_MIN_WIDTH..=16384).contains(&width)
         || !(PREVIEW_IMAGE_MIN_HEIGHT..=16384).contains(&height)
-        || stride < sw.checked_mul(4)?
-        || pixels.len() < stride.checked_mul(sh)?
+        || stride < row_bytes
+        || pixels.len() < required_len
     {
         return None;
     }
@@ -405,5 +410,44 @@ mod tests {
             height: 300,
         };
         assert_eq!(compute_dwm_crop_region(raw, dpi_shrunk), (0, 0, 814, 607));
+
+        // Cropped sub-slice with left/right invisible black border and zero bottom inset
+        // (slice length is strictly less than crop_h * raw_stride) must succeed and omit black borders.
+        let (raw_w, raw_h) = (214u32, 140u32);
+        let raw_stride = raw_w as usize * 4;
+        let mut bgra = vec![0u8; raw_h as usize * raw_stride];
+        for y in 0..raw_h as usize {
+            for x in 7..(raw_w as usize - 7) {
+                let i = y * raw_stride + x * 4;
+                bgra[i] = 240;
+                bgra[i + 1] = 220;
+                bgra[i + 2] = 200;
+                bgra[i + 3] = 255;
+            }
+        }
+        let (cx, cy, cw, ch) = compute_dwm_crop_region(
+            RemoteWindowRect {
+                x: 0,
+                y: 0,
+                width: raw_w,
+                height: raw_h,
+            },
+            RemoteWindowRect {
+                x: 7,
+                y: 0,
+                width: 200,
+                height: 140,
+            },
+        );
+        assert_eq!((cx, cy, cw, ch), (7, 0, 200, 140));
+        let offset = (cy as usize) * raw_stride + (cx as usize) * 4;
+        let img = remote_app_snapshot_from_bgra(cw, ch, raw_stride, &bgra[offset..])
+            .expect("cropped sub-slice with zero bottom inset must encode");
+        let bytes = img.decode_png_bytes().unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert!(pixels[0] > 180 && pixels[(info.width as usize - 1) * 3] > 180);
     }
 }
