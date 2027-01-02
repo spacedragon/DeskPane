@@ -479,6 +479,7 @@ int dp_audio_exclusion_available(void);
     uint8_t bt709;
     uint64_t audioGeneration;
     uint32_t desiredFps;
+    uint32_t confirmedFps;
     uint64_t configGeneration;
     BOOL started;
     BOOL audioConfigured;
@@ -617,9 +618,16 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
         dispatch_async(strong->queue, ^{
             BOOL live = !atomic_load(&strong->stopped) && !atomic_load(&strong->revoked);
             if (error != nil) {
-                if (ready && generation == strong->configGeneration && live && audioGeneration == strong->audioGeneration) {
-                    strong->captureAudio = 0;
-                    [strong emit:kDpAudioFailed message:"audio-output-failed" generation:audioGeneration];
+                if (ready && live && audioGeneration == strong->audioGeneration) {
+                    if (generation == strong->configGeneration) {
+                        strong->captureAudio = 0;
+                        [strong emit:kDpAudioFailed message:"audio-output-failed" generation:audioGeneration];
+                    } else {
+                        // Superseded before failing: retry against the
+                        // newest desired rate so the registration still
+                        // converges to one success or failure.
+                        [strong updateStreamConfigurationWithFps:strong->desiredFps audioGeneration:audioGeneration announceAudioReady:YES];
+                    }
                 }
                 return;
             }
@@ -644,9 +652,12 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
                 VTSessionSetProperty(strong->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, n);
                 CFRelease(n);
             }
-            char text[16];
-            snprintf(text, sizeof(text), "%u", fps);
-            [strong emit:kDpFpsConfirmed message:text generation:0];
+            if (fps != strong->confirmedFps) {
+                strong->confirmedFps = fps;
+                char text[16];
+                snprintf(text, sizeof(text), "%u", fps);
+                [strong emit:kDpFpsConfirmed message:text generation:0];
+            }
             if (ready) {
                 strong->audioConfigured = ready && strong->audioOutput;
                 [strong announceAudioReadyIfReady:audioGeneration];
@@ -789,7 +800,7 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
         return;
     }
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
-    SCStreamConfiguration *config = [self streamConfiguration];
+    SCStreamConfiguration *config = [self streamConfigurationForRate:self->desiredFps];
     BOOL audio = NO;
     if (@available(macOS 13.0, *)) {
         audio = self->captureAudio;
@@ -1066,6 +1077,7 @@ void *dp_capture_start(const DpCaptureRequest *request, void *ctx, DpVideoFn on_
     capture->width = dp_even(request->width);
     capture->height = dp_even(request->height);
     capture->desiredFps = request->fps == 0 ? 60 : request->fps;
+    capture->confirmedFps = capture->desiredFps;
     atomic_store(&capture->fps, capture->desiredFps);
     capture->showsCursor = request->shows_cursor;
     capture->audioGeneration = request->audio_generation;
@@ -1103,10 +1115,15 @@ void dp_capture_set_fps(void *handle, uint32_t fps) {
     __weak DpCapture *weakSelf = capture;
     dispatch_async(capture->queue, ^{
         DpCapture *strong = weakSelf;
-        if (strong == nil || strong->stream == NULL || atomic_load(&strong->stopped)) {
+        if (strong == nil || atomic_load(&strong->stopped)) {
             return;
         }
+        // Remember the request even before the stream exists; the
+        // initial configuration is built from desiredFps.
         strong->desiredFps = fps;
+        if (strong->stream == NULL) {
+            return;
+        }
         [strong updateStreamConfigurationWithFps:fps audioGeneration:0 announceAudioReady:NO];
     });
 }
