@@ -478,7 +478,8 @@ int dp_audio_exclusion_available(void);
     uint8_t audioOutput;
     uint8_t bt709;
     uint64_t audioGeneration;
-    uint64_t fpsRequestGeneration;
+    uint32_t desiredFps;
+    uint64_t configGeneration;
     BOOL started;
     BOOL audioConfigured;
     BOOL audioReadyAnnounced;
@@ -595,6 +596,57 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
     [self emit:kDpAudioReady message:"audio-ready" generation:generation];
 }
 
+// The single path through which every full-stream configuration
+// update flows, whether the change is the rate or the audio plan.
+// Each submission takes the next config generation on the capture
+// queue; a completion applies its effects only if it is still the
+// newest submission and the capture is alive. An audio update
+// therefore cannot clobber an in-flight rate change (or vice versa),
+// and the final applied rate always matches the final confirmation.
+- (void)updateStreamConfigurationWithFps:(uint32_t)fps audioGeneration:(uint64_t)audioGeneration announceAudioReady:(BOOL)ready {
+    if (self->stream == nil || atomic_load(&self->stopped) || atomic_load(&self->revoked)) {
+        return;
+    }
+    uint64_t generation = ++self->configGeneration;
+    __weak DpCapture *weakSelf = self;
+    [self->stream updateConfiguration:[self streamConfigurationForRate:fps] completionHandler:^(NSError *error) {
+        DpCapture *strong = weakSelf;
+        if (strong == nil) {
+            return;
+        }
+        dispatch_async(strong->queue, ^{
+            BOOL live = !atomic_load(&strong->stopped) && !atomic_load(&strong->revoked);
+            if (error != nil) {
+                if (ready && generation == strong->configGeneration && live && audioGeneration == strong->audioGeneration) {
+                    strong->captureAudio = 0;
+                    [strong emit:kDpAudioFailed message:"audio-output-failed" generation:audioGeneration];
+                }
+                return;
+            }
+            if (!dp_fps_confirm_valid(generation, strong->configGeneration, live, YES)) {
+                return;
+            }
+            if (audioGeneration != 0 && audioGeneration != strong->audioGeneration) {
+                return;
+            }
+            atomic_store(&strong->fps, fps);
+            if (strong->encoder != NULL) {
+                int32_t rate = (int32_t)fps;
+                CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &rate);
+                VTSessionSetProperty(strong->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, n);
+                CFRelease(n);
+            }
+            char text[16];
+            snprintf(text, sizeof(text), "%u", fps);
+            [strong emit:kDpFpsConfirmed message:text generation:0];
+            if (ready) {
+                strong->audioConfigured = ready && strong->audioOutput;
+                [strong announceAudioReadyIfReady:audioGeneration];
+            }
+        });
+    }];
+}
+
 - (void)applyAudio:(uint64_t)generation requested:(BOOL)requested {
     self->audioGeneration = generation;
     self->audioReadyAnnounced = NO;
@@ -616,25 +668,7 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
         return;
     }
     BOOL ready = plan.announce_ready;
-    __weak DpCapture *weakSelf = self;
-    [self->stream updateConfiguration:[self streamConfiguration] completionHandler:^(NSError *error) {
-        DpCapture *strong = weakSelf;
-        if (strong == nil) {
-            return;
-        }
-        dispatch_async(strong->queue, ^{
-            if (atomic_load(&strong->stopped) || atomic_load(&strong->revoked) || generation != strong->audioGeneration) {
-                return;
-            }
-            if (error != nil && ready) {
-                strong->captureAudio = 0;
-                [strong emit:kDpAudioFailed message:"audio-output-failed" generation:generation];
-                return;
-            }
-            strong->audioConfigured = ready && strong->audioOutput;
-            [strong announceAudioReadyIfReady:generation];
-        });
-    }];
+    [self updateStreamConfigurationWithFps:self->desiredFps audioGeneration:generation announceAudioReady:ready];
 }
 
 - (BOOL)ensureEncoder {
@@ -1023,7 +1057,8 @@ void *dp_capture_start(const DpCaptureRequest *request, void *ctx, DpVideoFn on_
     capture->displayId = request->display_id;
     capture->width = dp_even(request->width);
     capture->height = dp_even(request->height);
-    atomic_store(&capture->fps, request->fps == 0 ? 60 : request->fps);
+    capture->desiredFps = request->fps == 0 ? 60 : request->fps;
+    atomic_store(&capture->fps, capture->desiredFps);
     capture->showsCursor = request->shows_cursor;
     capture->audioGeneration = request->audio_generation;
     capture->captureAudio = request->capture_audio;
@@ -1063,30 +1098,8 @@ void dp_capture_set_fps(void *handle, uint32_t fps) {
         if (strong == nil || strong->stream == NULL || atomic_load(&strong->stopped)) {
             return;
         }
-        // Bind this immutable request to a generation on the capture
-        // queue, where configuration, confirmation, and shutdown are
-        // serialized. Only the newest request may confirm.
-        uint64_t request = ++strong->fpsRequestGeneration;
-        [strong->stream updateConfiguration:[strong streamConfigurationForRate:fps] completionHandler:^(NSError *error) {
-            // The completion runs on a stream-internal queue. Re-enter
-            // the capture queue, where liveness and currency are
-            // decided, and never hold a strong reference past teardown.
-            dispatch_async(strong->queue, ^{
-                if (!dp_fps_confirm_valid(request, strong->fpsRequestGeneration, !atomic_load(&strong->stopped), error == nil)) {
-                    return;
-                }
-                atomic_store(&strong->fps, fps);
-                if (strong->encoder != NULL) {
-                    int32_t rate = (int32_t)fps;
-                    CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &rate);
-                    VTSessionSetProperty(strong->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, n);
-                    CFRelease(n);
-                }
-                char text[16];
-                snprintf(text, sizeof(text), "%u", fps);
-                [strong emit:kDpFpsConfirmed message:text generation:0];
-            });
-        }];
+        strong->desiredFps = fps;
+        [strong updateStreamConfigurationWithFps:fps audioGeneration:0 announceAudioReady:NO];
     });
 }
 
