@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU16, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -178,6 +178,20 @@ impl ActiveAudioStream {
         approved: Option<SocketAddr>,
         route: tokio::sync::watch::Receiver<Option<SocketAddr>>,
     ) -> Result<Self, String> {
+        Self::start_with_sequence(provider, req, path, status_tx, approved, route, Arc::default())
+    }
+
+    /// A window keeps its wire stream ID across capture restarts. Its receiver
+    /// also keeps the reorder queue, so the sequence belongs to the session.
+    pub(crate) fn start_with_sequence(
+        provider: &dyn AudioStreamProvider,
+        req: &StartAudioStream,
+        path: impl Into<crate::video_stream::MediaPath>,
+        status_tx: mpsc::UnboundedSender<AudioStreamStatus>,
+        approved: Option<SocketAddr>,
+        route: tokio::sync::watch::Receiver<Option<SocketAddr>>,
+        sequence: Arc<AtomicU16>,
+    ) -> Result<Self, String> {
         match req.capture_mode {
             AudioCaptureMode::SystemAll => {}
             AudioCaptureMode::ProcessLoopback { pid } if pid != 0 => {}
@@ -190,6 +204,7 @@ impl ActiveAudioStream {
         }
 
         let crate::video_stream::MediaPath { conn, direct } = path.into();
+        let process_audio = matches!(req.capture_mode, AudioCaptureMode::ProcessLoopback { .. });
         let stream_id = req.stream_id;
         let sample_rate = if req.sample_rate == 0 {
             48_000
@@ -228,7 +243,6 @@ impl ActiveAudioStream {
         let task_stopped = stopped.clone();
 
         let sender_task = tokio::spawn(async move {
-            let mut frame_seq: u16 = 0;
             let mut waiting = Backlog::new(frame_duration_ms);
             let mut stats = DatagramMediaSendStats::default();
             let mut unsupported_logged = false;
@@ -237,6 +251,7 @@ impl ActiveAudioStream {
             let mut window_packets = 0u64;
             let mut window_bytes = 0u64;
             let mut window_peak = 0.0f32;
+            let mut reserved_seq = None;
 
             'stream: while let Some(ev) = event_rx.recv().await {
                 if task_stopped.load(Ordering::Acquire) {
@@ -252,7 +267,11 @@ impl ActiveAudioStream {
                         bitrate_bps,
                         device_name,
                     } => {
+                        // Reserve the first packet before publishing the boundary.
+                        // Control and media can arrive in either order.
+                        reserved_seq = process_audio.then(|| sequence.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
                         let _ = status_tx.send(AudioStreamStatus {
+                            first_seq: reserved_seq,
                             stream_id,
                             state: AudioStreamState::Running,
                             codec: Some(codec),
@@ -272,7 +291,9 @@ impl ActiveAudioStream {
                             }).await.is_err() { break; }
                             continue;
                         }
-                        frame_seq = frame_seq.wrapping_add(1);
+                        let frame_seq = reserved_seq.take().unwrap_or_else(|| {
+                            sequence.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+                        });
                         if pcm
                             && !pcm_allowed(
                                 approved,
@@ -367,6 +388,7 @@ impl ActiveAudioStream {
                     AudioPipelineEvent::Error { stream_id, message } => {
                         tracing::warn!(stream_id, "audio stream failed: {message}");
                         let _ = status_tx.send(AudioStreamStatus {
+                            first_seq: None,
                             stream_id,
                             state: AudioStreamState::Error,
                             codec: None,
@@ -381,6 +403,7 @@ impl ActiveAudioStream {
                     }
                     AudioPipelineEvent::Stopped { stream_id } => {
                         let _ = status_tx.send(AudioStreamStatus {
+                            first_seq: None,
                             stream_id,
                             state: AudioStreamState::Stopped,
                             codec: None,

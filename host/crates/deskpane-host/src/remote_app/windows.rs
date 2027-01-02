@@ -43,7 +43,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-use super::backend::{window_node_to_info, LaunchError, RemoteAppBackend, WindowInspection};
+use super::backend::{
+    window_node_to_info, LaunchError, LaunchWindowStability, RemoteAppBackend, WindowInspection,
+};
 use super::ownership::{
     belongs_to_window_tree_with_foreground, evaluate_audio_isolation, foreground_belongs_to_tree,
     hit_test_window_tree_with_foreground, independent_main_windows, is_independent_main_window,
@@ -156,9 +158,17 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
 
         let spawned_pid = spawn_authorized_target(&target, self.service_mode)?;
 
-        // Wait bounded time for the launched application to present an independent attachable main window.
+        // Wait bounded time for the launched application to present an
+        // independent attachable main window, and only bind after that
+        // window has persisted continuously for the stability window.
+        // A splash screen that disappears or swaps HWNDs (same PID / exe)
+        // must get a fresh stability window instead of being bound and
+        // immediately reported closed. The spawned PID is kept for this
+        // whole poll; closing the spawn handles above only releases the
+        // launch handles, not the process.
         let deadline = Instant::now() + LAUNCH_WINDOW_TIMEOUT;
-        while Instant::now() < deadline {
+        let mut stability = LaunchWindowStability::default();
+        loop {
             let nodes = snapshot_windows();
             let mains = independent_main_windows(&nodes, self_pid);
             // Prefer a newly appeared main window from the exact spawned PID first,
@@ -173,6 +183,10 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                                 .is_some_and(|e| e.eq_ignore_ascii_case(&target.exe_name_lower))
                     })
                 });
+            if !stability.observe_until(Instant::now(), deadline, candidate.map(|n| n.hwnd))? {
+                std::thread::sleep(Duration::from_millis(120));
+                continue;
+            }
             if let Some(node) = candidate {
                 let window_id = make_window_id(node.hwnd, node.pid);
                 let fg_hwnd = unsafe { GetForegroundWindow() } as usize as u64;
@@ -199,7 +213,6 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             std::thread::sleep(Duration::from_millis(120));
         }
 
-        Err(LaunchError::Timeout("deskpane:app_launch_timeout".into()))
     }
 
     fn inspect_window(&self, window_id: &str) -> Option<WindowInspection> {

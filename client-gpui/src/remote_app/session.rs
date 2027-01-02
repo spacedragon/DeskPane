@@ -32,7 +32,11 @@ use crate::bridge::NativeBridge;
 use crate::model::state::TransportKind;
 use crate::model::store::PairedHostRecord;
 use crate::transport::client::shared_runtime;
-use crate::transport::media::{MediaRoute, NetworkVideoMetrics, spawn_iroh_stream_media_receiver};
+use crate::sync::SharedQpcUnwrapper;
+use crate::transport::media::{
+    Frame, MediaRoute, NetworkVideoMetrics, WindowAudio, WindowAudioFormat,
+    spawn_iroh_stream_media_receiver,
+};
 use crate::transport::{ConnectedTransport, HostTransport};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -148,7 +152,10 @@ struct SessionRuntimeState {
     modifiers: AppModifiers,
     owed_key_ups: AppModifiers,
     audio_requested: bool,
-    audio_codec: Option<deskpane_protocol::AudioCodec>,
+    /// Whether audio was eligible at initial negotiation. A later loss
+    /// clears `audio_requested`; returning to Available must renegotiate.
+    audio_eligible: bool,
+    audio: WindowAudio,
     terminal: Option<RemoteAppSessionEvent>,
     video_epoch: Option<u32>,
     missing_epoch: bool,
@@ -168,6 +175,7 @@ pub struct RemoteAppSessionHandle {
     stream_id: u16,
     bridge: Arc<NativeBridge>,
     input_seq: AtomicU64,
+    audio_ready: Arc<tokio::sync::Notify>,
     disconnected: AtomicBool,
     state: Mutex<SessionRuntimeState>,
     event_tx: EventSender,
@@ -188,10 +196,9 @@ impl RemoteAppSessionHandle {
         on_close: Box<dyn FnOnce() + Send>,
     ) -> (Arc<Self>, RemoteAppEvents) {
         let (event_tx, event_rx) = EventSender::channel();
-        let placeholder_title = match &target {
-            RemoteAppTarget::Launch { app_id } => app_id.clone(),
-            RemoteAppTarget::Attach { window_id } => window_id.clone(),
-        };
+        // Friendly placeholder until Welcome: never surface a raw
+        // `app:` / `win:` id as the window title if the connection fails.
+        let placeholder_title = tr::remote_apps_title().to_string();
         let placeholder_window = RemoteWindowInfo {
             window_id: match &target {
                 RemoteAppTarget::Attach { window_id } => window_id.clone(),
@@ -246,6 +253,7 @@ impl RemoteAppSessionHandle {
             stream_id,
             bridge,
             input_seq: AtomicU64::new(0),
+            audio_ready: Arc::default(),
             disconnected: AtomicBool::new(false),
             state: Mutex::new(SessionRuntimeState {
                 summary,
@@ -254,7 +262,8 @@ impl RemoteAppSessionHandle {
                 modifiers: AppModifiers::default(),
                 owed_key_ups: AppModifiers::default(),
                 audio_requested: false,
-                audio_codec: None,
+                audio_eligible: false,
+                audio: WindowAudio::default(),
                 terminal: None,
                 video_epoch: None,
                 missing_epoch: false,
@@ -334,6 +343,13 @@ impl RemoteAppSessionHandle {
 
     pub fn is_connected(&self) -> bool {
         !self.disconnected.load(Ordering::Acquire) && self.state.lock().connected
+    }
+
+    /// Terminal disconnect (runner finished / `disconnect()` called).
+    /// Unlike `is_connected`, this stays false during setup before
+    /// Welcome, so background loops must use it for stop decisions.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
     }
 
     fn decoded<T>(&self, st: &SessionRuntimeState, read: impl FnOnce(&crate::bridge::IncomingFrame) -> T) -> Option<T> {
@@ -857,6 +873,7 @@ impl RemoteAppSessionHandle {
             st.input_negotiated = welcome.capabilities.keyboard && welcome.capabilities.mouse_absolute;
             st.summary.read_only = remote_app.read_only || !st.input_negotiated;
             st.audio_requested = can_audio;
+            st.audio_eligible = can_audio;
             if !can_audio && matches!(st.summary.audio_isolation, RemoteAppAudioIsolation::Available { .. }) {
                 st.summary.audio_error = Some(tr::app_audio_unsupported().into());
             }
@@ -915,10 +932,9 @@ impl RemoteAppSessionHandle {
                     MediaRoute::Window {
                         wire_id: assigned_stream_id,
                         slot: self.stream_id,
-                        audio: Box::new(move |pcm, seq, timestamp, payload| {
-                            if let Some(session) = weak.upgrade() {
-                                session.deliver_audio(pcm, seq, timestamp, payload);
-                            }
+                        audio_ready: self.audio_ready.clone(),
+                        audio: Box::new(move |packet, qpc| {
+                            weak.upgrade()?.receive_audio(packet, qpc)
                         }),
                     },
                     conn,
@@ -1101,18 +1117,28 @@ impl RemoteAppSessionHandle {
                     let eligible = st.connected && st.audio_requested && matches!(st.summary.audio_isolation,
                         RemoteAppAudioIsolation::Available { pid } if pid == st.summary.window.pid);
                     let mut running = status.state == AudioStreamState::Running && eligible && status.codec.is_some();
+                    let mut reuse = false;
                     if running {
-                        let pcm = status.codec == Some(deskpane_protocol::AudioCodec::PcmS16le);
-                        let sr = status.sample_rate.unwrap_or(48_000);
-                        let ch = status.channels.unwrap_or(2);
-                        let fd = status.frame_duration_ms.unwrap_or(5);
-                        running = self.bridge.start_stream_audio(pcm, self.stream_id, sr, ch, fd).is_ok();
-                        self.bridge.set_stream_audio_muted(self.stream_id, st.summary.audio_muted);
+                        let format = WindowAudioFormat {
+                            pcm: status.codec == Some(deskpane_protocol::AudioCodec::PcmS16le),
+                            sample_rate: status.sample_rate.unwrap_or(48_000),
+                            channels: status.channels.unwrap_or(2),
+                            frame_duration_ms: status.frame_duration_ms.unwrap_or(5),
+                        };
+                        // Starting another player stops the previous one,
+                        // including any early notification it has buffered.
+                        reuse = st.audio.confirm(status.stream_id, format, status.first_seq);
+                        if !reuse {
+                            running = self.bridge.start_stream_audio(
+                                format.pcm, self.stream_id, format.sample_rate,
+                                format.channels, format.frame_duration_ms,
+                            ).is_ok();
+                            self.bridge.set_stream_audio_muted(self.stream_id, st.summary.audio_muted);
+                        }
                     } else {
                         self.bridge.stop_stream_audio(self.stream_id);
                     }
-                    st.audio_codec = if running { status.codec } else { None };
-                    st.summary.audio_active = false;
+                    st.summary.audio_active &= reuse;
                     // Starting and Running describe playback, not who owns
                     // the process. Only Welcome and RemoteAppState can attest
                     // that the bound PID is still isolated.
@@ -1122,11 +1148,24 @@ impl RemoteAppSessionHandle {
                         _ => Some(status.reason.as_deref().map(|r| tr::peer_message(r).to_string())
                             .unwrap_or_else(|| tr::app_audio_unsupported().into())),
                     };
-                    if matches!(status.state, AudioStreamState::Unsupported | AudioStreamState::Stopped) {
+                    if eligible && status.state == AudioStreamState::Starting {
+                        st.audio.starting();
+                    } else if !running {
                         st.audio_requested = false;
+                        st.audio = WindowAudio::default();
+                    }
+                    // Publish Running before waking the receiver, even when
+                    // a datagram is already waiting for the state lock.
+                    if !self.event_tx.push(RemoteAppSessionEvent::AudioStatus(status)) {
+                        st.terminal.get_or_insert(RemoteAppSessionEvent::Disconnected {
+                            reason: tr::disconnected().into(),
+                            code: None,
+                        });
+                    }
+                    if running {
+                        self.audio_ready.notify_one();
                     }
                 }
-                self.emit(RemoteAppSessionEvent::AudioStatus(status));
             }
             MessageBody::RemoteAppQuitResult(res) if res.stream_id == self.summary().stream_id => {
                 let Some(tx) = self.state.lock().pending_quit.take() else { return };
@@ -1151,19 +1190,32 @@ impl RemoteAppSessionHandle {
         }
     }
 
-    fn deliver_audio(&self, pcm: bool, seq: u16, timestamp: u64, payload: &[u8]) {
+    fn receive_audio(&self, packet: Option<Frame>, qpc: &SharedQpcUnwrapper) -> Option<Instant> {
         let mut st = self.state.lock();
-        let Some(codec) = st.audio_codec else { return };
-        if !st.connected || !st.audio_requested
-            || pcm != (codec == deskpane_protocol::AudioCodec::PcmS16le)
-        {
-            return;
+        if !st.connected || !st.audio_requested {
+            return None;
         }
+        let (frames, deadline) = st.audio.drain(packet, Instant::now());
+        for (header, payload) in frames {
+            let pcm = header.kind == deskpane_protocol::MediaKind::PcmAudio;
+            let ts = qpc.unwrap(header.capture_ts_us).unwrap_or(0);
+            self.deliver_audio(&mut st, pcm, header.frame_seq, ts, &payload);
+        }
+        deadline
+    }
+
+    fn deliver_audio(&self, st: &mut SessionRuntimeState, pcm: bool, seq: u16, timestamp: u64, payload: &[u8]) {
         // Announce active playback only once a matching packet has reached
         // this window's native player. Never route to the desktop player.
-        let delivered = self.bridge.push_stream_audio_packet(
+        let delivered = match self.bridge.push_stream_audio_packet(
             pcm, self.stream_id, seq, timestamp, payload,
-        ).is_ok();
+        ) {
+            // The player ignores duplicates and out-of-order packets.
+            // They neither prove playback nor interrupt an active stream.
+            Ok(0) => return,
+            Ok(frames) => frames > 0,
+            Err(_) => false,
+        };
         if delivered {
             st.summary.audio_packets_delivered = st.summary.audio_packets_delivered.saturating_add(1);
         }
@@ -1171,6 +1223,31 @@ impl RemoteAppSessionHandle {
             st.summary.audio_active = delivered;
             self.event_tx.push(RemoteAppSessionEvent::StateUpdated(st.summary.clone()));
         }
+    }
+
+    pub fn can_retry_audio(&self) -> bool {
+        let st = self.state.lock();
+        !self.is_disconnected() && st.can_request_audio()
+    }
+
+    /// Only a return to isolation or an explicit retry may restart a failed
+    /// stream. The Host checks isolation again before starting capture.
+    pub fn retry_audio(&self) {
+        self.request_audio(self.state.lock());
+    }
+
+    fn request_audio(&self, mut st: parking_lot::MutexGuard<'_, SessionRuntimeState>) {
+        if !st.can_request_audio() {
+            return;
+        }
+        st.audio = WindowAudio::default();
+        st.audio_requested = true;
+        let request = MessageBody::StartAudioStream(StartAudioStream {
+            stream_id: st.summary.stream_id,
+            capture_mode: AudioCaptureMode::ProcessLoopback { pid: st.summary.window.pid },
+            ..Default::default()
+        });
+        let _ = self.enqueue(st, std::iter::once(request));
     }
 
     fn apply_state_update(&self, update: RemoteAppStateUpdate) -> RemoteAppSessionSummary {
@@ -1184,19 +1261,25 @@ impl RemoteAppSessionHandle {
         }
         st.summary.lifecycle = update.state;
         if update.state != RemoteAppLifecycleState::Active {
-            st.video_epoch = None;
-            self.bridge.shared().slot_for(self.stream_id).lock().pending.clear();
+            // Media can outrun the control stream. Retire only the displayed
+            // run: a static window's next IDR may already be in the bounded
+            // decoder queue. decoded() requires Active and a matching Running.
+            if let Some(retired) = st.video_epoch.take() {
+                self.bridge.shared().slot_for(self.stream_id).lock().pending
+                    .retain(|frame| (frame.sequence >> 16) as u32 != retired);
+            }
         }
         if let Some(win) = update.window {
             st.summary.window = win;
         }
+        let isolation_changed = st.summary.audio_isolation != update.audio_isolation;
         st.summary.audio_isolation = update.audio_isolation;
         if !matches!(
             st.summary.audio_isolation,
             RemoteAppAudioIsolation::Available { pid } if pid == st.summary.window.pid
         ) {
             st.audio_requested = false;
-            st.audio_codec = None;
+            st.audio = WindowAudio::default();
             st.summary.audio_active = false;
             self.bridge.stop_stream_audio(self.stream_id);
         }
@@ -1207,8 +1290,38 @@ impl RemoteAppSessionHandle {
         } else {
             update.reason.map(|r| tr::peer_message(&r).to_string())
         };
-        st.summary.clone()
+        let summary = st.summary.clone();
+        if isolation_changed {
+            self.request_audio(st);
+        }
+        summary
     }
+}
+
+impl SessionRuntimeState {
+    fn can_request_audio(&self) -> bool {
+        self.summary.lifecycle != RemoteAppLifecycleState::Closed
+            && should_renegotiate_audio(
+                self.audio_eligible,
+                self.connected,
+                self.audio_requested,
+                &self.summary.audio_isolation,
+                self.summary.window.pid,
+            )
+    }
+}
+
+fn should_renegotiate_audio(
+    audio_eligible: bool,
+    connected: bool,
+    audio_requested: bool,
+    isolation: &RemoteAppAudioIsolation,
+    pid: u32,
+) -> bool {
+    audio_eligible
+        && connected
+        && !audio_requested
+        && matches!(isolation, RemoteAppAudioIsolation::Available { pid: p } if *p == pid)
 }
 
 impl Drop for RemoteAppSessionHandle {
@@ -1222,6 +1335,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_renegotiation_requires_eligibility_connection_and_available_isolation() {
+        let avail = RemoteAppAudioIsolation::Available { pid: 4100 };
+        let other = RemoteAppAudioIsolation::Available { pid: 9999 };
+        let down = RemoteAppAudioIsolation::Unavailable {
+            reason: "deskpane:app_window_unavailable".into(),
+        };
+        assert!(should_renegotiate_audio(true, true, false, &avail, 4100));
+        assert!(!should_renegotiate_audio(false, true, false, &avail, 4100));
+        assert!(!should_renegotiate_audio(true, false, false, &avail, 4100));
+        assert!(!should_renegotiate_audio(true, true, true, &avail, 4100));
+        assert!(!should_renegotiate_audio(true, true, false, &other, 4100));
+        assert!(!should_renegotiate_audio(true, true, false, &down, 4100));
+    }
+
+#[test]
     fn one_free_slot_cannot_accept_half_of_a_click() {
         let (tx, mut rx) = mpsc::channel(2);
         tx.try_send(WireMessage::v1(MessageBody::RemoteAppTakeover)).unwrap();

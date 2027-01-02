@@ -10,6 +10,7 @@ mod paste_tests;
 mod pairings;
 mod online_preview;
 mod preview;
+mod virtual_display_log;
 pub(in crate::ui) mod visits;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "controller/tests/remote_clipboard_tests.rs"]
@@ -47,8 +48,9 @@ use crate::model::file_clipboard::{Fetch, Upload};
 use crate::model::paste::{self, Paste, Settled, Undelivered};
 use crate::model::input::InputSessionController;
 use crate::model::state::{
-    ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
-    HostConnectedVideoAction, HostLink, LocalCursorAppearance, LocalSelectAction,
+    ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, CursorVisibilityTracker,
+    FullscreenChromeState, HostConnectedVideoAction, HostLink, LocalCursorAppearance,
+    LocalSelectAction,
     NETWORK_VIDEO_DEVICE_ID, NetworkSelectAction, NetworkVideoAvailability, ScaleMode,
     SessionCommand, SessionLifecycle, TransportKind, VideoSignal, VideoSourcePreference,
     VideoSourceRouter, resolve_display_selection_on_connect, resolve_network_video_availability,
@@ -196,6 +198,28 @@ fn close_host_windows<const N: usize>(
     }
 }
 
+/// Session ids of retained remote-app windows owned by `host_id`, including
+/// disconnected views whose sessions have already left the manager.
+fn retained_window_session_ids(
+    host_id: &str,
+    window_hosts: &HashMap<String, String>,
+) -> Vec<String> {
+    window_hosts
+        .iter()
+        .filter(|(_, owner)| owner.as_str() == host_id)
+        .map(|(session_id, _)| session_id.clone())
+        .collect()
+}
+
+/// Remove a remote-app window's tracking entries (live or retained).
+fn remove_remote_app_window_tracking(
+    controller: &mut AppController,
+    session_id: &str,
+) {
+    controller.remote_app_windows.remove(session_id);
+    controller.remote_app_window_hosts.remove(session_id);
+}
+
 pub fn sync_component_locale() {
     gpui_kit::component::set_locale(match tr::current() {
         tr::Language::English => "en",
@@ -247,6 +271,7 @@ pub struct AppController {
     /// Tracks per-connection automatic virtual display activation and mid-session
     /// headless recovery while respecting manual removal.
     vd_auto_apply: crate::model::virtual_display::AutoApply,
+    vd_log: virtual_display_log::SessionLog,
     /// This end and the Host each confirm that the current path is a LAN path.
     local_pcm: bool,
     remote_pcm: bool,
@@ -325,6 +350,10 @@ pub struct AppController {
     pub file_transfer_windows: HashMap<String, AnyWindowHandle>,
     pub remote_app_manager: Arc<crate::remote_app::RemoteAppManager>,
     pub remote_app_windows: HashMap<String, AnyWindowHandle>,
+    /// Retained remote-app windows by session, recording the owning host.
+    /// A disconnected view stays alive (error banner) after its session is
+    /// removed from the manager, so unpairing must close it via this map.
+    pub remote_app_window_hosts: HashMap<String, String>,
     file_transfer_views: HashMap<String, WeakEntity<super::file_transfer::FileTransferWorkspaceView>>,
     pub video_pressure: deskpane_host::file_transfer::VideoQueuePressure,
     pub(super) desktop_used: Instant,
@@ -377,7 +406,7 @@ pub struct AppController {
     manual_disconnect: bool,
 
     // Last applied native states to avoid redundant FFI calls
-    last_cursor_hidden: bool,
+    cursor_visibility: CursorVisibilityTracker,
     last_key_capture: (bool, bool),
 
     _frame_task: Task<()>,
@@ -664,6 +693,7 @@ impl AppController {
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
             vd_auto_apply: Default::default(),
+            vd_log: Default::default(),
             local_pcm: false,
             remote_pcm: false,
             audio_stream_id: BROADCAST_STREAM_ID,
@@ -731,6 +761,7 @@ impl AppController {
             file_transfer_windows: HashMap::new(),
             remote_app_manager,
             remote_app_windows: HashMap::new(),
+            remote_app_window_hosts: HashMap::new(),
             file_transfer_views: HashMap::new(),
             video_pressure: deskpane_host::file_transfer::VideoQueuePressure::new(),
             desktop_used: Instant::now(),
@@ -766,7 +797,7 @@ impl AppController {
             last_disconnect_at: None,
             retry_clock: Default::default(),
             manual_disconnect: false,
-            last_cursor_hidden: false,
+            cursor_visibility: CursorVisibilityTracker::default(),
             last_key_capture: (false, true),
             _frame_task: frame_task,
             _bridge_task: bridge_task,
@@ -942,7 +973,8 @@ impl AppController {
         self.finish_desktop_session("app_quit");
         self.session_window = None;
         self.session_started_at = None;
-        self.bridge.set_cursor_hidden(false);
+        self.bridge.set_cursor_hidden(false, self.cursor_visibility.generation());
+        self.cursor_visibility.note_unhidden();
         self.bridge.set_key_capture(false, false);
         self.bridge.stop_video();
         self.mcp.shutdown();
@@ -1923,6 +1955,10 @@ impl AppController {
         let active = self.network_video_active();
         self.av_sync.lock().set_window_hidden(!visible);
         if !visible {
+            // A hidden / miniaturised window cannot hold the pointer. Drop
+            // the last in-video position so the local cursor is restored
+            // instead of staying hidden behind the hidden window.
+            self.cursor_state.clear_pointer();
             self.video_pacer.clear();
         }
         match self.stream.set_visible(visible, active) {
@@ -1949,6 +1985,9 @@ impl AppController {
             }
             Some(VideoAction::Start) => self.resume_visible_video(),
             None => {}
+        }
+        if !visible {
+            self.sync_native_control_hooks();
         }
     }
 
@@ -2198,6 +2237,13 @@ impl AppController {
                 "become_active" => {
                     self.audio_snapshot = self.bridge.audio_snapshot();
                 }
+                kind if kind.starts_with("cursor_restored_outside_window:") => {
+                    if let Some(generation) =
+                        kind.rsplit_once(':').and_then(|(_, seq)| seq.parse::<u64>().ok())
+                    {
+                        self.native_cursor_restored_outside_window(generation);
+                    }
+                }
                 _ => {}
             },
             BridgeEvent::RawKey(raw) => {
@@ -2408,6 +2454,7 @@ impl AppController {
                 self.app_scene = None;
                 self.host_video_policy = welcome.capabilities.video_policy;
                 self.host_virtual_display = welcome.capabilities.virtual_display;
+                self.vd_log = virtual_display_log::SessionLog::start(self.host_virtual_display, &welcome.displays);
                 self.host_office_chroma_444 = welcome.capabilities.office_chroma_444;
                 self.chroma_runtime_fallback = false;
                 self.network_video_chroma = None;
@@ -2548,6 +2595,7 @@ impl AppController {
                 }
             }
             HostClientEvent::DisplayStateChanged(ds) => {
+                self.vd_log.displays(&ds.displays);
                 let moved = self.selected_display_id != ds.selected_display_id;
                 self.remote_displays = ds.displays.clone();
                 if let Some(host_id) = self.lifecycle.active_host_id.clone() {
@@ -2589,6 +2637,7 @@ impl AppController {
                 if !self.host_client.is_current_session(session) {
                     return;
                 }
+                self.vd_log.status(&status);
                 let advance = self.vd_auto_apply.observe_status(&status);
                 let follow = (status.state == State::Active && !self.vd_auto_apply.manually_closed())
                     .then(|| status.display_id.clone()).flatten();
@@ -2981,6 +3030,7 @@ impl AppController {
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
                 self.vd_auto_apply.reset();
+                self.vd_log = Default::default();
                 self.record_active_session_history();
                 self.last_disconnect_at = Some(self.retry_clock.now());
                 let is_manual = self.manual_disconnect;
@@ -3264,6 +3314,9 @@ impl AppController {
         self.record_active_session_history();
         self.lifecycle.host_link = HostLink::Disconnected;
         self.lifecycle.active_host_id = None;
+        // Drop any stale in-video position: the sync below unhides via the
+        // disconnected host, and nothing may re-hide on a stale pointer.
+        self.cursor_state.clear_pointer();
         self.sync_native_control_hooks();
     }
 
@@ -3290,6 +3343,7 @@ impl AppController {
         );
         self.host_client.send_batch(self.input_controller.release_all(reason));
         if remove {
+            self.vd_log.request(None);
             self.host_client.disconnect_after_sending(WireMessage::v1(
                 MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest { mode: None, layout, exit: true }),
             ));
@@ -3339,6 +3393,7 @@ impl AppController {
         self.followed_virtual_id = None;
         self.pending_follow_virtual_id = None;
         self.vd_auto_apply.reset();
+        self.vd_log = Default::default();
 
         self.clear_desktop_access();
         let _ = self.input_controller.set_user_control_enabled(false);
@@ -3356,16 +3411,12 @@ impl AppController {
         self.session_toast = None;
         self.fullscreen_chrome.on_exit_fullscreen();
 
-        self.cursor_state.window_focused = false;
-        self.cursor_state.pointer_in_video_rect = false;
-        self.cursor_state.pointer_over_hud = false;
-        self.cursor_state.host_connected = false;
-        self.cursor_state.control_active = false;
+        self.cursor_state.reset_for_session_end();
 
         self.sync_native_control_hooks();
-        self.bridge.set_cursor_hidden(false);
+        self.bridge.set_cursor_hidden(false, self.cursor_visibility.generation());
         self.bridge.set_key_capture(false, false);
-        self.last_cursor_hidden = false;
+        self.cursor_visibility.note_unhidden();
         self.last_key_capture = (false, self.forward_system_shortcuts);
 
         self.sync_selected_host_standby_prefs();
@@ -3565,7 +3616,7 @@ impl AppController {
             if alive {
                 return true;
             }
-            self.remote_app_windows.remove(session_id);
+            remove_remote_app_window_tracking(self, session_id);
         }
         false
     }
@@ -3648,7 +3699,10 @@ impl AppController {
     ) {
         let session_id = session.session_id().to_string();
         let summary = session.summary();
-        let title = tr::remote_app_window_title(&summary.window.app_name, host_name);
+        let title = tr::remote_app_window_title(
+            crate::remote_app::remote_app_display_title(&summary.window),
+            host_name,
+        );
         let controller = cx.entity().clone();
         let bounds = Bounds::centered(None, size(px(1020.0), px(700.0)), cx);
         let options = WindowOptions {
@@ -3666,7 +3720,9 @@ impl AppController {
         let pending = session.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             let handle = window.window_handle();
+            let host_id = session.summary().host_id;
             controller.update(cx, |ctrl, _| {
+                ctrl.remote_app_window_hosts.insert(session_id.clone(), host_id);
                 ctrl.remote_app_windows.insert(session_id.clone(), handle);
             });
             cx.new(|cx| {
@@ -3998,7 +4054,14 @@ impl AppController {
         for session in self.remote_app_manager.list_remote_app_sessions() {
             if session.host_id == host_id {
                 close_host_windows(&session.session_id, [&mut self.remote_app_windows], cx);
+                self.remote_app_window_hosts.remove(&session.session_id);
             }
+        }
+        // Retained (disconnected) views are no longer in the manager, so
+        // close them via the host tracking map; other hosts stay open.
+        for session_id in retained_window_session_ids(host_id, &self.remote_app_window_hosts) {
+            close_host_windows(&session_id, [&mut self.remote_app_windows], cx);
+            self.remote_app_window_hosts.remove(&session_id);
         }
         self.remote_app_manager.disconnect_host_sessions(host_id);
         self.remote_app_manager.favorites().remove_host(host_id);
@@ -4460,6 +4523,7 @@ impl AppController {
             pref,
             self.can_manage_virtual_display(),
         ) {
+            self.vd_log.request(request.mode.map(|_| request.layout));
             self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(request)));
         }
     }
@@ -4588,16 +4652,62 @@ impl AppController {
         self.host_client.send_batch(msgs);
         self.cursor_state.window_focused = focused;
         if !focused {
-            self.cursor_state.pointer_in_video_rect = false;
+            self.cursor_state.clear_pointer();
             self.clipboard_controller.window_left();
         }
         self.bridge.set_window_active(focused);
         self.sync_native_control_hooks();
+        if focused {
+            // The native cursor may have been restored out of band while
+            // inactive (resign key / app deactivate). Re-assert the desired
+            // state so Rust and the native side cannot drift apart.
+            self.force_cursor_visibility();
+        }
+    }
+
+    /// The pointer left the canvas, the title bar, or the window entirely.
+    /// Canvas mouse-move alone cannot report this, so the last in-video
+    /// position must not keep the local cursor hidden.
+    /// Consume a native cursor restore recorded synchronously by the
+    /// bridge callback, before the pointer state for this dispatch is
+    /// applied. This keeps a direct re-entry that stops moving from
+    /// being cleared by the queued notification afterwards.
+    fn consume_pending_cursor_restore(&mut self) {
+        if let Some(generation) = self.bridge.shared().take_pending_cursor_restore() {
+            self.native_cursor_restored_outside_window(generation);
+        }
+    }
+
+    pub fn pointer_left_window(&mut self) {
+        self.consume_pending_cursor_restore();
+        self.cursor_state.clear_pointer();
+        self.sync_native_control_hooks();
+    }
+
+    /// The Swift fallback restored the system cursor because the pointer
+    /// left the key window, with no GPUI exit or focus change. The hide
+    /// generation decides whether this restore is current; a re-entry
+    /// confirmed before it arrived is preserved and re-hidden by the sync.
+    pub fn native_cursor_restored_outside_window(&mut self, generation: u64) {
+        self.cursor_state
+            .on_native_restore_outside_window(generation, &mut self.cursor_visibility);
+        self.sync_native_control_hooks();
     }
 
     pub fn update_pointer_state(&mut self, in_video_rect: bool, over_hud: bool) {
-        self.cursor_state.pointer_in_video_rect = in_video_rect;
-        self.cursor_state.pointer_over_hud = over_hud;
+        self.consume_pending_cursor_restore();
+        self.cursor_state.record_pointer_update(in_video_rect, over_hud);
+        self.sync_native_control_hooks();
+    }
+
+    /// Root-window move: update only the video-rect flag, preserving the
+    /// HUD flag that the HUD's own hover handler owns.
+    pub fn set_pointer_in_video(&mut self, in_video_rect: bool) {
+        self.consume_pending_cursor_restore();
+        if in_video_rect != self.cursor_state.pointer_in_video_rect {
+            self.cursor_state.pointer_in_video_rect = in_video_rect;
+            self.cursor_state.pointer_epoch = self.cursor_state.pointer_epoch.saturating_add(1);
+        }
         self.sync_native_control_hooks();
     }
 
@@ -4806,6 +4916,16 @@ impl AppController {
         self.push_session_toast(NoticeLevel::Warning, message);
     }
 
+    /// Re-send the desired cursor visibility unconditionally. Used after
+    /// activation, when the native side may have restored the cursor while
+    /// the window was inactive.
+    fn force_cursor_visibility(&mut self) {
+        let hidden = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
+        let (hidden, generation) =
+            self.cursor_visibility.force(hidden, self.cursor_state.pointer_epoch);
+        self.bridge.set_cursor_hidden(hidden, generation);
+    }
+
     pub fn sync_native_control_hooks(&mut self) {
         self.sync_clipboard_access();
         let controlling = self.effective_control_state() == ControlState::Controlling;
@@ -4818,9 +4938,10 @@ impl AppController {
             self.cursor_state.pointer_in_video_rect = false;
         }
         let should_hide_cursor = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
-        if should_hide_cursor != self.last_cursor_hidden {
-            self.last_cursor_hidden = should_hide_cursor;
-            self.bridge.set_cursor_hidden(should_hide_cursor);
+        if let Some((hidden, generation)) =
+            self.cursor_visibility.update(should_hide_cursor, self.cursor_state.pointer_epoch)
+        {
+            self.bridge.set_cursor_hidden(hidden, generation);
         }
 
         let should_capture_keys =
@@ -5093,7 +5214,7 @@ fn mcp_desktop_session_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, restart_audio_after_display_change, should_auto_select_network_video};
+    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, restart_audio_after_display_change, retained_window_session_ids, should_auto_select_network_video};
 
     #[test]
     fn display_change_restarts_audio_from_preference_not_stale_active_state() {
@@ -5292,5 +5413,21 @@ mod tests {
         .expect("open desktop session must be reported");
         assert_eq!(open.host_id, "host-open");
         assert_eq!(open.control_state, super::ControlState::Paused);
+    }
+
+    #[test]
+    fn retained_window_cleanup_selects_only_the_unpaired_host() {
+        let mut hosts = std::collections::HashMap::new();
+        hosts.insert("mac_rapp_disconnected".to_string(), "host-a".to_string());
+        hosts.insert("mac_rapp_live".to_string(), "host-a".to_string());
+        hosts.insert("mac_rapp_other".to_string(), "host-b".to_string());
+        let mut found = retained_window_session_ids("host-a", &hosts);
+        found.sort();
+        assert_eq!(found, vec!["mac_rapp_disconnected", "mac_rapp_live"]);
+        assert_eq!(
+            retained_window_session_ids("host-b", &hosts),
+            vec!["mac_rapp_other"]
+        );
+        assert!(retained_window_session_ids("host-missing", &hosts).is_empty());
     }
 }

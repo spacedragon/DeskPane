@@ -1168,6 +1168,10 @@ pub enum AudioStreamState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioStreamStatus {
+    /// First datagram sequence of this process audio start, including wrap to zero.
+    /// Older senders omit the boundary and restart at one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seq: Option<u16>,
     #[serde(default = "default_audio_stream_id")]
     pub stream_id: u16,
     pub state: AudioStreamState,

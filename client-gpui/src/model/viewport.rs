@@ -81,6 +81,26 @@ pub fn effective_video_rect(
     }
 }
 
+/// Whether a window point is inside the displayed video rect, after
+/// subtracting the title bar. Points in the title bar, HUD area, or
+/// letterbox bars are outside, which is what restores the local cursor.
+/// `window_pt` uses GPUI window coordinates (top-left origin).
+pub fn window_point_in_video_rect(
+    window_pt: PointF,
+    titlebar_height: f64,
+    container: SizeF,
+    video_width: u32,
+    video_height: u32,
+    scale_mode: ScaleMode,
+) -> bool {
+    let canvas_pt = PointF {
+        x: window_pt.x,
+        y: window_pt.y - titlebar_height,
+    };
+    canvas_pt.y >= 0.0
+        && effective_video_rect(container, video_width, video_height, scale_mode).contains(canvas_pt)
+}
+
 /// Maps a point in GPUI canvas coordinates (top-left origin) to normalized Windows desktop
 /// coordinates `(x, y)` in `[0.0, 1.0]`.
 ///
@@ -104,4 +124,26 @@ pub fn normalized_video_point(
     let nx = ((canvas_pt.x - rect.x) / rect.width).clamp(0.0, 1.0);
     let ny = ((canvas_pt.y - rect.y) / rect.height).clamp(0.0, 1.0);
     Some(PointF { x: nx, y: ny })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titlebar_and_letterbox_are_outside_the_video_rect() {
+        // 16:9 frame in a 1000x800 canvas letterboxes top and bottom:
+        // video rect is y in [118.75, 681.25].
+        let container = SizeF { width: 1000.0, height: 800.0 };
+        let args = (container, 1920, 1080, ScaleMode::FitWindow);
+        assert!(window_point_in_video_rect(PointF { x: 500.0, y: 44.0 + 200.0 }, 44.0, args.0, args.1, args.2, args.3));
+        // Title bar (window y < 44) is outside even above the video.
+        assert!(!window_point_in_video_rect(PointF { x: 500.0, y: 20.0 }, 44.0, args.0, args.1, args.2, args.3));
+        // Letterbox bar inside the canvas is outside.
+        assert!(!window_point_in_video_rect(PointF { x: 500.0, y: 44.0 + 50.0 }, 44.0, args.0, args.1, args.2, args.3));
+        // No frame yet: nothing is inside.
+        assert!(!window_point_in_video_rect(PointF { x: 500.0, y: 200.0 }, 44.0, container, 0, 0, ScaleMode::FitWindow));
+        // Fullscreen has no title bar offset.
+        assert!(window_point_in_video_rect(PointF { x: 500.0, y: 200.0 }, 0.0, args.0, args.1, args.2, args.3));
+    }
 }

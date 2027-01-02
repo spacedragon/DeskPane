@@ -462,6 +462,7 @@ fn audio_streaming_protocol_and_datagram_header_roundtrip() {
     assert_eq!(alias_mode, AudioCaptureMode::SystemAll);
 
     let status = WireMessage::v1(MessageBody::AudioStreamStatus(AudioStreamStatus {
+        first_seq: Some(0),
         stream_id: BROADCAST_STREAM_ID,
         state: AudioStreamState::Running,
         codec: Some(AudioCodec::Opus),
@@ -476,6 +477,9 @@ fn audio_streaming_protocol_and_datagram_header_roundtrip() {
         decode_frame(&encode_frame(&status).unwrap()).unwrap(),
         status
     );
+
+    let legacy: AudioStreamStatus = serde_json::from_str(r#"{"state":"running"}"#).unwrap();
+    assert_eq!(legacy.first_seq, None);
 
     let stop = WireMessage::v1(MessageBody::StopAudioStream(StopAudioStream {
         stream_id: BROADCAST_STREAM_ID,

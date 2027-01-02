@@ -197,6 +197,12 @@ pub struct CursorPresentationState {
     pub window_focused: bool,
     pub pointer_in_video_rect: bool,
     pub pointer_over_hud: bool,
+    /// Incremented only when the confirmed pointer state actually changes.
+    /// Ordinary moves inside the video rect and the same physical move
+    /// bubbling through both the root and canvas handlers do not bump it,
+    /// so a native restore can tell whether a confirmed exit or re-entry
+    /// was dispatched after the hide it restores.
+    pub pointer_epoch: u64,
 }
 
 impl Default for CursorPresentationState {
@@ -209,6 +215,7 @@ impl Default for CursorPresentationState {
             window_focused: false,
             pointer_in_video_rect: false,
             pointer_over_hud: false,
+            pointer_epoch: 0,
         }
     }
 }
@@ -233,6 +240,126 @@ impl CursorPresentationState {
             }
             CursorMode::LocalSynced => LocalCursorAppearance::SystemDefault,
         }
+    }
+
+    /// The pointer left the video rect, the canvas, or the window. Idempotent:
+    /// repeated exits (canvas exit, window exit, focus loss) must never leave
+    /// a stale `pointer_in_video_rect` that keeps the local cursor hidden.
+    pub fn clear_pointer(&mut self) {
+        if self.pointer_in_video_rect || self.pointer_over_hud {
+            self.pointer_in_video_rect = false;
+            self.pointer_over_hud = false;
+            self.pointer_epoch = self.pointer_epoch.saturating_add(1);
+        }
+    }
+
+    /// Record a confirmed pointer position from a GPUI move. The epoch
+    /// moves only on a state change, so duplicate dispatches of one
+    /// physical move and ordinary in-video moves do not look like a
+    /// re-entry to a late native restore.
+    pub fn record_pointer_update(&mut self, in_video_rect: bool, over_hud: bool) {
+        if in_video_rect != self.pointer_in_video_rect || over_hud != self.pointer_over_hud {
+            self.pointer_in_video_rect = in_video_rect;
+            self.pointer_over_hud = over_hud;
+            self.pointer_epoch = self.pointer_epoch.saturating_add(1);
+        }
+    }
+
+    /// The native (Swift) fallback restored the system cursor because the
+    /// pointer left the key window, without a GPUI exit or focus change.
+    /// Stale generations are ignored. For the current generation, invalidate
+    /// the cached native hide state; clear the stale pointer position only
+    /// when no confirmed state change arrived since the hide (the exit was
+    /// outside the window and GPUI never saw it). If a confirmed exit or
+    /// re-entry was dispatched in between, the current pointer state is
+    /// authoritative and the sync re-hides exactly once.
+    pub fn on_native_restore_outside_window(
+        &mut self,
+        generation: u64,
+        tracker: &mut CursorVisibilityTracker,
+    ) {
+        if generation != tracker.generation() {
+            return;
+        }
+        tracker.note_unhidden();
+        if self.pointer_epoch == tracker.epoch_at_hide() {
+            self.clear_pointer();
+        }
+    }
+
+    /// Session ended, disconnected, or the window closed. Clears every gating
+    /// flag so `appearance()` can only return `SystemDefault`, while keeping
+    /// the negotiated mode and the user's hide toggle for the next session.
+    pub fn reset_for_session_end(&mut self) {
+        self.window_focused = false;
+        self.host_connected = false;
+        self.control_active = false;
+        self.clear_pointer();
+    }
+}
+
+/// Edge-triggered hide/unhide state for the native cursor bridge.
+///
+/// The bridge is stateful (a transparent cursor plus a re-asserting event
+/// monitor), so sending `hide` twice or dropping an `unhide` desynchronises
+/// it from Rust. `update` therefore returns a bridge call only on an actual
+/// change, and `force` re-sends the current state after the native side may
+/// have restored the cursor out of band (resign key / app deactivate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CursorVisibilityTracker {
+    last_hidden: bool,
+    /// Incremented on every visible-to-hidden transition. Rust assigns it,
+    /// passes it to the native side, and the native fallback echoes it back
+    /// so stale restores can be recognised.
+    generation: u64,
+    /// Pointer epoch at which the current generation's hide was sent.
+    epoch_at_hide: u64,
+}
+
+impl CursorVisibilityTracker {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn epoch_at_hide(&self) -> u64 {
+        self.epoch_at_hide
+    }
+
+    fn apply_hide(&mut self, epoch: u64) {
+        self.last_hidden = true;
+        self.generation = self.generation.saturating_add(1);
+        self.epoch_at_hide = epoch;
+    }
+
+    /// Returns `Some((hidden, generation))` only when the desired state changed.
+    pub fn update(&mut self, hidden: bool, epoch: u64) -> Option<(bool, u64)> {
+        if hidden == self.last_hidden {
+            return None;
+        }
+        if hidden {
+            self.apply_hide(epoch);
+        } else {
+            self.last_hidden = false;
+        }
+        Some((hidden, self.generation))
+    }
+
+    /// Re-send the desired state unconditionally and record it, converging
+    /// with a native side that restored the cursor without Rust's knowledge.
+    /// A visible-to-hidden force starts a new generation; re-asserting an
+    /// already-hidden state keeps the current one.
+    pub fn force(&mut self, hidden: bool, epoch: u64) -> (bool, u64) {
+        if hidden && !self.last_hidden {
+            self.apply_hide(epoch);
+        } else {
+            self.last_hidden = hidden;
+        }
+        (hidden, self.generation)
+    }
+
+    /// Record an explicit native unhide sent outside `update` (session end).
+    pub fn note_unhidden(&mut self) {
+        self.last_hidden = false;
     }
 }
 
@@ -924,6 +1051,238 @@ impl VideoSourceRouter {
         self.active_video_device_id.is_none()
             || self.active_video_device_id.as_deref() == Some(NETWORK_VIDEO_DEVICE_ID)
             || snap_device_id.is_some_and(|id| Some(id) != self.active_video_device_id.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    fn hidden_eligible() -> CursorPresentationState {
+        let mut cur = CursorPresentationState::default();
+        cur.host_connected = true;
+        cur.control_active = true;
+        cur.window_focused = true;
+        cur.pointer_in_video_rect = true;
+        cur
+    }
+
+    #[test]
+    fn fast_exit_and_reentry_never_leaves_a_stale_hidden_state() {
+        let mut cur = hidden_eligible();
+        assert_eq!(cur.appearance(), LocalCursorAppearance::Hidden);
+        for _ in 0..3 {
+            cur.clear_pointer();
+            assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+            cur.clear_pointer();
+            assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+            cur.pointer_in_video_rect = true;
+            assert_eq!(cur.appearance(), LocalCursorAppearance::Hidden);
+        }
+    }
+
+    #[test]
+    fn focus_loss_and_disconnect_restore_the_cursor() {
+        let mut cur = hidden_eligible();
+        cur.window_focused = false;
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        cur.window_focused = true;
+        cur.host_connected = false;
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        cur.host_connected = true;
+        cur.reset_for_session_end();
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        assert!(!cur.window_focused && !cur.host_connected && !cur.control_active);
+        assert!(!cur.pointer_in_video_rect && !cur.pointer_over_hud);
+    }
+
+    #[test]
+    fn session_end_reset_preserves_mode_and_hide_toggle() {
+        let mut cur = hidden_eligible();
+        cur.mode = CursorMode::LocalSynced;
+        cur.hide_local_cursor_enabled = false;
+        cur.reset_for_session_end();
+        assert_eq!(cur.mode, CursorMode::LocalSynced);
+        assert!(!cur.hide_local_cursor_enabled);
+    }
+
+    #[test]
+    fn local_synced_never_hides_even_inside_the_video_rect() {
+        let mut cur = hidden_eligible();
+        cur.mode = CursorMode::LocalSynced;
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+    }
+
+    fn sync(
+        cur: &CursorPresentationState,
+        tracker: &mut CursorVisibilityTracker,
+    ) -> Option<(bool, u64)> {
+        tracker.update(cur.appearance() == LocalCursorAppearance::Hidden, cur.pointer_epoch)
+    }
+
+    #[test]
+    fn visibility_tracker_emits_hide_and_unhide_exactly_once() {
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(tracker.update(false, 0), None);
+        assert_eq!(tracker.update(true, 0), Some((true, 1)));
+        assert_eq!(tracker.update(true, 0), None);
+        assert_eq!(tracker.update(false, 0), Some((false, 1)));
+        assert_eq!(tracker.update(false, 0), None);
+        assert_eq!(tracker.update(true, 0), Some((true, 2)));
+        assert_eq!(tracker.update(false, 0), Some((false, 2)));
+        assert_eq!(tracker.update(false, 0), None);
+    }
+
+    #[test]
+    fn native_restore_without_reentry_clears_stale_pointer() {
+        // Hidden, then Swift restores with no confirmed GPUI state change
+        // at all (exit outside the window, no re-entry): the stale
+        // in-video position must be dropped, not re-hidden.
+        let mut cur = hidden_eligible();
+        cur.record_pointer_update(true, false);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        assert!(cur.window_focused);
+        assert!(!cur.pointer_in_video_rect);
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        assert_eq!(sync(&cur, &mut tracker), None);
+        // A later genuine re-entry hides exactly once.
+        cur.record_pointer_update(true, false);
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
+        for _ in 0..3 {
+            assert_eq!(sync(&cur, &mut tracker), None);
+        }
+    }
+
+    #[test]
+    fn duplicate_bubble_and_in_video_moves_do_not_look_like_reentry() {
+        // One physical move dispatched through both the root and canvas
+        // handlers, plus ordinary in-video moves, must not bump the epoch:
+        // a restore for the current hide still clears the stale position.
+        let mut cur = hidden_eligible();
+        cur.pointer_in_video_rect = false;
+        cur.record_pointer_update(true, false);
+        cur.record_pointer_update(true, false);
+        cur.record_pointer_update(true, false);
+        assert_eq!(cur.pointer_epoch, 1);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        assert!(!cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), None);
+    }
+
+    #[test]
+    fn real_reentry_before_late_restore_preserves_new_position() {
+        // Confirmed exit, then re-entry, then the restore notification for
+        // the previous hide arrives late: the new position wins and the
+        // next sync re-hides exactly once.
+        let mut cur = hidden_eligible();
+        cur.record_pointer_update(true, false);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.record_pointer_update(false, false);
+        cur.record_pointer_update(true, false);
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        assert!(cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
+        for _ in 0..3 {
+            assert_eq!(sync(&cur, &mut tracker), None);
+        }
+    }
+
+    #[test]
+    fn late_restore_after_new_hide_is_ignored() {
+        // Exit, re-entry, and a fresh hide (generation 2) all happen before
+        // the restore for generation 1 is delivered: it must not mark the
+        // cursor visible or clear the new position.
+        let mut cur = hidden_eligible();
+        cur.record_pointer_update(true, false);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.record_pointer_update(false, false);
+        assert_eq!(sync(&cur, &mut tracker), Some((false, 1)));
+        cur.record_pointer_update(true, false);
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        assert!(cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), None);
+    }
+
+    #[test]
+    fn direct_reentry_consumed_before_recording_hides_once_without_motion() {
+        // Swift restores synchronously; the pending boundary is consumed
+        // before the re-entry move is recorded, and the pointer then
+        // stops. No outside state was ever confirmed.
+        let mut cur = hidden_eligible();
+        cur.record_pointer_update(true, false);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        cur.record_pointer_update(true, false);
+        assert!(cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
+        assert_eq!(sync(&cur, &mut tracker), None);
+    }
+
+    #[test]
+    fn rejected_hide_outside_window_waits_for_real_video_hit() {
+        // Rust sends a hide for a stale in-video position, but the pointer
+        // is actually outside the key window. Swift rejects it without
+        // installing monitors and reports the same generation back. Rust
+        // must not re-hide until a real video hit, however long the
+        // pointer stays outside (title bar, letterbox, other monitor).
+        let mut cur = hidden_eligible();
+        cur.record_pointer_update(true, false);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        assert!(!cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), None);
+        // Stale or wrong-generation reports change nothing.
+        cur.on_native_restore_outside_window(1, &mut tracker);
+        cur.on_native_restore_outside_window(99, &mut tracker);
+        assert_eq!(sync(&cur, &mut tracker), None);
+        // The first real video hit hides exactly once.
+        cur.record_pointer_update(true, false);
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 2)));
+        assert_eq!(sync(&cur, &mut tracker), None);
+    }
+
+    #[test]
+    fn stale_restore_generation_is_ignored() {
+        let mut cur = hidden_eligible();
+        cur.record_pointer_update(true, false);
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), Some((true, 1)));
+        cur.on_native_restore_outside_window(0, &mut tracker);
+        assert!(cur.pointer_in_video_rect);
+        assert_eq!(sync(&cur, &mut tracker), None);
+    }
+
+    #[test]
+    fn native_restore_outside_window_keeps_local_synced_visible() {
+        let mut cur = hidden_eligible();
+        cur.mode = CursorMode::LocalSynced;
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(sync(&cur, &mut tracker), None);
+        cur.on_native_restore_outside_window(0, &mut tracker);
+        cur.record_pointer_update(true, false);
+        assert_eq!(cur.appearance(), LocalCursorAppearance::SystemDefault);
+        assert_eq!(sync(&cur, &mut tracker), None);
+    }
+
+    #[test]
+    fn visibility_tracker_force_resyncs_after_out_of_band_restore() {
+        let mut tracker = CursorVisibilityTracker::default();
+        assert_eq!(tracker.update(true, 0), Some((true, 1)));
+        assert_eq!(tracker.update(true, 0), None);
+        assert_eq!(tracker.force(true, 0), (true, 1));
+        assert_eq!(tracker.update(true, 0), None);
+        assert_eq!(tracker.update(false, 0), Some((false, 1)));
+        tracker.note_unhidden();
+        assert_eq!(tracker.update(false, 0), None);
     }
 }
 
