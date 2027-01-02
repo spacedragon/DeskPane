@@ -3830,10 +3830,13 @@ async fn handle_control_session<S>(
                                     continue;
                                 }
                                 if host_control_enabled && client_control_active && !control_paused_for_display_change {
-                                    if independent {
-                                        let desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
-                                        slot_guard.hold(ev.video_epoch, desktop);
-                                    }
+                                    // Record the desktop for both session
+                                    // kinds: non-independent sessions rely
+                                    // on it to tell a same-desktop restart
+                                    // from a switch. Acceptance above is
+                                    // unchanged.
+                                    let held_desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
+                                    slot_guard.hold(ev.video_epoch, held_desktop);
                                     // Input must never pass as watching.
                                     if !control_confirmed {
                                         control_confirmed = true;
