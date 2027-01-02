@@ -959,6 +959,10 @@ pub enum VideoStreamState {
     Running,
     Stopped,
     SecureDesktopProtected,
+    /// The same desktop is being recaptured (a media-only restart).
+    /// The input desktop and its token are unchanged, unlike a
+    /// protected desktop.
+    Restarting,
     Unsupported,
     Error,
 }

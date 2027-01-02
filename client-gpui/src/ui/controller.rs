@@ -3060,7 +3060,7 @@ impl AppController {
                         self.network_video_encoder_diagnostics = Some(diag);
                     }
                     match status.state {
-                        VideoStreamState::Starting => {
+                        VideoStreamState::Starting | VideoStreamState::Restarting => {
                             if !self.stream.desktop_input && self.input_controller.video_signal_active {
                                 self.pause_video(None);
                             }

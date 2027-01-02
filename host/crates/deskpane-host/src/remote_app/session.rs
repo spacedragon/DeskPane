@@ -911,7 +911,8 @@ pub async fn handle_remote_app_session<S>(
                     | VideoStreamState::Error
                     | VideoStreamState::Unsupported
                     | VideoStreamState::Stopped
-                    | VideoStreamState::Starting => {
+                    | VideoStreamState::Starting
+                    | VideoStreamState::Restarting => {
                         min_video_gen = win_gen;
                         video_input_allowed = false;
                         resources.release_all();

@@ -1639,7 +1639,6 @@ impl VideoSink {
         };
         let mut g = lock_gate(&self.gate, site);
         let win_notify = g.window_status_tx.clone();
-        let boundary = matches!(event, StreamPipelineEvent::SecureDesktopProtected { .. });
         let (update, win_gen) = match event {
             StreamPipelineEvent::Started {
                 stream_id,
@@ -1992,9 +1991,8 @@ impl VideoSink {
                     }
                 }
             }
-            StreamPipelineEvent::SecureDesktopProtected { stream_id, reason }
-            | StreamPipelineEvent::MediaRestart { stream_id, reason } => {
-                if boundary && g.desktop_id.is_some() {
+            StreamPipelineEvent::SecureDesktopProtected { stream_id, reason } => {
+                if g.desktop_id.is_some() {
                     g.bind(None);
                 } else {
                     g.invalidate();
@@ -2005,6 +2003,17 @@ impl VideoSink {
                     VideoStreamState::SecureDesktopProtected,
                     Some(reason),
                 );
+                update.encoder_diagnostics = g.last_diagnostics.clone();
+                let wg = g.window_generation;
+                drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
+                (update, wg)
+            }
+            StreamPipelineEvent::MediaRestart { stream_id, reason } => {
+                // Same desktop, new media generation: keep the input
+                // desktop and its token so held input survives the gap.
+                g.invalidate();
+                g.format = None;
+                let mut update = status(stream_id, VideoStreamState::Restarting, Some(reason));
                 update.encoder_diagnostics = g.last_diagnostics.clone();
                 let wg = g.window_generation;
                 drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));

@@ -284,6 +284,27 @@ test('returning to the page restarts audio the Host ended with the video', (t) =
   assert.ok(!s.log().some(([type]) => type === 'start_audio_stream'));
 });
 
+test('a media restart keeps the picture and input desktop', (t) => {
+  const stops = [];
+  const accepted = [];
+  const picture = { stop: (options) => stops.push(options), accept: (frame) => accepted.push(frame), lost() {} };
+  const s = start(t, { welcome: { capabilities: { video_stream: true, desktop_input: true } }, picture });
+  s.say('video_health', health(1, 81));
+  s.desktop.shown({ epoch: 1, seq: 4, key: true });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, 81);
+  // Restart: new epoch, same input token, then the status itself.
+  s.say('video_health', health(2, 81));
+  s.say('video_stream_status', { stream_id: 0, state: 'restarting', reason: 'simulated video restart' });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, 81);
+  assert.deepEqual(stops, [undefined], 'no picture clear on a media-only restart');
+  s.video({ epoch: 2, seq: 0, key: true });
+  s.desktop.shown({ epoch: 2, seq: 0, key: true });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, 81);
+});
+
 test('muted pages never request audio on running, display change, or return', (t) => {
   const s = start(t, { listening: false, sound: { format: {}, accept() {}, reset() {} } });
   s.say('video_stream_status', { stream_id: 0, state: 'running' });

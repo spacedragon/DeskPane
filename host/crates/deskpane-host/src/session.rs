@@ -2455,7 +2455,11 @@ async fn handle_control_session<S>(
             self.release_input();
             self.input_epoch = None;
             if let Some(video) = self.active_video.take() { video.stop(); }
-            if let Some(audio) = self.active_audio.take() { audio.stop(); }
+            if let Some(audio) = self.active_audio.take() {
+                self.last_audio_instance = audio.generation;
+                self.last_audio_stopped = true;
+                audio.stop();
+            }
         }
 
         /// The same for a changed display. Input sent for the old one is void.

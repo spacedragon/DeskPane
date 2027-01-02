@@ -491,8 +491,12 @@ int dp_audio_exclusion_available(void);
 }
 @end
 
-static BOOL dp_fps_confirm_valid(uint64_t request, uint64_t current, BOOL live, BOOL succeeded) {
-    return live && succeeded && request == current;
+// A successful completion applies when it is newer than the last
+// successfully applied update. A later submission that fails must not
+// erase a rate the stream already adopted, and an older completion
+// arriving after a newer success must not regress it.
+static BOOL dp_fps_apply_valid(uint64_t generation, uint64_t applied, BOOL live, BOOL succeeded) {
+    return live && succeeded && generation > applied;
 }
 
 static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio, BOOL announced, BOOL generation_matches, BOOL live) {
@@ -636,7 +640,7 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
             // submission has since been made, provided no newer update
             // has already succeeded; a later failure must not erase a
             // rate the stream actually adopted.
-            if (generation > strong->appliedGeneration) {
+            if (dp_fps_apply_valid(generation, strong->appliedGeneration, live, YES)) {
                 strong->appliedGeneration = generation;
                 atomic_store(&strong->fps, fps);
                 if (strong->encoder != NULL) {
@@ -1503,13 +1507,25 @@ int dp_test_fps_configuration(void) {
 }
 
 int dp_test_fps_order(void) {
-    // Out-of-order completions: only the newest request confirms.
-    if (dp_fps_confirm_valid(1, 2, YES, YES)) return 1;
-    if (!dp_fps_confirm_valid(2, 2, YES, YES)) return 2;
-    // A rejected update never confirms.
-    if (dp_fps_confirm_valid(2, 2, YES, NO)) return 3;
-    // Shutdown with a request pending never confirms.
-    if (dp_fps_confirm_valid(2, 2, NO, YES)) return 4;
+    // Built at generation 1. A 30 (generation 2) succeeds, then a 36
+    // (generation 3) is rejected: the 30 stays applied.
+    uint64_t applied = 1;
+    if (!dp_fps_apply_valid(2, applied, YES, YES)) return 1;
+    applied = 2;
+    if (dp_fps_apply_valid(3, applied, YES, NO)) return 2;
+    // Completion order reversed: 36's success lands first, then 30's
+    // late success must not regress it.
+    applied = 1;
+    if (!dp_fps_apply_valid(3, applied, YES, YES)) return 3;
+    applied = 3;
+    if (dp_fps_apply_valid(2, applied, YES, YES)) return 4;
+    // A superseded-but-successful 30 applies when 36 was submitted but
+    // not yet applied.
+    applied = 1;
+    if (!dp_fps_apply_valid(2, applied, YES, YES)) return 5;
+    // Rejection and shutdown never apply.
+    if (dp_fps_apply_valid(2, applied, YES, NO)) return 6;
+    if (dp_fps_apply_valid(3, applied, NO, YES)) return 7;
     return 0;
 }
 
