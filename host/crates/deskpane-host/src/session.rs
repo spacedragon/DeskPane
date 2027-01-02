@@ -192,6 +192,41 @@ fn continuity_broken(held_desktop: Option<u64>, current_desktop: Option<u64>) ->
 /// input until the first presented frame or the fixed grace
 /// deadline, whichever comes first; an ordinary stall on a
 /// presented stream expires on the lease.
+/// What the rejected-input path does with a release event for a
+/// non-independent session. The release is forwarded only for
+/// input this session holds on the confirmed desktop; a held
+/// release after a desktop switch takes the controlled release.
+/// A failed forward retries through the held tracker's cleanup.
+fn rejected_release(
+    held: &std::sync::Mutex<InputStateTracker>,
+    desktop: &dyn crate::desktop::DesktopBackend,
+    event: &deskpane_protocol::InputEvent,
+    held_desktop: Option<u64>,
+    current_desktop: Option<u64>,
+) -> bool {
+    let is_held = {
+        let held = held.lock().unwrap();
+        match event {
+            deskpane_protocol::InputEvent::Key { key, .. } => held.pressed_keys().contains(key),
+            deskpane_protocol::InputEvent::MouseButton { button, .. } => held.pressed_buttons().contains(button),
+            _ => false,
+        }
+    };
+    if !is_held {
+        return false;
+    }
+    if continuity_broken(held_desktop, current_desktop) {
+        return true;
+    }
+    let displays = desktop.list_displays().unwrap_or_default();
+    let mut held = held.lock().unwrap();
+    let failed = held.apply_event(event, displays.first(), &displays, desktop).is_err();
+    if failed || held.release_pending() {
+        held.release_all(desktop);
+    }
+    false
+}
+
 fn non_independent_tick_expired(
     held_desktop: Option<u64>,
     current_desktop: Option<u64>,
@@ -346,6 +381,16 @@ fn restart_grace_keeps_then_expires_and_failed_release_retries() {
     let mut grace = None;
     assert!(!non_independent_tick_expired(Some(7), Some(7), true, true, &mut grace, t0));
     assert!(non_independent_tick_expired(Some(7), Some(7), true, false, &mut grace, t0 + Duration::from_millis(1500)));
+    // Second restart after a confirmed frame gets its own fixed
+    // deadline: acceptance clears the anchor, so a tick past the
+    // first deadline but inside the second still keeps input.
+    let mut grace = Some(t0);
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, t0 + Duration::from_millis(1500)));
+    grace = None; // accepted input on the confirmed frame
+    let second_start = t0 + Duration::from_millis(1600);
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, second_start));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, second_start + Duration::from_millis(1000)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, second_start + Duration::from_millis(2100)));
     // Failed physical release stays held, then retries successfully.
     press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
     desktop.reject_key_up(true);
@@ -354,6 +399,33 @@ fn restart_grace_keeps_then_expires_and_failed_release_retries() {
     desktop.reject_key_up(false);
     assert_eq!(held.release_all(&desktop), 1);
     assert!(held.pressed_keys().is_empty());
+}
+
+/// The production rejected-release branch: a failed key or
+/// button up stays held and is cleaned up by the retry path
+/// without any new input arriving.
+#[test]
+fn rejected_release_failure_retries_without_new_input() {
+    use crate::desktop::mock::MockDesktopBackend;
+    use deskpane_protocol::{KeyCode, MouseButton};
+    use std::sync::{Arc, Mutex};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let held = Arc::new(Mutex::new(InputStateTracker::default()));
+    let press = |event: deskpane_protocol::InputEvent| {
+        held.lock().unwrap().apply_event(&event, displays.first(), &displays, &desktop).unwrap();
+    };
+    press(deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    press(deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+    // Each first up is rejected; the production branch retries
+    // through cleanup and succeeds without any new input.
+    desktop.reject_next_key_up();
+    assert!(!rejected_release(&held, &desktop, &deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false }, Some(7), Some(7)));
+    assert!(held.lock().unwrap().pressed_keys().is_empty());
+    desktop.reject_next_button_up();
+    assert!(!rejected_release(&held, &desktop, &deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: false }, Some(7), Some(7)));
+    assert!(held.lock().unwrap().pressed_buttons().is_empty());
 }
 
 /// Production-path replay over a real held tracker: releases of
@@ -2675,6 +2747,11 @@ async fn handle_control_session<S>(
             }
             self.input_epoch = epoch;
             self.held_desktop = desktop;
+            // Accepted input means the video permits check passed,
+            // so a frame has been presented: any restart grace from
+            // the previous generation ends here, and the next restart
+            // starts its own fixed deadline.
+            self.restart_grace_since = None;
         }
 
         /// Releases everything this session holds down, on every device.
@@ -4008,29 +4085,8 @@ async fn handle_control_session<S>(
                                         // through the held tracker.
                                         // Presses and moves stay gated.
                                         if matches!(ev.event, deskpane_protocol::InputEvent::Key { pressed: false, .. } | deskpane_protocol::InputEvent::MouseButton { pressed: false, .. }) {
-                                            // Only release what is actually
-                                            // held, so a stale or duplicate
-                                            // up cannot reach the desktop
-                                            // after a re-press.
-                                            let held = slot_guard.held.lock().unwrap();
-                                            let is_held = match &ev.event {
-                                                deskpane_protocol::InputEvent::Key { key, .. } => held.pressed_keys().contains(key),
-                                                deskpane_protocol::InputEvent::MouseButton { button, .. } => held.pressed_buttons().contains(button),
-                                                _ => false,
-                                            };
-                                            drop(held);
-                                            let same_desktop = !slot_guard.active_video.as_ref().is_some_and(|video|
-                                                continuity_broken(slot_guard.held_desktop, video.current_desktop()));
-                                            if is_held && same_desktop {
-                                                let displays = desktop.list_displays().unwrap_or_default();
-                                                let mut held = slot_guard.held.lock().unwrap();
-                                                let failed = held.apply_event(&ev.event, displays.first(), &displays, desktop.as_ref()).is_err();
-                                                // A failed release enters the
-                                                // retry path, not the void.
-                                                if failed || held.release_pending() {
-                                                    held.release_all(desktop.as_ref());
-                                                }
-                                            } else if is_held {
+                                            let current_desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
+                                            if rejected_release(&slot_guard.held, desktop.as_ref(), &ev.event, slot_guard.held_desktop, current_desktop) {
                                                 slot_guard.release_input();
                                             }
                                         } else if slot_guard.active_video.as_ref().is_some_and(|video|
