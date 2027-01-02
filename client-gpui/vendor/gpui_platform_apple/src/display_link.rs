@@ -253,9 +253,13 @@ impl FrameDemand {
 
     fn reset_video(&self) {
         self.extra_used.set(false);
+        self.reset_video_cadence();
+        self.unsynced_video.set(false);
+    }
+
+    fn reset_video_cadence(&self) {
         self.last_video_tick.set(None);
         self.missed_refresh.set(false);
-        self.unsynced_video.set(false);
     }
 
     fn set_unsynced_video(&self, unsynced: bool) {
@@ -428,6 +432,11 @@ impl EarlyFrame {
     /// windows' links are untouched.
     pub fn set_frame_rate_range_for_hz(self, hz: u32) {
         if let Some(source) = self.0.upgrade() {
+            // With an unknown rate, ticks no longer call video_tick.
+            // Retire the previous display's missed-refresh permission now.
+            if hz == 0 || source.demand.last_video_tick.get().is_some_and(|(_, rate)| rate != hz as f32) {
+                source.demand.reset_video_cadence();
+            }
             if let Some(link) = source.link.borrow().as_ref().and_then(|weak| weak.upgrade()) {
                 link.borrow().set_frame_rate_range_for_hz(hz);
             }
@@ -555,7 +564,7 @@ impl DisplayLinkFrames {
     }
 
     pub fn set_frame_rate_range_for_hz(&self, hz: u32) {
-        self.link.borrow().set_frame_rate_range_for_hz(hz);
+        EarlyFrame(Rc::downgrade(&self.source)).set_frame_rate_range_for_hz(hz);
     }
 
     pub fn debug_state(&self) -> DisplayLinkDebugState {
@@ -658,6 +667,24 @@ mod tests {
         window.tick();
         assert!(!observed.get());
         assert!(!other.demand.is_unsynced_video());
+    }
+
+    #[test]
+    fn clearing_the_rate_retires_a_missed_refresh_even_without_another_video_tick() {
+        let window = video_source(Rc::new(Cell::new(0)));
+        let token = EarlyFrame(Rc::downgrade(&window));
+        window.demand.video_tick(1.0, 120.0);
+        window.demand.video_tick(1.017, 120.0);
+        token.clone().set_frame_rate_range_for_hz(120);
+        assert!(token.missed_video_refresh());
+        token.clone().set_frame_rate_range_for_hz(0);
+        assert!(!token.missed_video_refresh());
+        window.demand.video_tick(2.0, 120.0);
+        assert!(!token.missed_video_refresh());
+        window.demand.video_tick(2.017, 120.0);
+        assert!(token.missed_video_refresh());
+        token.clone().set_frame_rate_range_for_hz(60);
+        assert!(!token.missed_video_refresh());
     }
 
     #[test]

@@ -1997,7 +1997,7 @@ impl AppController {
         // behind) must reschedule the due-wake task, or it sleeps out
         // a stale backoff past the next frame's deadline.
         self.signal_pacer_deadline_change(earliest_before);
-        if !self.video_pacer.is_empty() {
+        if self.video_pacer.needs_animation_frame() {
             window.request_animation_frame();
         }
     }

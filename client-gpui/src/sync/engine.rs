@@ -854,6 +854,12 @@ impl<T> VideoPacingQueue<T> {
         self.queue.is_empty() && self.spare.is_none()
     }
 
+    /// Only synchronized playback needs refresh ticks to drain the queue.
+    /// Unsynced playback notifies the window when the next hold expires.
+    pub fn needs_animation_frame(&self) -> bool {
+        !self.unsynced && !self.is_empty()
+    }
+
     pub fn dropped_overflow(&self) -> u64 {
         self.dropped_overflow
     }
@@ -1344,6 +1350,22 @@ mod tests {
         let (frame, _) = q.pop_due(t0 + Duration::from_millis(26)).unwrap();
         assert_eq!(frame, 8);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn only_synchronized_holds_request_continuous_animation() {
+        let mut q = VideoPacingQueue::default();
+        let t = Instant::now();
+        assert!(!q.needs_animation_frame());
+        q.push(1, 1, t, 30.0);
+        assert!(q.needs_animation_frame());
+        assert!(q.set_unsynced(true));
+        assert!(!q.needs_animation_frame());
+        assert_eq!(q.next_release_at(), Some(t + Duration::from_millis(30)));
+        assert!(!q.set_unsynced(false));
+        assert!(q.needs_animation_frame());
+        assert_eq!(q.pop_for_display(t + Duration::from_millis(30)).unwrap().0, 1);
+        assert!(!q.needs_animation_frame());
     }
 
     #[test]
