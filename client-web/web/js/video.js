@@ -38,6 +38,7 @@ export class Picture {
   #asked = 0;
   refreshPending = false;
   #repairKey = null;
+  #epochWatermark = null;
   #inside = new Map();
   #count = 0;
   #errors = [];
@@ -71,6 +72,12 @@ export class Picture {
   accept(frame, healthEpoch) {
     const codec = CODECS[frame.codec];
     if (!codec) return this.on.failed('unknown');
+    // A newer epoch already decoded: an older frame racing it must not
+    // redraw the current picture. The watermark survives decoder resets.
+    if (frame.epoch != null) {
+      if (this.#epochWatermark !== null && frame.epoch < this.#epochWatermark) return;
+      this.#epochWatermark = Math.max(this.#epochWatermark ?? 0, frame.epoch);
+    }
     this.stats.bytes += frame.data.length;
     if (this.#waiting && !frame.key) return this.ask(frame.epoch, 'waiting_for_key');
     if (frame.key) {

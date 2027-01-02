@@ -19,6 +19,8 @@ export class Desktop {
   #heard;
   #health = null;
   #invalidated = false;
+  #blockedEpoch = null;
+  #audioRequested = false;
   #shown = null;
   #acked = null;
   #ackedAt = 0;
@@ -234,7 +236,9 @@ export class Desktop {
     if (visible) {
       // Timers and packets stood still too. Give the Host a moment to answer.
       this.#heard = Math.max(this.#heard, this.#now() - 3000);
-      this.#watch();
+      // The Host ends audio with the video it stopped while hidden, so
+      // rebuild both media paths, not just the picture.
+      this.#startMedia();
     } else {
       this.#input.allow(null, 'window_blur');
       this.#relay('hidden');
@@ -243,6 +247,7 @@ export class Desktop {
       // foreground return can race both the last health and the last key.
       this.#health = null;
       this.#stopsPending++;
+      this.#audioRequested = false;
       this.#send('stop_stream', { stream_id: 0 });
       this.#streaming = null;
       this.#picture.stop();
@@ -270,6 +275,9 @@ export class Desktop {
 
   #frame(frame) {
     this.#heard = this.#now();
+    // Frames at or below the epoch the Host last reported when the picture
+    // was cleared are from the old desktop, key frames included.
+    if (this.#blockedEpoch !== null && frame.epoch != null && frame.epoch <= this.#blockedEpoch) return;
     // After protection or an error only a key frame can start a new
     // picture; deltas from the cleared desktop must not redraw it.
     if (this.#invalidated && !frame.key) return;
@@ -283,6 +291,7 @@ export class Desktop {
    *  for a key frame before anything can be shown or controlled again. */
   #invalidate(reason) {
     this.#invalidated = true;
+    this.#blockedEpoch = this.#health?.epoch ?? null;
     this.#shown = this.#acked = null;
     this.#ready = false;
     this.#input.allow(null, reason);
@@ -292,6 +301,7 @@ export class Desktop {
 
   /** Called once the canvas holds the frame. */
   shown({ epoch, seq, key, turn = this.#turn }) {
+    if (this.#blockedEpoch !== null && epoch <= this.#blockedEpoch) return;
     if (this.#invalidated && !key) return;
     if (key) this.#invalidated = false;
     const first = this.#shown === null;
@@ -329,6 +339,7 @@ export class Desktop {
       case 'video_health':
         if (this.#stopsPending) return;
         this.#health = payload;
+        if (this.#blockedEpoch !== null && payload.epoch > this.#blockedEpoch) this.#blockedEpoch = null;
         if (this.#picture.refreshPending) this.#picture.confirmRefresh(payload.epoch);
         return this.#gate();
       case 'video_stream_status':
@@ -424,7 +435,10 @@ export class Desktop {
   }
 
   #startSound() {
-    if (this.#audible) this.#send('start_audio_stream', { stream_id: --this.#audioStream });
+    if (this.#audible && !this.#audioRequested && this.#visible) {
+      this.#audioRequested = true;
+      this.#send('start_audio_stream', { stream_id: --this.#audioStream });
+    }
   }
 
   /** The Host captures and sends its sound only while someone wants to hear it. */
@@ -433,7 +447,10 @@ export class Desktop {
     this.#listening = listening;
     if (this.#lan && !this.#lan.active) return;
     if (listening) this.#startSound();
-    else if (this.#audible) this.#send('stop_audio_stream', { stream_id: this.#audioStream });
+    else if (this.#audible) {
+      this.#audioRequested = false;
+      this.#send('stop_audio_stream', { stream_id: this.#audioStream });
+    }
   }
 
   /** Whether the Host sends sound: `off` if it does not share any, `failed` or `on`. */

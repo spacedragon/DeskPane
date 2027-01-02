@@ -63,20 +63,58 @@ test('a protected or failed desktop clears the picture and waits for a new key f
   s.desktop.shown({ epoch: 1, seq: 4, key: true });
   assert.ok(s.desktop.picturing);
   assert.equal(s.input.epoch, 1);
+  s.say('video_health', health(101, null));
   s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
   assert.deepEqual(stops.at(-1), { clear: true });
   assert.ok(!s.desktop.picturing);
   assert.equal(s.input.epoch, null);
-  // A delta from the cleared desktop must not redraw it.
+  // Deltas and late key frames from the cleared desktop must not redraw it.
   s.video({ epoch: 1, seq: 5, key: false });
+  s.video({ epoch: 100, seq: 5, key: true });
   assert.equal(accepted.length, 0);
+  s.desktop.shown({ epoch: 100, seq: 5, key: true });
+  assert.ok(!s.desktop.picturing);
   // A new key frame recovers the picture and control.
-  s.video({ epoch: 2, seq: 0, key: true });
+  s.video({ epoch: 102, seq: 0, key: true });
   assert.equal(accepted.length, 1);
-  s.say('video_health', health(2));
-  s.desktop.shown({ epoch: 2, seq: 0, key: true });
+  s.say('video_health', health(102, 81));
+  s.desktop.shown({ epoch: 102, seq: 0, key: true });
   assert.ok(s.desktop.picturing);
-  assert.equal(s.input.epoch, 2);
+  assert.equal(s.input.epoch, 81);
+});
+
+test('a failed desktop also blocks late key frames until a newer epoch', (t) => {
+  const accepted = [];
+  const s = start(t, { picture: { stop() {}, accept: (frame) => accepted.push(frame), lost() {} } });
+  s.say('video_health', health(50));
+  s.desktop.shown({ epoch: 50, seq: 1, key: true });
+  s.say('video_stream_status', { stream_id: 0, state: 'error', reason: 'boom' });
+  assert.ok(!s.desktop.picturing);
+  s.video({ epoch: 50, seq: 2, key: true });
+  s.desktop.shown({ epoch: 50, seq: 2, key: true });
+  assert.equal(accepted.length, 0);
+  assert.ok(!s.desktop.picturing);
+  s.say('video_health', health(51, 51));
+  s.video({ epoch: 51, seq: 0, key: true });
+  s.desktop.shown({ epoch: 51, seq: 0, key: true });
+  assert.ok(s.desktop.picturing);
+});
+
+test('returning to the page restarts audio the Host ended with the video', (t) => {
+  const s = start(t, { sound: { format: {}, accept() {}, reset() {} } });
+  assert.ok(s.log().some(([type]) => type === 'start_audio_stream'));
+  s.desktop.visible = false;
+  s.log();
+  s.desktop.visible = true;
+  const resumed = s.log();
+  assert.ok(resumed.some(([type]) => type === 'start_stream'));
+  assert.ok(resumed.some(([type]) => type === 'start_audio_stream'));
+  // Muted pages stay silent across the same return.
+  s.desktop.listening = false;
+  s.log();
+  s.desktop.visible = false;
+  s.desktop.visible = true;
+  assert.ok(!s.log().some(([type]) => type === 'start_audio_stream'));
 });
 
 test('a Mac picture acknowledges the media epoch and input carries the separate Host token', (t) => {

@@ -479,11 +479,16 @@ int dp_audio_exclusion_available(void);
     uint64_t audioGeneration;
     BOOL started;
     BOOL audioConfigured;
+    BOOL audioReadyAnnounced;
     BOOL sawPicture;
     atomic_int pictureLost;
     int64_t next_pts;
 }
 @end
+
+static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio, BOOL announced, BOOL generation_matches) {
+    return started && configured && capture_audio && !announced && generation_matches;
+}
 
 @implementation DpCapture
 
@@ -570,8 +575,23 @@ int dp_audio_exclusion_available(void);
     return NO;
 }
 
+// Both readiness conditions land on this queue from different completions
+// (startCapture and updateConfiguration), in either order. Announce only
+// once both hold, for the registration still current, never after a stop
+// or revocation.
+- (void)announceAudioReadyIfReady:(uint64_t)generation {
+    if (atomic_load(&self->stopped) || atomic_load(&self->revoked)
+        || !dp_audio_ready_now(self->started, self->audioConfigured, self->captureAudio,
+                               self->audioReadyAnnounced, generation == self->audioGeneration)) {
+        return;
+    }
+    self->audioReadyAnnounced = YES;
+    [self emit:kDpAudioReady message:"audio-ready" generation:generation];
+}
+
 - (void)applyAudio:(uint64_t)generation requested:(BOOL)requested {
     self->audioGeneration = generation;
+    self->audioReadyAnnounced = NO;
     if (requested && ![self acceptAccess:CGPreflightScreenCaptureAccess()]) {
         return;
     }
@@ -606,9 +626,7 @@ int dp_audio_exclusion_available(void);
                 return;
             }
             strong->audioConfigured = ready && strong->audioOutput;
-            if (strong->audioConfigured && strong->started) {
-                [strong emit:kDpAudioReady message:"audio-ready" generation:generation];
-            }
+            [strong announceAudioReadyIfReady:generation];
         });
     }];
 }
@@ -733,6 +751,7 @@ int dp_audio_exclusion_available(void);
     }
     self->stream = created;
     uint64_t generation = self->audioGeneration;
+    self->audioReadyAnnounced = NO;
     self->audioConfigured = audio && [self registerAudioOutput:generation];
     __weak DpCapture *weakSelf = self;
     [created startCaptureWithCompletionHandler:^(NSError *startError) {
@@ -743,9 +762,7 @@ int dp_audio_exclusion_available(void);
         if (startError == nil) {
             dispatch_async(strong->queue, ^{
                 strong->started = YES;
-                if (generation == strong->audioGeneration && strong->audioConfigured && strong->captureAudio) {
-                    [strong emit:kDpAudioReady message:"audio-ready" generation:generation];
-                }
+                [strong announceAudioReadyIfReady:generation];
             });
             return;
         }
@@ -1385,6 +1402,39 @@ int dp_test_idle_keeps_the_picture(void) {
         && dp_status_retires_picture(SCFrameStatusBlank)
         && dp_status_retires_picture(SCFrameStatusSuspended)
         && dp_status_retires_picture(SCFrameStatusStopped);
+}
+
+int dp_test_audio_ready_order(void) {
+    // Simulate the two completions in both orders against one state each.
+    for (int config_first = 0; config_first < 2; config_first++) {
+        BOOL started = NO, configured = NO, capture_audio = YES, announced = NO;
+        int ready = 0;
+        for (int step = 0; step < 2; step++) {
+            BOOL is_config = config_first ? step == 0 : step == 1;
+            if (is_config) configured = YES; else started = YES;
+            if (dp_audio_ready_now(started, configured, capture_audio, announced, YES)) {
+                announced = YES;
+                ready++;
+            }
+        }
+        if (ready != 1) return 1;
+    }
+    // A replacement registration arriving between the completions keeps the
+    // old generation from announcing, and announces exactly once itself.
+    {
+        BOOL started = YES, configured = NO, capture_audio = YES, announced = NO;
+        uint64_t current = 1;
+        if (dp_audio_ready_now(started, configured, capture_audio, announced, 0 == current)) return 2;
+        current = 2;
+        announced = NO;
+        configured = YES;
+        if (!dp_audio_ready_now(started, configured, capture_audio, announced, 2 == current)) return 3;
+    }
+    // Failure, stop and revocation paths never announce.
+    if (dp_audio_ready_now(YES, NO, YES, NO, YES)) return 4;
+    if (dp_audio_ready_now(YES, YES, NO, NO, YES)) return 5;
+    if (dp_audio_ready_now(YES, YES, YES, YES, YES)) return 6;
+    return 0;
 }
 
 int dp_test_audio_plan(void) {

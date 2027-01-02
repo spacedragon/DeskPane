@@ -1931,6 +1931,13 @@ impl AppController {
                     .send(WireMessage::v1(MessageBody::StopStream(StopStream {
                         stream_id: 0,
                     })));
+                // The Host ends audio with the video it stopped. Drop the
+                // client-side state too, so resume starts a fresh stream
+                // instead of believing the old one is still active.
+                self.video_router.network_audio_active = false;
+                self.requested_audio = None;
+                self.actual_audio = None;
+                self.bridge.stop_network_audio();
             }
             Some(VideoAction::Start) => self.resume_visible_video(),
             None => {}
@@ -1941,6 +1948,7 @@ impl AppController {
         self.pause_video(None);
         self.stream.clear_source();
         self.network_video_status_note = None;
+        self.stream.pending_audio = self.host_supports_audio_stream;
         self.request_network_video();
     }
 
