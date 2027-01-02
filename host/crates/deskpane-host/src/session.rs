@@ -322,6 +322,15 @@ fn rejected_releases_are_forwarded_while_presses_stay_gated() {
     let before = desktop.recorded_inputs().len();
     assert_eq!(held.release_all(&desktop), 0);
     assert_eq!(desktop.recorded_inputs().len(), before);
+    // A failed release stays pending and succeeds on retry once
+    // the desktop accepts it again.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    desktop.reject_key_up(true);
+    assert!(held.apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false }, displays.first(), &displays, &desktop).is_err());
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    desktop.reject_key_up(false);
+    assert_eq!(held.release_all(&desktop), 1);
+    assert!(!held.release_pending());
 }
 
 #[cfg(test)]
@@ -2506,6 +2515,9 @@ async fn handle_control_session<S>(
         /// which case its queued terminal error must not be forwarded
         /// as a second notification.
         last_audio_stopped: bool,
+        /// When an unconfirmed same-desktop restart gap began, so
+        /// held input is kept only for a bounded grace period.
+        restart_grace_since: Option<Instant>,
     }
     impl SessionSlotGuard {
         fn begin_cleanup(&self) {
@@ -2630,6 +2642,7 @@ async fn handle_control_session<S>(
         held: shared_held,
         input_epoch: None,
         held_desktop: None,
+        restart_grace_since: None,
         gamepad: None,
         active_video: None,
         active_audio: None,
@@ -3934,9 +3947,19 @@ async fn handle_control_session<S>(
                                                 _ => false,
                                             };
                                             drop(held);
-                                            if is_held {
+                                            let same_desktop = !slot_guard.active_video.as_ref().is_some_and(|video|
+                                                continuity_broken(slot_guard.held_desktop, video.current_desktop()));
+                                            if is_held && same_desktop {
                                                 let displays = desktop.list_displays().unwrap_or_default();
-                                                let _ = slot_guard.held.lock().unwrap().apply_event(&ev.event, displays.first(), &displays, desktop.as_ref());
+                                                let mut held = slot_guard.held.lock().unwrap();
+                                                let _ = held.apply_event(&ev.event, displays.first(), &displays, desktop.as_ref());
+                                                // A failed release enters the
+                                                // retry path, not the void.
+                                                if held.release_pending() {
+                                                    held.release_all(desktop.as_ref());
+                                                }
+                                            } else if is_held {
+                                                slot_guard.release_input();
                                             }
                                         } else if slot_guard.active_video.as_ref().is_some_and(|video|
                                             continuity_broken(slot_guard.held_desktop, video.current_desktop()))
@@ -4990,8 +5013,16 @@ async fn handle_control_session<S>(
                         // restart is still unconfirmed. Once a format
                         // is established again, an expired lease is an
                         // ordinary expiry and held input is cleaned up.
+                        // An unconfirmed restart keeps held input only
+                        // for a bounded grace period, never indefinitely.
                         expired = continuity_broken(slot_guard.held_desktop, video.current_desktop())
                             || (video.was_running() && !video.permits(Some(health.epoch), independent));
+                        if !expired && !video.was_running() && slot_guard.held_desktop.is_some() {
+                            let since = *slot_guard.restart_grace_since.get_or_insert_with(Instant::now);
+                            expired = since.elapsed() > Duration::from_secs(2);
+                        } else if video.was_running() {
+                            slot_guard.restart_grace_since = None;
+                        }
                     }
                     if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health)))); }
                     if independent && supports_hevc_recovery {
