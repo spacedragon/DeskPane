@@ -2480,6 +2480,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+        if state.wl_pointer.as_ref() != Some(wl_pointer) {
+            return;
+        }
 
         match event {
             wl_pointer::Event::Enter {
