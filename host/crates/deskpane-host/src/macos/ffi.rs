@@ -28,11 +28,12 @@ pub struct DpCaptureRequest {
     pub shows_cursor: u8,
     pub capture_audio: u8,
     pub bt709: u8,
+    pub audio_generation: u64,
 }
 
 pub type VideoFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, u8, u8, u32, u32, u64);
 pub type AudioFn = unsafe extern "C" fn(*mut c_void, *const f32, u32, u32, u32, u64);
-pub type EventFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
+pub type EventFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, u64);
 
 extern "C" {
     pub fn dp_screen_recording() -> c_int;
@@ -48,7 +49,7 @@ extern "C" {
     ) -> *mut c_void;
     pub fn dp_capture_request_idr(handle: *mut c_void);
     pub fn dp_capture_set_fps(handle: *mut c_void, fps: u32);
-    pub fn dp_capture_set_audio(handle: *mut c_void, enabled: u8);
+    pub fn dp_capture_set_audio(handle: *mut c_void, enabled: u8, generation: u64);
     pub fn dp_capture_stop(handle: *mut c_void);
     #[cfg(test)]
     pub fn dp_encode_synthetic(
@@ -79,7 +80,7 @@ extern "C" {
     #[cfg(test)]
     pub fn dp_test_timestamp_monotonic() -> c_int;
     #[cfg(test)]
-    pub fn dp_test_audio_gating(ctx: *mut c_void, notify: EventFn, registration_failure: c_int) -> c_int;
+    pub fn dp_test_audio_gating(ctx: *mut c_void, notify: EventFn, registration_failure: c_int, generation: u64) -> c_int;
     pub fn dp_current_pointer(x: *mut f64, y: *mut f64) -> c_int;
     pub fn dp_post_key(keycode: u16, pressed: u8, flags: u64) -> c_int;
     pub fn dp_post_mouse(kind: i32, button: i32, x: f64, y: f64) -> c_int;

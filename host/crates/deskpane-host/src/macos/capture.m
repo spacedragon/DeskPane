@@ -91,11 +91,12 @@ typedef struct {
     uint8_t shows_cursor;
     uint8_t capture_audio;
     uint8_t bt709;
+    uint64_t audio_generation;
 } DpCaptureRequest;
 
 typedef void (*DpVideoFn)(void *, const uint8_t *, size_t, uint8_t, uint8_t, uint32_t, uint32_t, uint64_t);
 typedef void (*DpAudioFn)(void *, const float *, uint32_t, uint32_t, uint32_t, uint64_t);
-typedef void (*DpEventFn)(void *, int32_t, const char *);
+typedef void (*DpEventFn)(void *, int32_t, const char *, uint64_t generation);
 
 typedef struct {
     void *ctx;
@@ -163,7 +164,7 @@ static BOOL dp_sample_to_annex(CMSampleBufferRef sample, NSMutableData *out, BOO
         }
         offset += (size_t)length_size;
         if (nal_len == 0 || offset + nal_len > total) {
-            break;
+            return NO;
         }
         const uint8_t *nal = bytes + offset;
         uint8_t kind = nal[0] & 0x1f;
@@ -175,7 +176,7 @@ static BOOL dp_sample_to_annex(CMSampleBufferRef sample, NSMutableData *out, BOO
         }
         offset += nal_len;
     }
-    if (body.length == 0) {
+    if (offset != total || body.length == 0) {
         return NO;
     }
     if (idr) {
@@ -475,7 +476,7 @@ int dp_audio_exclusion_available(void);
     uint8_t captureAudio;
     uint8_t audioOutput;
     uint8_t bt709;
-    uint64_t audioRevision;
+    uint64_t audioGeneration;
     BOOL started;
     BOOL audioConfigured;
     BOOL sawPicture;
@@ -487,10 +488,14 @@ int dp_audio_exclusion_available(void);
 @implementation DpCapture
 
 - (void)emit:(int)code message:(const char *)message {
+    [self emit:code message:message generation:0];
+}
+
+- (void)emit:(int)code message:(const char *)message generation:(uint64_t)generation {
     DpEventFn fn = self->callbacks.on_event;
     void *ctx = self->callbacks.ctx;
     if (fn != NULL && ctx != NULL && !atomic_load(&self->stopped)) {
-        fn(ctx, code, message);
+        fn(ctx, code, message, generation);
     }
 }
 
@@ -556,17 +561,17 @@ int dp_audio_exclusion_available(void);
     return NO;
 }
 
-- (BOOL)registerAudioOutput {
+- (BOOL)registerAudioOutput:(uint64_t)generation {
     if ([self attachAudioOutput]) {
         return YES;
     }
     self->captureAudio = 0;
-    [self emit:kDpAudioFailed message:"audio-output-failed"];
+    [self emit:kDpAudioFailed message:"audio-output-failed" generation:generation];
     return NO;
 }
 
-- (void)applyAudio:(BOOL)requested {
-    uint64_t revision = ++self->audioRevision;
+- (void)applyAudio:(uint64_t)generation requested:(BOOL)requested {
+    self->audioGeneration = generation;
     if (requested && ![self acceptAccess:CGPreflightScreenCaptureAccess()]) {
         return;
     }
@@ -577,7 +582,7 @@ int dp_audio_exclusion_available(void);
     plan.output = self->audioOutput;
     dp_plan_audio(&plan);
     self->audioConfigured = NO;
-    if (plan.add_output && ![self registerAudioOutput]) {
+    if (plan.add_output && ![self registerAudioOutput:generation]) {
         return;
     }
     self->captureAudio = plan.capture_audio ? 1 : 0;
@@ -592,17 +597,17 @@ int dp_audio_exclusion_available(void);
             return;
         }
         dispatch_async(strong->queue, ^{
-            if (atomic_load(&strong->stopped) || atomic_load(&strong->revoked) || revision != strong->audioRevision) {
+            if (atomic_load(&strong->stopped) || atomic_load(&strong->revoked) || generation != strong->audioGeneration) {
                 return;
             }
             if (error != nil && ready) {
                 strong->captureAudio = 0;
-                [strong emit:kDpAudioFailed message:"audio-output-failed"];
+                [strong emit:kDpAudioFailed message:"audio-output-failed" generation:generation];
                 return;
             }
             strong->audioConfigured = ready && strong->audioOutput;
             if (strong->audioConfigured && strong->started) {
-                [strong emit:kDpAudioReady message:"audio-ready"];
+                [strong emit:kDpAudioReady message:"audio-ready" generation:generation];
             }
         });
     }];
@@ -727,7 +732,8 @@ int dp_audio_exclusion_available(void);
         return;
     }
     self->stream = created;
-    self->audioConfigured = audio && [self registerAudioOutput];
+    uint64_t generation = self->audioGeneration;
+    self->audioConfigured = audio && [self registerAudioOutput:generation];
     __weak DpCapture *weakSelf = self;
     [created startCaptureWithCompletionHandler:^(NSError *startError) {
         DpCapture *strong = weakSelf;
@@ -737,8 +743,8 @@ int dp_audio_exclusion_available(void);
         if (startError == nil) {
             dispatch_async(strong->queue, ^{
                 strong->started = YES;
-                if (strong->audioConfigured && strong->captureAudio) {
-                    [strong emit:kDpAudioReady message:"audio-ready"];
+                if (generation == strong->audioGeneration && strong->audioConfigured && strong->captureAudio) {
+                    [strong emit:kDpAudioReady message:"audio-ready" generation:generation];
                 }
             });
             return;
@@ -988,6 +994,7 @@ void *dp_capture_start(const DpCaptureRequest *request, void *ctx, DpVideoFn on_
     capture->height = dp_even(request->height);
     atomic_store(&capture->fps, request->fps == 0 ? 60 : request->fps);
     capture->showsCursor = request->shows_cursor;
+    capture->audioGeneration = request->audio_generation;
     capture->captureAudio = request->capture_audio;
     capture->bt709 = request->bt709;
     capture->sawPicture = NO;
@@ -1036,7 +1043,7 @@ void dp_capture_set_fps(void *handle, uint32_t fps) {
     });
 }
 
-void dp_capture_set_audio(void *handle, uint8_t enabled) {
+void dp_capture_set_audio(void *handle, uint8_t enabled, uint64_t generation) {
     DpCapture *capture = (__bridge DpCapture *)handle;
     if (capture == NULL) {
         return;
@@ -1044,7 +1051,7 @@ void dp_capture_set_audio(void *handle, uint8_t enabled) {
     CFRetain((__bridge CFTypeRef)capture);
     dispatch_async(capture->queue, ^{
         if (!atomic_load(&capture->stopped)) {
-            [capture applyAudio:enabled ? YES : NO];
+            [capture applyAudio:generation requested:enabled ? YES : NO];
         }
         CFRelease((__bridge CFTypeRef)capture);
     });
@@ -1354,6 +1361,19 @@ int dp_test_idr_keeps_parameter_sets(void) {
     [in_band appendData:dp_avcc(pps)];
     [in_band appendData:dp_avcc(idr)];
     int ok = dp_annex_ok(format, bare, NO) && dp_annex_ok(format, in_band, NO) && dp_annex_ok(format, bare, YES);
+    // A malformed tail must reject the whole sample, never submit its prefix.
+    NSMutableData *zero_len = [NSMutableData data];
+    [zero_len appendData:dp_avcc(idr)];
+    [zero_len appendData:[NSData dataWithBytes:(uint8_t[]){0, 0, 0, 0} length:4]];
+    NSMutableData *truncated = [NSMutableData data];
+    [truncated appendData:dp_avcc(idr)];
+    [truncated appendData:[NSData dataWithBytes:(uint8_t[]){0, 0, 0, 6, 0x65, 0x88} length:6]];
+    NSMutableData *leftover = [NSMutableData data];
+    [leftover appendData:dp_avcc(idr)];
+    [leftover appendData:[NSData dataWithBytes:(uint8_t[]){1, 2, 3} length:3]];
+    ok = ok && !dp_annex_ok(format, zero_len, NO) && !dp_annex_ok(format, zero_len, YES)
+        && !dp_annex_ok(format, truncated, NO) && !dp_annex_ok(format, truncated, YES)
+        && !dp_annex_ok(format, leftover, NO) && !dp_annex_ok(format, leftover, YES);
     CFRelease(format);
     return ok ? 0 : 2;
 }
@@ -1411,8 +1431,9 @@ int dp_current_pointer(double *x, double *y) {
     return 0;
 }
 
-static void dp_record_error(void *ctx, int32_t code, const char *message) {
+static void dp_record_error(void *ctx, int32_t code, const char *message, uint64_t generation) {
     (void)message;
+    (void)generation;
     *(int *)ctx = code;
 }
 
@@ -1447,14 +1468,15 @@ int dp_test_timestamp_monotonic(void) {
     return result;
 }
 
-int dp_test_audio_gating(void *ctx, DpEventFn notify, int registration_failure) {
+int dp_test_audio_gating(void *ctx, DpEventFn notify, int registration_failure, uint64_t generation) {
     DpCapture *capture = [DpCapture new];
     capture->callbacks.ctx = ctx;
     capture->callbacks.on_event = notify;
     capture->captureAudio = 1;
+    capture->audioGeneration = generation;
     if (registration_failure) {
         // No stream to attach to, exactly the initial registration failure path.
-        return [capture registerAudioOutput] || capture->captureAudio;
+        return [capture registerAudioOutput:generation] || capture->captureAudio;
     }
     [capture handleSample:NULL ofType:SCStreamOutputTypeAudio authorized:NO];
     return capture->captureAudio || [capture acceptAccess:YES];
