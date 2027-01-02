@@ -23,6 +23,13 @@ pub fn fallback_modes() -> Vec<DisplayMode> {
     modes
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFailure {
+    Outputs,
+    Connected,
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub adapter: Adapter,
@@ -42,6 +49,11 @@ pub struct State {
     pub owned_config: bool,
     /// A test can pause the next read and revoke control before it returns.
     pub block_read: Option<Arc<(tokio::sync::Notify, std::sync::Barrier)>>,
+    /// Inject a late change after the immediate and settled layout reads.
+    #[cfg(test)]
+    pub on_final_read: Option<fn(&MockBackend)>,
+    #[cfg(test)]
+    layout_reads_left: Option<u8>,
     // Faults.
     pub fail_enable: bool,
     pub never_appears: bool,
@@ -71,6 +83,25 @@ pub struct State {
     pub fail_restore: u32,
     /// The next this many attempts to use the layout saved in Windows fail.
     pub fail_database: u32,
+    /// Fail one query after the next successful database restore.
+    #[cfg(test)]
+    pub fail_after_database: Option<ReadFailure>,
+    /// Fail the nth output query after the next successful exact restore.
+    #[cfg(test)]
+    pub fail_after_restore: Option<usize>,
+    /// Fail the first connection query following a mode change.
+    #[cfg(test)]
+    pub fail_connected_after_mode: bool,
+    /// Fail this many output reads before the injected connection error.
+    #[cfg(test)]
+    pub fail_reads_before_connection: usize,
+    /// Script successive output queries (true means the read fails).
+    #[cfg(test)]
+    pub output_failures: std::collections::VecDeque<bool>,
+    #[cfg(test)]
+    restore_reads_left: Option<usize>,
+    #[cfg(test)]
+    next_failure: Option<ReadFailure>,
     /// The next this many attempts to stop the adapter fail.
     pub fail_disable: u32,
     /// Calls to `set_enabled`, for assertions.
@@ -112,6 +143,10 @@ impl Default for State {
             offered: fallback_modes(),
             owned_config: false,
             block_read: None,
+            #[cfg(test)]
+            on_final_read: None,
+            #[cfg(test)]
+            layout_reads_left: None,
             fail_enable: false,
             never_appears: false,
             becomes_primary: false,
@@ -128,6 +163,20 @@ impl Default for State {
             ignores_replace: false,
             fail_restore: 0,
             fail_database: 0,
+            #[cfg(test)]
+            fail_after_database: None,
+            #[cfg(test)]
+            fail_after_restore: None,
+            #[cfg(test)]
+            fail_connected_after_mode: false,
+            #[cfg(test)]
+            fail_reads_before_connection: 0,
+            #[cfg(test)]
+            output_failures: Default::default(),
+            #[cfg(test)]
+            restore_reads_left: None,
+            #[cfg(test)]
+            next_failure: None,
             fail_disable: 0,
             toggles: Vec::new(),
             layouts: Vec::new(),
@@ -187,14 +236,26 @@ impl State {
             height: 1080,
             refresh_millihz: 60_000,
             scale: 100,
-            primary: self.becomes_primary || alone,
+            primary: alone,
             cloned: false,
         });
+        if self.becomes_primary {
+            self.promote_ours();
+        }
         if self.moves_others {
             for o in &mut self.physical {
                 o.x += 1;
             }
         }
+    }
+
+    fn promote_ours(&mut self) {
+        for main in self.physical.iter_mut().filter(|o| o.primary) {
+            main.primary = false;
+            main.x = -(main.width as i32);
+        }
+        let ours = self.ours.as_mut().unwrap();
+        (ours.x, ours.primary) = (0, true);
     }
 
     fn note_dark(&mut self) {
@@ -319,6 +380,39 @@ impl Backend for MockBackend {
 
     fn outputs(&mut self) -> Result<Vec<Output>, Failure> {
         self.before_read();
+        #[cfg(test)]
+        {
+            let mut s = self.state();
+            if s.output_failures.pop_front() == Some(true) {
+                return Err(Failure::new(reason::FAILED, "cannot read outputs"));
+            }
+            if s.next_failure == Some(ReadFailure::Connected) && s.fail_reads_before_connection > 0 {
+                s.fail_reads_before_connection -= 1;
+                return Err(Failure::new(reason::FAILED, "cannot read outputs before connection query"));
+            }
+            if s.next_failure == Some(ReadFailure::Outputs) {
+                s.next_failure = None;
+                return Err(Failure::new(reason::FAILED, "cannot read restored outputs"));
+            }
+            if let Some(n) = s.restore_reads_left.take() {
+                if n <= 1 {
+                    return Err(Failure::new(reason::FAILED, "cannot read outputs after exact restore"));
+                }
+                s.restore_reads_left = Some(n - 1);
+            }
+            match s.layout_reads_left {
+                Some(0) => {
+                    s.layout_reads_left = None;
+                    let hook = s.on_final_read.take();
+                    drop(s);
+                    if let Some(hook) = hook {
+                        hook(self);
+                    }
+                }
+                Some(n) => s.layout_reads_left = Some(n - 1),
+                None => {}
+            }
+        }
         let s = self.state();
         let mut all = s.physical.clone();
         all.extend(s.ours.clone());
@@ -343,17 +437,20 @@ impl Backend for MockBackend {
             return Err(Failure::new(reason::MODE_UNSUPPORTED, "not offered"));
         }
         let ignores = s.ignores_mode;
-        let primary = s.primary_after_mode;
         let Some(o) = s.ours.as_mut().filter(|o| o.id == id) else {
             return Err(Failure::new(reason::FAILED, "unknown display"));
         };
-        if primary {
-            o.primary = true;
-        }
         if !ignores {
             o.width = mode.width;
             o.height = mode.height;
             o.refresh_millihz = mode.refresh_hz * 1000;
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut s.fail_connected_after_mode) {
+            s.next_failure = Some(ReadFailure::Connected);
+        }
+        if s.primary_after_mode {
+            s.promote_ours();
         }
         if let Some(monitor) = s.monitor_after_mode.take() {
             s.physical.push(monitor);
@@ -364,7 +461,7 @@ impl Backend for MockBackend {
         Ok(())
     }
 
-    fn set_layout(&mut self, layout: VirtualDisplayLayout) -> Result<(), Failure> {
+    fn set_layout(&mut self, layout: VirtualDisplayLayout, primary: Option<&str>) -> Result<(), Failure> {
         let mut s = self.state();
         s.layouts.push(layout);
         if s.ours.is_none() {
@@ -378,15 +475,24 @@ impl Backend for MockBackend {
                 if s.ignores_replace {
                     return Ok(());
                 }
+                if layout == VirtualDisplayLayout::ReplaceOnly
+                    && s.physical.iter().filter(|o| Some(o.device_path.as_str()) == primary).count() != 1
+                {
+                    return Err(Failure::new(reason::REPLACE_UNAVAILABLE, "ambiguous replacement target"));
+                }
                 let mut kept = Vec::new();
                 for o in std::mem::take(&mut s.physical) {
-                    if o.primary && o.is_monitor() {
+                    if primary.map_or(o.primary, |path| o.device_path == path) && o.is_monitor() {
                         s.off.push(o);
                     } else {
                         kept.push(o);
                     }
                 }
                 s.physical = kept;
+                #[cfg(test)]
+                if s.on_final_read.is_some() {
+                    s.layout_reads_left = Some(2);
+                }
                 let o = s.ours.as_mut().expect("ours");
                 (o.x, o.y, o.primary) = (0, 0, true);
             }
@@ -436,6 +542,14 @@ impl Backend for MockBackend {
     }
 
     fn connected(&mut self) -> Result<Vec<String>, Failure> {
+        #[cfg(test)]
+        {
+            let mut s = self.state();
+            if s.next_failure == Some(ReadFailure::Connected) {
+                s.next_failure = None;
+                return Err(Failure::new(reason::FAILED, "cannot read connected monitors"));
+            }
+        }
         let s = self.state();
         Ok(s.physical.iter().chain(&s.off).filter(|o| o.is_monitor()).map(|o| o.device_path.clone()).collect())
     }
@@ -468,6 +582,10 @@ impl Backend for MockBackend {
             }
         }
         s.off = leftover;
+        #[cfg(test)]
+        if let Some(n) = s.fail_after_restore.take() {
+            s.restore_reads_left = Some(n);
+        }
         if keep {
             s.put_ours_beside();
         } else {
@@ -483,6 +601,10 @@ impl Backend for MockBackend {
         if s.fail_database > 0 {
             s.fail_database -= 1;
             return Err(Failure::new(reason::FAILED, "SetDisplayConfig refused the saved layout"));
+        }
+        #[cfg(test)]
+        {
+            s.next_failure = s.fail_after_database.take();
         }
         let connected = std::mem::take(&mut s.physical)
             .into_iter()

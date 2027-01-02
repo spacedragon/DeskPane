@@ -439,7 +439,7 @@ fn headless(page: &mut Page, host: &mut Host) {
     assert_eq!(video.starts.load(SeqCst), 0);
     page.ctrl.update(page.cx, |c, _| {
         assert!(c.host_without_display());
-        c.set_display_hz(60);
+        c.set_display_hz(60, true);
     });
     host.desktop.set_displays(displays);
     page.until("the Host starts the session stream", |_| video.starts.load(SeqCst) == 1);
@@ -527,7 +527,7 @@ fn legacy(page: &mut Page, host: &mut Host) {
     };
     page.ctrl.update(page.cx, |c, cx| {
         assert!(c.desktop_access.frosted_preview && c.host_client.is_current_session(1));
-        c.set_display_hz(60);
+        c.set_display_hz(60, true);
         // The first health report resets video for the new epoch. Model
         // decoder readiness before the eligible report that follows it.
         report(c, cx, 7, None, None);

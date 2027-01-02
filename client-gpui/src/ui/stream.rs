@@ -210,7 +210,7 @@ enum DecoderWindow {
 
 pub(super) struct Stream {
     pub visibility: Visibility,
-    pub game_draw: crate::sync::game::GameDraw,
+    pub video_draw: crate::sync::video_draw::VideoDraw,
     rebuilding: Option<Rebuild>,
     capture_blocked: bool,
     last_rebuild: Option<Rebuild>,
@@ -264,7 +264,7 @@ impl Default for Stream {
     fn default() -> Self {
         Self {
             visibility: Default::default(),
-            game_draw: Default::default(),
+            video_draw: Default::default(),
             rebuilding: None,
             capture_blocked: false,
             last_rebuild: None,
@@ -331,7 +331,7 @@ impl Stream {
                 hidden: self.visibility.hidden,
                 stopping: false,
             },
-            log: log_writer(),
+            log: log_writer("Streams", "stream-", 4),
             counters: (submitted, received, dropped, DecoderMetrics::default()),
             decoder_window: DecoderWindow::Reset,
             decoder_sample: None,
@@ -469,7 +469,7 @@ impl Stream {
     pub fn clear_source(&mut self) {
         self.desktop_size = None;
         self.reset_rates();
-        self.game_draw.clear();
+        self.video_draw.clear();
         self.health = None;
         self.display.lock().recovering = None;
         self.rejected = None;
@@ -500,7 +500,7 @@ impl Stream {
         self.metrics_at = None;
         self.host = None;
         self.repair_decoder_window();
-        self.game_draw.clear();
+        self.video_draw.clear();
         crate::bridge::display::trace_surface(None);
         self.behind = None;
         // Retire the callback target, not the counters already measured in
@@ -954,51 +954,56 @@ impl Stream {
     }
 }
 
+// Separate desktop processes share the same directory. Hold the lock only
+// while changing the file set, never while waiting for events or writing rows.
+fn open_session_log(dir: &std::path::Path, prefix: &str, path: &std::path::Path, rotate: bool) -> std::io::Result<std::fs::File> {
+    use std::fs;
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let gate = options.clone().create(true).truncate(false).open(dir.join(".retention.lock"))?;
+    gate.lock()?;
+    if rotate {
+        fs::rename(path, path.with_extension("prev.jsonl"))?;
+    } else {
+        let mut files: Vec<_> = fs::read_dir(dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+                s.starts_with(prefix) && s.ends_with(".jsonl") && !s.contains(".prev.")
+            }))
+            .collect();
+        files.sort();
+        for stale in files.into_iter().rev().skip(7) {
+            let _ = fs::remove_file(stale.with_extension("prev.jsonl"));
+            fs::remove_file(stale)?;
+        }
+    }
+    options.create_new(true).open(path)
+}
+
 // A slow disk cannot backlog frame delivery. Keep eight sessions, each with
 // one 4 MiB file and at most one rotated predecessor. Never log packet bodies.
-fn log_writer() -> Option<mpsc::SyncSender<String>> {
+pub(super) fn log_writer(folder: &str, prefix: &'static str, capacity: usize) -> Option<mpsc::SyncSender<String>> {
     use std::{fs, io::Write};
-    let dir = crate::platform::log_dir()?.join("Streams");
-    let (tx, rx) = mpsc::sync_channel::<String>(4);
+    let dir = crate::platform::log_dir()?.join(folder);
+    let (tx, rx) = mpsc::sync_channel::<String>(capacity);
     std::thread::Builder::new()
         .name("video-windows".into())
         .spawn(move || {
             let result = (|| -> std::io::Result<()> {
                 fs::create_dir_all(&dir)?;
-                let mut files: Vec<_> = fs::read_dir(&dir)?
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
-                            s.starts_with("stream-")
-                                && s.ends_with(".jsonl")
-                                && !s.contains(".prev.")
-                        })
-                    })
-                    .collect();
-                files.sort();
-                for stale in files.into_iter().rev().skip(7) {
-                    let _ = fs::remove_file(stale.with_extension("prev.jsonl"));
-                    let _ = fs::remove_file(stale);
-                }
                 let path = dir.join(format!(
-                    "stream-{}-{}.jsonl",
+                    "{prefix}{}-{}.jsonl",
                     chrono::Local::now().format("%Y%m%d-%H%M%S"),
                     uuid::Uuid::new_v4()
                 ));
-                let open = || {
-                    let mut options = fs::OpenOptions::new();
-                    options.write(true).create_new(true);
-                    #[cfg(unix)]
-                    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-                    options.open(&path)
-                };
-                let mut f = open()?;
+                let mut f = open_session_log(&dir, prefix, &path, false)?;
                 let mut size = 0;
                 for line in rx {
                     if size + line.len() + 1 > 4 * 1024 * 1024 {
-                        fs::rename(&path, path.with_extension("prev.jsonl"))?;
-                        f = open()?;
+                        f = open_session_log(&dir, prefix, &path, true)?;
                         size = 0;
                     }
                     writeln!(f, "{line}")?;
@@ -1017,6 +1022,35 @@ fn log_writer() -> Option<mpsc::SyncSender<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_log_starts_keep_eight_sessions_and_prune_rotated_files() {
+        use std::{fs, sync::Barrier, thread};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for i in 0..7 {
+            fs::write(dir.join(format!("display-{i}.jsonl")), []).unwrap();
+        }
+        fs::write(dir.join("display-0.prev.jsonl"), []).unwrap();
+        fs::write(dir.join("other-0.jsonl"), []).unwrap();
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            for i in 7..9 {
+                let start = &start;
+                scope.spawn(move || {
+                    let path = dir.join(format!("display-{i}.jsonl"));
+                    start.wait();
+                    open_session_log(dir, "display-", &path, false).unwrap();
+                });
+            }
+        });
+        assert!(!dir.join("display-0.jsonl").exists());
+        assert!(!dir.join("display-0.prev.jsonl").exists());
+        assert!(dir.join("other-0.jsonl").exists());
+        for i in 1..9 {
+            assert!(dir.join(format!("display-{i}.jsonl")).exists());
+        }
+    }
 
     fn health(epoch: u32, seq: u16) -> VideoHealth {
         VideoHealth {

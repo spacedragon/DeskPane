@@ -77,7 +77,7 @@ fn isolated_x11_focus() {
                         // As in the session controller, hide once on activation when the
                         // pointer already hit the video. Motion must not have to retry.
                         if active && !e.active.get() && e.moves.get() > 0 {
-                            this.bridge.set_cursor_hidden(true);
+                            this.bridge.set_cursor_hidden(true, 0);
                             e.hides.set(e.hides.get() + 1);
                         } else if !active {
                             e.moves.set(0);

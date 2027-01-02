@@ -273,7 +273,7 @@ impl NativeBridge {
     pub fn set_window_active(&self, active: bool) {
         self.audio.prefs(|p| p.window_active = active);
     }
-    pub fn set_cursor_hidden(&self, hidden: bool) {
+    pub fn set_cursor_hidden(&self, hidden: bool, _generation: u64) {
         gpui_linux::set_stream_cursor_hidden(hidden);
     }
     pub fn set_key_capture(&self, _active: bool, _system_shortcuts: bool) {}
@@ -439,11 +439,11 @@ fn isolated_stream_cursor() {
                     }
                     if this.hidden {
                         assert!(!cx.is_cursor_visible(), "motion revealed the stream cursor");
-                        this.bridge.set_cursor_hidden(false);
+                        this.bridge.set_cursor_hidden(false, 0);
                         assert!(cx.is_cursor_visible(), "switch to LocalSynced");
                         this.completed.set(true);
                     }
-                    this.bridge.set_cursor_hidden(true);
+                    this.bridge.set_cursor_hidden(true, 0);
                     assert!(!cx.is_cursor_visible(), "RemoteOnly");
                     this.hidden = true;
                 }))

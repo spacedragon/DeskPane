@@ -281,7 +281,7 @@ impl NativeBridge {
         self.audio.prefs(|p| p.window_active = active);
     }
 
-    pub fn set_cursor_hidden(&self, hidden: bool) {
+    pub fn set_cursor_hidden(&self, hidden: bool, _generation: u64) {
         input::set_cursor_hidden(hidden);
     }
 

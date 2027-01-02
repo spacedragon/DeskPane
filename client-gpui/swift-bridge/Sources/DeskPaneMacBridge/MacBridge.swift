@@ -48,7 +48,7 @@ public typealias DPFrameCallback = @convention(c) (
 ///   2 = video_devices_list JSON
 ///   3 = audio_snapshot JSON
 ///   4 = local_shortcut (payload string = "release_control" | "toggle_fullscreen" | "toggle_controls" | "toggle_mute")
-///   5 = window_event (payload string = "resign_active" | "become_active")
+///   5 = window_event (payload string = "resign_active" | "become_active" | "cursor_restored_outside_window")
 ///   6 = network_video_need_idr JSON ({ "streamId": UInt16, "reason": String })
 public typealias DPEventCallback = @convention(c) (
     UnsafeMutableRawPointer?, // userData
@@ -195,18 +195,46 @@ private struct AudioSnapshotDTO: Codable {
 private final class MacCursorHelper {
     private lazy var transparentCursor: NSCursor = Self.makeTransparentCursor()
     private var hiddenActive = false
-    private var cursorMonitor: Any?
+    private var hideGeneration: UInt64 = 0
+    private var localCursorMonitor: Any?
+    private var globalCursorMonitor: Any?
+    /// Called after a fallback restore (pointer left the key window) so Rust
+    /// can clear its stale pointer state and invalidate its cached hide
+    /// state. Explicit `setHidden(false)` calls do not notify: Rust already
+    /// knows about those through focus / session events.
+    var onFallbackRestore: ((UInt64) -> Void)?
 
-    func setHidden(_ hidden: Bool) {
+    /// Single entry point for every hide/unhide decision. Idempotent: the
+    /// native side is stateful, so repeated hides or unhides must not stack
+    /// monitors or fight AppKit cursor restoration.
+    func setHidden(_ hidden: Bool, generation: UInt64) {
         let apply = { [weak self] in
             guard let self else { return }
-            self.hiddenActive = hidden
             if hidden {
-                self.installCursorMonitorIfNeeded()
-                self.transparentCursor.set()
+                if self.pointerInsideKeyWindow() {
+                    if !self.hiddenActive {
+                        self.hideGeneration = generation
+                    }
+                    self.hiddenActive = true
+                    self.installMonitorsIfNeeded()
+                    self.transparentCursor.set()
+                } else if !self.hiddenActive {
+                    // Reject the hide: the pointer is outside the key
+                    // window, so Rust's in-video position was stale. Install
+                    // no monitors and keep the cursor visible, then report
+                    // the same generation back so Rust clears the stale
+                    // position and waits for a real video hit. Activating
+                    // later on a bare cursorUpdate (title bar, letterbox)
+                    // would hide the cursor without any MouseMove.
+                    self.onFallbackRestore?(generation)
+                }
             } else {
-                self.removeCursorMonitor()
-                NSCursor.arrow.set()
+                let wasHidden = self.hiddenActive
+                self.hiddenActive = false
+                self.removeMonitors()
+                if wasHidden {
+                    NSCursor.arrow.set()
+                }
             }
         }
         if Thread.isMainThread {
@@ -216,36 +244,72 @@ private final class MacCursorHelper {
         }
     }
 
+    /// Restore the system cursor after resign key / app deactivate / shutdown.
+    /// Shares `setHidden(false)`, so an out-of-band restore cannot leave a
+    /// monitor installed or the `hiddenActive` flag stuck on.
     func forceRestoreImmediately() {
-        let apply = { [weak self] in
-            guard let self else { return }
-            self.hiddenActive = false
-            self.removeCursorMonitor()
-            NSCursor.arrow.set()
-        }
-        if Thread.isMainThread {
-            apply()
-        } else {
-            DispatchQueue.main.async(execute: apply)
-        }
+        setHidden(false, generation: 0)
     }
 
-    private func installCursorMonitorIfNeeded() {
-        guard cursorMonitor == nil else { return }
-        cursorMonitor = NSEvent.addLocalMonitorForEvents(
+    /// Restore the cursor because the pointer left the key window, and tell
+    /// Rust so its pointer state and cached hide state do not go stale.
+    /// The hide generation lets Rust ignore restores for a superseded hide.
+    func restoreForPointerOutsideWindow() {
+        guard hiddenActive else { return }
+        setHidden(false, generation: 0)
+        onFallbackRestore?(hideGeneration)
+    }
+
+    /// True only while the pointer is over the app's key window (global
+    /// screen coordinates). Outside it, the local cursor must be visible:
+    /// title bars, other monitors, and other apps are not the video rect.
+    private func pointerInsideKeyWindow() -> Bool {
+        guard let keyWindow = NSApplication.shared.keyWindow else { return false }
+        return keyWindow.frame.contains(NSEvent.mouseLocation)
+    }
+
+    private func installLocalMonitorIfNeeded() {
+        guard localCursorMonitor == nil else { return }
+        localCursorMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .cursorUpdate]
         ) { [weak self] event in
-            if let self, self.hiddenActive {
+            guard let self, self.hiddenActive else { return event }
+            if self.pointerInsideKeyWindow() {
                 self.transparentCursor.set()
+            } else {
+                // Safety net: the pointer left the window (or key window
+                // changed) without a Rust mouse-exit update arriving.
+                self.restoreForPointerOutsideWindow()
             }
             return event
         }
     }
 
-    private func removeCursorMonitor() {
-        if let monitor = cursorMonitor {
+    private func installMonitorsIfNeeded() {
+        installLocalMonitorIfNeeded()
+        installGlobalMonitorIfNeeded()
+    }
+
+    private func installGlobalMonitorIfNeeded() {
+        guard globalCursorMonitor == nil else { return }
+        // Local monitors never fire for another app's window, which is
+        // exactly how the cursor used to stay invisible there.
+        globalCursorMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        ) { [weak self] _ in
+            guard let self, self.hiddenActive, !self.pointerInsideKeyWindow() else { return }
+            self.restoreForPointerOutsideWindow()
+        }
+    }
+
+    private func removeMonitors() {
+        if let monitor = localCursorMonitor {
             NSEvent.removeMonitor(monitor)
-            cursorMonitor = nil
+            localCursorMonitor = nil
+        }
+        if let monitor = globalCursorMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalCursorMonitor = nil
         }
     }
 
@@ -324,6 +388,12 @@ private final class MacBridgeController {
         self.keyCallback = keyCallback
         self.userData = userData
 
+        // Assigned before the audio guard so decoder-only controllers also
+        // report native cursor fallbacks instead of silently dropping them.
+        cursorHelper.onFallbackRestore = { [weak self] generation in
+            self?.emitEvent(kind: 5, payload: "cursor_restored_outside_window:\(generation)")
+        }
+
         guard let audioController else { return }
         audioController.onStateChange = { [weak self] _ in
             self?.emitAudioSnapshot()
@@ -372,10 +442,12 @@ private final class MacBridgeController {
         }
 
         networkAudioPlayer.stop()
-        guard let audioController else { return }
-        audioController.shutdown()
+        // Restore the cursor even for decoder-only controllers: hiding is
+        // UI state, not a device feature, and must never be left behind.
         cursorHelper.forceRestoreImmediately()
         removeKeyMonitor()
+        guard let audioController else { return }
+        audioController.shutdown()
     }
 
     // MARK: - Video Discovery & Switching
@@ -1007,19 +1079,20 @@ private final class MacBridgeController {
     }
 
     func setWindowActive(_ active: Bool) {
-        guard let audioController else { return }
-        audioController.setWindowActive(active)
-        networkAudioPlayer.setMuted(audioController.effectiveMuted)
         if !active {
             cursorHelper.forceRestoreImmediately()
         }
+        guard let audioController else { return }
+        audioController.setWindowActive(active)
+        networkAudioPlayer.setMuted(audioController.effectiveMuted)
     }
 
     // MARK: - Cursor & Raw Key Capture (IME Bypass)
 
-    func setCursorHidden(_ hidden: Bool) {
-        guard devicesEnabled else { return }
-        cursorHelper.setHidden(hidden)
+    func setCursorHidden(_ hidden: Bool, generation: UInt64) {
+        // Cursor hiding is UI state, not a device feature: honour it for
+        // every controller, or a hide could be dropped with no unhide.
+        cursorHelper.setHidden(hidden, generation: generation)
     }
 
     func setKeyCapture(active: Bool, forwardSystemShortcuts: Bool) {
@@ -1896,10 +1969,10 @@ public func dp_mac_set_window_active(_ handle: UnsafeMutableRawPointer?, _ activ
 }
 
 @_cdecl("dp_mac_set_cursor_hidden")
-public func dp_mac_set_cursor_hidden(_ handle: UnsafeMutableRawPointer?, _ hidden: UInt8) {
+public func dp_mac_set_cursor_hidden(_ handle: UnsafeMutableRawPointer?, _ hidden: UInt8, _ generation: UInt64) {
     guard let handle else { return }
     let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
-    controller.setCursorHidden(hidden != 0)
+    controller.setCursorHidden(hidden != 0, generation: generation)
 }
 
 @_cdecl("dp_mac_set_key_capture")

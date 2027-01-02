@@ -316,7 +316,7 @@ fn the_refresh_rate_follows_the_display_of_the_window() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let report = seen.clone();
     let (_view, cx) = app.add_window_view(move |window, cx: &mut Context<Empty>| {
-        Empty { _display: super::follow_display(window, cx, move |hz, _| report.borrow_mut().push(hz)) }
+        Empty { _display: super::follow_display(window, cx, move |hz, _, _| report.borrow_mut().push(hz)) }
     });
     for interval in [Some(Duration::from_secs(1) / 144), None, Some(Duration::from_secs(1) / 120)] {
         cx.simulate_display_refresh_interval_change(DisplayId::new(1), interval);
@@ -353,6 +353,7 @@ fn files_over_the_picture_show_the_hint_and_never_become_remote_input() {
                     canvas,
                     cx,
                     |p, _, _, _| p.forwarded += 1,
+                    |_, _| {},
                     |p, paths, _| p.dropped = paths,
                 ))
                 .child(super::file_drop_hint(self.hint.marker()))

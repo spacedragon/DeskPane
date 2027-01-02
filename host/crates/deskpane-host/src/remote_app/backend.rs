@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use deskpane_media_win::capture::wgc::{compute_composite_layout, OwnedPopupRect};
 use deskpane_protocol::{
@@ -14,6 +15,52 @@ use super::ownership::{
     independent_main_windows, is_independent_main_window, is_valid_main_window_identity,
     owned_popups_for_with_foreground, HitTestOutcome, WindowNode,
 };
+
+/// Minimum continuous presence before a newly appeared window is bound.
+/// Splash screens and re-created main windows (same PID / executable) must
+/// not be captured as if they were the app's stable main window.
+pub const LAUNCH_WINDOW_STABILITY: Duration = Duration::from_millis(350);
+
+/// Tracks whether one candidate HWND has been present continuously for
+/// [`LAUNCH_WINDOW_STABILITY`]. A disappearance or a different HWND restarts
+/// the stability window, so a splash that swaps for the real main window
+/// gets a fresh window instead of being bound (or closing the session).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LaunchWindowStability {
+    pending: Option<(u64, Instant)>,
+}
+
+impl LaunchWindowStability {
+    /// The deadline limits discovery. Only a candidate already present at
+    /// the deadline may finish its stability check afterwards.
+    pub fn observe_until(
+        &mut self, now: Instant, deadline: Instant, candidate: Option<u64>,
+    ) -> Result<bool, LaunchError> {
+        if now >= deadline && !self.pending.is_some_and(|(hwnd, _)| Some(hwnd) == candidate) {
+            return Err(LaunchError::Timeout("deskpane:app_launch_timeout".into()));
+        }
+        Ok(self.observe(now, candidate))
+    }
+
+    /// Observe the current best candidate (if any). Returns true only when
+    /// the same HWND has been observed continuously for at least the
+    /// stability interval.
+    pub fn observe(&mut self, now: Instant, candidate: Option<u64>) -> bool {
+        let Some(hwnd) = candidate else {
+            self.pending = None;
+            return false;
+        };
+        match self.pending {
+            Some((seen, first_seen)) if seen == hwnd => {
+                now.duration_since(first_seen) >= LAUNCH_WINDOW_STABILITY
+            }
+            _ => {
+                self.pending = Some((hwnd, now));
+                false
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WindowInspection {
@@ -547,5 +594,62 @@ impl RemoteAppBackend for MockRemoteAppBackend {
         st.window_ids.remove(&hwnd);
         st.window_app_ids.remove(&hwnd);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_launch_gets_full_stability_check_without_extending_discovery() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(8);
+        let mut late = LaunchWindowStability::default();
+        assert!(!late.observe_until(start + Duration::from_millis(7800), deadline, Some(1)).unwrap());
+        assert!(!late.observe_until(deadline, deadline, Some(1)).unwrap());
+        assert!(late.observe_until(deadline + Duration::from_millis(150), deadline, Some(1)).unwrap());
+        for candidate in [None, Some(2)] {
+            assert!(matches!(late.observe_until(deadline, deadline, candidate), Err(LaunchError::Timeout(_))));
+        }
+        assert!(LaunchWindowStability::default().observe_until(deadline, deadline, Some(2)).is_err());
+    }
+
+    #[test]
+    fn splash_replaced_just_before_deadline_does_not_lend_time_to_main_window() {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut tracker = LaunchWindowStability::default();
+        assert!(!tracker.observe_until(deadline - Duration::from_millis(300), deadline, Some(1)).unwrap());
+        assert!(!tracker.observe_until(deadline - Duration::from_millis(10), deadline, Some(2)).unwrap());
+        assert!(!tracker.observe_until(deadline + Duration::from_millis(100), deadline, Some(2)).unwrap());
+        assert!(tracker.observe_until(deadline + Duration::from_millis(340), deadline, Some(2)).unwrap());
+    }
+
+    #[test]
+    fn launch_candidate_must_persist_for_stability_window() {
+        let t0 = Instant::now();
+        let mut stability = LaunchWindowStability::default();
+        assert!(!stability.observe(t0, Some(0x100)));
+        assert!(!stability.observe(t0 + Duration::from_millis(100), Some(0x100)));
+        assert!(!stability.observe(
+            t0 + LAUNCH_WINDOW_STABILITY - Duration::from_millis(1),
+            Some(0x100)
+        ));
+        assert!(stability.observe(t0 + LAUNCH_WINDOW_STABILITY, Some(0x100)));
+    }
+
+    #[test]
+    fn splash_replacement_restarts_stability_and_disappearance_clears_it() {
+        let t0 = Instant::now();
+        let mut stability = LaunchWindowStability::default();
+        assert!(!stability.observe(t0, Some(0x100))); // splash
+        // Splash swaps for the real main window: fresh stability window.
+        assert!(!stability.observe(t0 + Duration::from_millis(200), Some(0x200)));
+        assert!(!stability.observe(t0 + Duration::from_millis(400), Some(0x200)));
+        assert!(stability.observe(t0 + Duration::from_millis(550), Some(0x200)));
+        // A transient disappearance resets the tracker.
+        assert!(!stability.observe(t0 + Duration::from_millis(600), None));
+        assert!(!stability.observe(t0 + Duration::from_millis(700), Some(0x200)));
+        assert!(stability.observe(t0 + Duration::from_millis(1050), Some(0x200)));
     }
 }

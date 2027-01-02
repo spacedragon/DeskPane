@@ -10,6 +10,7 @@ mod paste_tests;
 mod pairings;
 mod online_preview;
 mod preview;
+mod virtual_display_log;
 pub(in crate::ui) mod visits;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "controller/tests/remote_clipboard_tests.rs"]
@@ -22,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
 use deskpane_protocol::{
     AUDIO_CHANNELS, AUDIO_FRAME_DURATION_MS, AUDIO_SAMPLE_RATE_HZ, AppScene, AudioCodec,
     AudioStreamState, BROADCAST_STREAM_ID, CaptureTarget, ClipboardUpdate, DisplayInfo, MessageBody, RequestIdr,
@@ -47,8 +48,9 @@ use crate::model::file_clipboard::{Fetch, Upload};
 use crate::model::paste::{self, Paste, Settled, Undelivered};
 use crate::model::input::InputSessionController;
 use crate::model::state::{
-    ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
-    HostConnectedVideoAction, HostLink, LocalCursorAppearance, LocalSelectAction,
+    ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, CursorVisibilityTracker,
+    FullscreenChromeState, HostConnectedVideoAction, HostLink, LocalCursorAppearance,
+    LocalSelectAction,
     NETWORK_VIDEO_DEVICE_ID, NetworkSelectAction, NetworkVideoAvailability, ScaleMode,
     SessionCommand, SessionLifecycle, TransportKind, VideoSignal, VideoSourcePreference,
     VideoSourceRouter, resolve_display_selection_on_connect, resolve_network_video_availability,
@@ -188,6 +190,28 @@ fn close_host_windows<const N: usize>(
     }
 }
 
+/// Session ids of retained remote-app windows owned by `host_id`, including
+/// disconnected views whose sessions have already left the manager.
+fn retained_window_session_ids(
+    host_id: &str,
+    window_hosts: &HashMap<String, String>,
+) -> Vec<String> {
+    window_hosts
+        .iter()
+        .filter(|(_, owner)| owner.as_str() == host_id)
+        .map(|(session_id, _)| session_id.clone())
+        .collect()
+}
+
+/// Remove a remote-app window's tracking entries (live or retained).
+fn remove_remote_app_window_tracking(
+    controller: &mut AppController,
+    session_id: &str,
+) {
+    controller.remote_app_windows.remove(session_id);
+    controller.remote_app_window_hosts.remove(session_id);
+}
+
 pub fn sync_component_locale() {
     gpui_kit::component::set_locale(match tr::current() {
         tr::Language::English => "en",
@@ -222,6 +246,14 @@ pub struct AppController {
     pub host_limits: HostLimits,
     /// Refresh rate of the display that shows the session window.
     display_hz: u32,
+    /// Whether `display_hz` came from a reported interval. When false,
+    /// the display-link range is cleared instead of guessing 60 Hz.
+    display_hz_known: bool,
+    /// The synchronized pacing queue transitioned from empty to
+    /// nonempty since the last `notify_ui`. Consumed by `notify_ui` to
+    /// force a render, so a held frame is not stranded behind the
+    /// 100 ms notification suppression after an idle tick.
+    pacer_restarted: bool,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
     pub host_scene: bool,
     /// Foreground application on the Host, while its rule can be edited.
@@ -239,6 +271,7 @@ pub struct AppController {
     /// Tracks per-connection automatic virtual display activation and mid-session
     /// headless recovery while respecting manual removal.
     vd_auto_apply: crate::model::virtual_display::AutoApply,
+    vd_log: virtual_display_log::SessionLog,
     /// This end and the Host each confirm that the current path is a LAN path.
     local_pcm: bool,
     remote_pcm: bool,
@@ -317,6 +350,10 @@ pub struct AppController {
     pub file_transfer_windows: HashMap<String, AnyWindowHandle>,
     pub remote_app_manager: Arc<crate::remote_app::RemoteAppManager>,
     pub remote_app_windows: HashMap<String, AnyWindowHandle>,
+    /// Retained remote-app windows by session, recording the owning host.
+    /// A disconnected view stays alive (error banner) after its session is
+    /// removed from the manager, so unpairing must close it via this map.
+    pub remote_app_window_hosts: HashMap<String, String>,
     file_transfer_views: HashMap<String, WeakEntity<super::file_transfer::FileTransferWorkspaceView>>,
     pub video_pressure: deskpane_host::file_transfer::VideoQueuePressure,
     pub(super) desktop_used: Instant,
@@ -369,7 +406,7 @@ pub struct AppController {
     manual_disconnect: bool,
 
     // Last applied native states to avoid redundant FFI calls
-    last_cursor_hidden: bool,
+    cursor_visibility: CursorVisibilityTracker,
     last_key_capture: (bool, bool),
 
     _frame_task: Task<()>,
@@ -380,6 +417,10 @@ pub struct AppController {
     pub(super) host_gamepad: bool,
     _tick_task: Task<()>,
     _route_task: Task<()>,
+    _pacer_due_task: Task<()>,
+    /// Wakes the due-wake task when a frame is enqueued, so its sleep
+    /// is reset to the new earliest release instead of overshooting.
+    pacer_due_tx: Sender<()>,
 }
 
 #[derive(Default)]
@@ -558,6 +599,14 @@ impl TextEvents for AppController {
     }
 }
 
+/// Whether a controller update should schedule a render. A
+/// synchronized pacing queue that just restarted from empty always
+/// notifies, even while the previous picture is still within the
+/// 100 ms suppression interval.
+pub(super) fn should_notify_ui(now: bool, pacer_restarted: bool, wait: bool) -> bool {
+    now || pacer_restarted || !wait
+}
+
 impl AppController {
     pub fn new(
         initial_source_override: Option<String>,
@@ -623,6 +672,8 @@ impl AppController {
         let bridge_task = Self::spawn_bridge_events(bridge_event_rx, cx);
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
+        let (pacer_due_tx, pacer_due_rx) = async_channel::bounded(1);
+        let pacer_due_task = Self::spawn_pacer_due_wake(pacer_due_rx, cx);
         let route_task = Self::spawn_learned_routes(learned, cx);
         let pairing_task = Self::spawn_written_changes(written.clone(), cx);
 
@@ -648,6 +699,8 @@ impl AppController {
             host_video_policy: false,
             host_limits: HostLimits::default(),
             display_hz: DEFAULT_HZ,
+            display_hz_known: false,
+            pacer_restarted: false,
             host_scene: false,
             app_scene: None,
             host_virtual_display: false,
@@ -656,6 +709,7 @@ impl AppController {
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
             vd_auto_apply: Default::default(),
+            vd_log: Default::default(),
             local_pcm: false,
             remote_pcm: false,
             audio_stream_id: BROADCAST_STREAM_ID,
@@ -723,6 +777,7 @@ impl AppController {
             file_transfer_windows: HashMap::new(),
             remote_app_manager,
             remote_app_windows: HashMap::new(),
+            remote_app_window_hosts: HashMap::new(),
             file_transfer_views: HashMap::new(),
             video_pressure: deskpane_host::file_transfer::VideoQueuePressure::new(),
             desktop_used: Instant::now(),
@@ -758,7 +813,7 @@ impl AppController {
             last_disconnect_at: None,
             retry_clock: Default::default(),
             manual_disconnect: false,
-            last_cursor_hidden: false,
+            cursor_visibility: CursorVisibilityTracker::default(),
             last_key_capture: (false, true),
             _frame_task: frame_task,
             _bridge_task: bridge_task,
@@ -767,6 +822,8 @@ impl AppController {
             host_gamepad: false,
             _tick_task: tick_task,
             _route_task: route_task,
+            _pacer_due_task: pacer_due_task,
+            pacer_due_tx,
         };
         controller.reconcile_standby_preview_for_selected_host();
         controller
@@ -780,7 +837,7 @@ impl AppController {
                     let shown = ctrl.presented_frames;
                     ctrl.consume_latest_frame();
                     ctrl.notify_ui(ctrl.presented_frames != shown, cx);
-                    ctrl.game_wake(ctrl.stream.last_decode != last, cx)
+                    ctrl.video_wake(ctrl.stream.last_decode != last, cx)
                 }) else {
                     break;
                 };
@@ -793,13 +850,106 @@ impl AppController {
         })
     }
 
+    /// Releases held frames at their hold expiry with VSync off, even
+    /// when no new frame arrives and no refresh tick intervenes. The
+    /// sleep is raced against an enqueue signal, so the first frame
+    /// into an empty queue resets it to that frame's release instead of
+    /// waiting out a stale idle sleep. Signals come only from switching
+    /// to unsynced playback or an earliest-deadline change, so
+    /// a no-progress attempt cannot rearm itself: it backs off and
+    /// yields. At a deadline the window is notified first, then a draw
+    /// is requested, so a deferred early draw still renders on the
+    /// next refresh. A generation (epoch) change cancels a pending
+    /// attempt.
+    fn spawn_pacer_due_wake(
+        mut rx: Receiver<()>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let mut retry = crate::sync::engine::DueWakeRetry::default();
+            loop {
+                let state = match this.update(cx, |ctrl, cx| {
+                    let now = cx.background_executor().now();
+                    let wait = crate::sync::engine::due_wake_wait(
+                        !ctrl.vsync_enabled(),
+                        ctrl.video_pacer.is_empty(),
+                        ctrl.video_pacer.next_release_at(),
+                        now,
+                    )
+                    .max(retry.floor(now));
+                    (wait, ctrl.stream.epoch())
+                }) {
+                    Ok(state) => state,
+                    Err(_) => break,
+                };
+                if !retry.arm(state.1) {
+                    // Generation changed: cancel the pending attempt.
+                    continue;
+                }
+                tokio::select! {
+                    _ = cx.background_executor().timer(state.0) => {}
+                    received = rx.recv() => {
+                        if received.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let attempted = this.update(cx, |ctrl, cx| {
+                    // Check for progress only after the sleep, when a
+                    // refresh triggered by the last attempt has had a
+                    // chance to consume the front frame. Checking
+                    // immediately after the attempt would always look
+                    // like no progress and accumulate backoff across
+                    // frames that were in fact delivered.
+                    let now = cx.background_executor().now();
+                    if !retry.arm(ctrl.stream.epoch()) {
+                        return None;
+                    }
+                    let backoff = retry.observe(
+                        now,
+                        ctrl.video_pacer.next_release_at(),
+                        ctrl.video_pacer.is_empty(),
+                    );
+                    if ctrl.vsync_enabled() || !backoff.is_zero() || !ctrl.video_pacer.has_due(now) {
+                        return None;
+                    }
+                    // Notify first, so a render is scheduled even if
+                    // the early draw below cannot run.
+                    ctrl.notify_ui(true, cx);
+                    let front = ctrl.video_pacer.next_release_at();
+                    Some((ctrl.video_wake(true, cx), front))
+                });
+                let Ok(Some((wake, front))) = attempted else { continue };
+                retry.record_attempt(front);
+                if let Some(wake) = wake {
+                    wake();
+                }
+            }
+        })
+    }
+
     /// An early draw for a picture that this update picked, if one is allowed.
-    fn game_wake(&mut self, changed: bool, cx: &App) -> Option<impl FnOnce() + use<>> {
-        let game = self.can_draw_game();
-        let wake = self.stream.game_draw.after_update(cx, game, changed)?;
-        // A faster stream than the display cannot show every picture anyway.
+    /// Available in every video mode; power and thermal limits still defer
+    /// to the next refresh. With VSync off, a held frame whose audio-sync
+    /// hold has expired also wakes the window, so it need not wait for a
+    /// tick or for the next decoded frame.
+    fn video_wake(&mut self, changed: bool, cx: &App) -> Option<impl FnOnce() + use<>> {
+        let eligible = self.can_draw_video();
+        let changed = changed
+            || (!self.vsync_enabled() && self.video_pacer.has_due(Instant::now()));
+        let wake = self.stream.video_draw.after_update(cx, eligible, changed)?;
+        // Keep the session window's link and pacer in step with the saved
+        // choice at wake time, even if no draw has run since it changed.
+        self.sync_video_presentation();
+        // A fast synchronized stream normally needs just one draw per
+        // tick. If the link skips a refresh, allow the bounded extra
+        // video draw while keeping Metal synchronized.
         #[cfg(target_os = "macos")]
-        let pair = self.requested_fps() <= self.display_hz;
+        let pair = crate::sync::video_draw::video_wake_is_pair(
+            self.requested_fps(),
+            self.display_hz,
+            self.vsync_enabled(),
+        ) || wake.missed_video_refresh();
         Some(move || {
             #[cfg(target_os = "macos")]
             if pair {
@@ -809,15 +959,37 @@ impl AppController {
         })
     }
 
+    /// Signals the due-wake task only when the earliest deadline
+    /// actually moved, so its sleep is reset to the new front instead
+    /// of overshooting it. Unsynced pacing only: the due-wake task
+    /// releases frames itself, synced draws wait for refreshes.
+    fn signal_pacer_deadline_change(&self, earliest_before: Option<Instant>) {
+        if !self.vsync_enabled() && self.video_pacer.next_release_at() != earliest_before {
+            let _ = self.pacer_due_tx.try_send(());
+        }
+    }
+
+    /// Applies the saved VSync choice to the session window's display
+    /// link and to the pacing queue, without waiting for the next draw.
+    fn sync_video_presentation(&mut self) {
+        let unsynced = !self.vsync_enabled();
+        self.stream.video_draw.set_unsynced_video(unsynced);
+        // A switch can leave the front unchanged while the task is
+        // asleep. Repeated draws and video wakes must not rearm it.
+        if self.video_pacer.set_unsynced(unsynced) {
+            let _ = self.pacer_due_tx.try_send(());
+        }
+    }
+
     /// Pass `now` when the update changed a picture. Anything else can wait for
     /// the next picture while a game streams, so that it does not use up a
     /// display refresh to draw the same picture again.
-    fn notify_ui(&self, now: bool, cx: &mut Context<Self>) {
+    fn notify_ui(&mut self, now: bool, cx: &mut Context<Self>) {
         // Only measured on macOS.
         let wait = cfg!(target_os = "macos")
-            && self.can_draw_game()
+            && self.can_draw_video()
             && self.stream.next_picture_is_near(Instant::now());
-        if now || !wait {
+        if should_notify_ui(now, std::mem::take(&mut self.pacer_restarted), wait) {
             cx.notify();
         }
     }
@@ -849,7 +1021,7 @@ impl AppController {
                     ctrl.notify_ui(pruned || ctrl.presented_frames != shown, cx);
                     // Health can release a decoded picture that waited for its
                     // epoch, before the frame pump gets to it.
-                    ctrl.game_wake(ctrl.stream.last_decode != last, cx)
+                    ctrl.video_wake(ctrl.stream.last_decode != last, cx)
                 }) else {
                     break;
                 };
@@ -934,7 +1106,8 @@ impl AppController {
         self.finish_desktop_session("app_quit");
         self.session_window = None;
         self.session_started_at = None;
-        self.bridge.set_cursor_hidden(false);
+        self.bridge.set_cursor_hidden(false, self.cursor_visibility.generation());
+        self.cursor_visibility.note_unhidden();
         self.bridge.set_key_capture(false, false);
         self.bridge.stop_video();
         self.mcp.shutdown();
@@ -1395,6 +1568,16 @@ impl AppController {
         self.stream.target_fps().filter(|_| self.network_video_active())
     }
 
+    /// The saved VSync choice for the live session, on by default when
+    /// there is no saved profile for it yet.
+    pub fn vsync_enabled(&self) -> bool {
+        self.media_host_id
+            .as_deref()
+            .and_then(|id| self.prefs.host_profiles.get(id))
+            .map(|profile| profile.vsync)
+            .unwrap_or(true)
+    }
+
     pub fn set_frame_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
         if self.prepare_preferences().is_err() { return; }
@@ -1406,7 +1589,8 @@ impl AppController {
     }
 
     /// The session window moved to another display, or its mode changed.
-    pub fn set_display_hz(&mut self, hz: u32) {
+    pub fn set_display_hz(&mut self, hz: u32, known: bool) {
+        self.display_hz_known = known;
         let changed = hz != self.display_hz;
         if changed {
             self.display_hz = hz;
@@ -1478,7 +1662,6 @@ impl AppController {
             sync.set_effective_mode(next, now);
             self.sync_snapshot = sync.snapshot(now, NativeBridge::mach_now_ns());
         }
-        if next != EffectiveSyncMode::Game { self.stream.game_draw.clear(); }
         if next != EffectiveSyncMode::Media {
             if let Some((frame, held_ms)) = self.video_pacer.flush_to_latest(now) {
                 self.present_incoming_frame(frame, held_ms);
@@ -1575,7 +1758,6 @@ impl AppController {
                 false
             }
         };
-        if changed { self.stream.game_draw.clear(); }
         if changed && next != EffectiveSyncMode::Media {
             // Instant low-latency return without reconnect, decoder restart, or forced keyframe.
             if let Some((frame, held_ms)) = self.video_pacer.flush_to_latest(now) {
@@ -1762,26 +1944,60 @@ impl AppController {
             return;
         }
 
+        self.push_paced_frames(drained, now, hold_ms);
+    }
+
+    /// Enqueues drained frames into the pacing queue. A transition
+    /// from empty to nonempty under VSync records a restart so the
+    /// next `notify_ui` renders on the following refresh even inside
+    /// the notification suppression interval.
+    fn push_paced_frames(&mut self, drained: Vec<IncomingFrame>, now: Instant, hold_ms: f64) {
+        let was_empty = self.video_pacer.is_empty();
+        let earliest_before = self.video_pacer.next_release_at();
         for frame in drained {
             let epoch = (frame.sequence >> 16) as u32;
             self.video_pacer.push(frame, epoch, now, hold_ms);
         }
-
+        if was_empty && !self.video_pacer.is_empty() && self.vsync_enabled() {
+            self.pacer_restarted = true;
+        }
+        // Reset the due-wake sleep only when the earliest deadline
+        // actually changed, so steady arrivals do not churn it.
+        self.signal_pacer_deadline_change(earliest_before);
     }
 
-    fn can_draw_game(&self) -> bool {
-        self.network_video_active()
-            && !self.stream.visibility.suspended()
-            && self.stream.epoch().is_some()
-            && self.mode_classifier.effective_mode() == EffectiveSyncMode::Game
+    fn can_draw_video(&self) -> bool {
+        crate::sync::video_draw::video_early_draw_eligible(
+            self.network_video_active(),
+            self.stream.visibility.suspended(),
+            self.stream.epoch().is_some(),
+        )
     }
 
     pub(super) fn draw_paced_frame(&mut self, window: &mut Window) {
-        self.stream.game_draw.observe(window, self.can_draw_game());
-        if let Some((frame, held_ms)) = self.video_pacer.pop_for_display(Instant::now()) {
+        self.stream.video_draw.observe(window, self.can_draw_video());
+        // Keep the session window's display link in step with the saved
+        // choice, including a change made while the session is running.
+        self.sync_video_presentation();
+        self.stream.video_draw.set_frame_rate_range_for_hz(
+            if self.display_hz_known { self.display_hz } else { 0 },
+        );
+        let earliest_before = self.video_pacer.next_release_at();
+        let popped = if self.vsync_enabled() {
+            self.video_pacer.pop_for_display(Instant::now())
+        } else {
+            // Release at hold expiry instead of quantizing to a refresh;
+            // the audio-sync hold itself is unchanged.
+            self.video_pacer.pop_due(Instant::now())
+        };
+        if let Some((frame, held_ms)) = popped {
             self.present_incoming_frame(frame, held_ms);
         }
-        if !self.video_pacer.is_empty() {
+        // A pop that moves the earliest deadline (and leaves frames
+        // behind) must reschedule the due-wake task, or it sleeps out
+        // a stale backoff past the next frame's deadline.
+        self.signal_pacer_deadline_change(earliest_before);
+        if self.video_pacer.needs_animation_frame() {
             window.request_animation_frame();
         }
     }
@@ -1915,6 +2131,10 @@ impl AppController {
         let active = self.network_video_active();
         self.av_sync.lock().set_window_hidden(!visible);
         if !visible {
+            // A hidden / miniaturised window cannot hold the pointer. Drop
+            // the last in-video position so the local cursor is restored
+            // instead of staying hidden behind the hidden window.
+            self.cursor_state.clear_pointer();
             self.video_pacer.clear();
         }
         match self.stream.set_visible(visible, active) {
@@ -1934,6 +2154,9 @@ impl AppController {
             }
             Some(VideoAction::Start) => self.resume_visible_video(),
             None => {}
+        }
+        if !visible {
+            self.sync_native_control_hooks();
         }
     }
 
@@ -2182,6 +2405,13 @@ impl AppController {
                 "become_active" => {
                     self.audio_snapshot = self.bridge.audio_snapshot();
                 }
+                kind if kind.starts_with("cursor_restored_outside_window:") => {
+                    if let Some(generation) =
+                        kind.rsplit_once(':').and_then(|(_, seq)| seq.parse::<u64>().ok())
+                    {
+                        self.native_cursor_restored_outside_window(generation);
+                    }
+                }
                 _ => {}
             },
             BridgeEvent::RawKey(raw) => {
@@ -2391,6 +2621,7 @@ impl AppController {
                 self.app_scene = None;
                 self.host_video_policy = welcome.capabilities.video_policy;
                 self.host_virtual_display = welcome.capabilities.virtual_display;
+                self.vd_log = virtual_display_log::SessionLog::start(self.host_virtual_display, &welcome.displays);
                 self.host_office_chroma_444 = welcome.capabilities.office_chroma_444;
                 self.chroma_runtime_fallback = false;
                 self.network_video_chroma = None;
@@ -2531,6 +2762,7 @@ impl AppController {
                 }
             }
             HostClientEvent::DisplayStateChanged(ds) => {
+                self.vd_log.displays(&ds.displays);
                 let moved = self.selected_display_id != ds.selected_display_id;
                 self.remote_displays = ds.displays.clone();
                 if let Some(host_id) = self.lifecycle.active_host_id.clone() {
@@ -2567,6 +2799,7 @@ impl AppController {
                 if !self.host_client.is_current_session(session) {
                     return;
                 }
+                self.vd_log.status(&status);
                 let advance = self.vd_auto_apply.observe_status(&status);
                 let follow = (status.state == State::Active && !self.vd_auto_apply.manually_closed())
                     .then(|| status.display_id.clone()).flatten();
@@ -2956,6 +3189,7 @@ impl AppController {
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
                 self.vd_auto_apply.reset();
+                self.vd_log = Default::default();
                 self.record_active_session_history();
                 self.last_disconnect_at = Some(self.retry_clock.now());
                 let is_manual = self.manual_disconnect;
@@ -3239,6 +3473,9 @@ impl AppController {
         self.record_active_session_history();
         self.lifecycle.host_link = HostLink::Disconnected;
         self.lifecycle.active_host_id = None;
+        // Drop any stale in-video position: the sync below unhides via the
+        // disconnected host, and nothing may re-hide on a stale pointer.
+        self.cursor_state.clear_pointer();
         self.sync_native_control_hooks();
     }
 
@@ -3265,6 +3502,7 @@ impl AppController {
         );
         self.host_client.send_batch(self.input_controller.release_all(reason));
         if remove {
+            self.vd_log.request(None);
             self.host_client.disconnect_after_sending(WireMessage::v1(
                 MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest { mode: None, layout, exit: true }),
             ));
@@ -3314,6 +3552,7 @@ impl AppController {
         self.followed_virtual_id = None;
         self.pending_follow_virtual_id = None;
         self.vd_auto_apply.reset();
+        self.vd_log = Default::default();
 
         self.clear_desktop_access();
         let _ = self.input_controller.set_user_control_enabled(false);
@@ -3331,16 +3570,12 @@ impl AppController {
         self.session_toast = None;
         self.fullscreen_chrome.on_exit_fullscreen();
 
-        self.cursor_state.window_focused = false;
-        self.cursor_state.pointer_in_video_rect = false;
-        self.cursor_state.pointer_over_hud = false;
-        self.cursor_state.host_connected = false;
-        self.cursor_state.control_active = false;
+        self.cursor_state.reset_for_session_end();
 
         self.sync_native_control_hooks();
-        self.bridge.set_cursor_hidden(false);
+        self.bridge.set_cursor_hidden(false, self.cursor_visibility.generation());
         self.bridge.set_key_capture(false, false);
-        self.last_cursor_hidden = false;
+        self.cursor_visibility.note_unhidden();
         self.last_key_capture = (false, self.forward_system_shortcuts);
 
         self.sync_selected_host_standby_prefs();
@@ -3540,7 +3775,7 @@ impl AppController {
             if alive {
                 return true;
             }
-            self.remote_app_windows.remove(session_id);
+            remove_remote_app_window_tracking(self, session_id);
         }
         false
     }
@@ -3623,7 +3858,10 @@ impl AppController {
     ) {
         let session_id = session.session_id().to_string();
         let summary = session.summary();
-        let title = tr::remote_app_window_title(&summary.window.app_name, host_name);
+        let title = tr::remote_app_window_title(
+            crate::remote_app::remote_app_display_title(&summary.window),
+            host_name,
+        );
         let controller = cx.entity().clone();
         let bounds = Bounds::centered(None, size(px(1020.0), px(700.0)), cx);
         let options = WindowOptions {
@@ -3641,7 +3879,9 @@ impl AppController {
         let pending = session.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             let handle = window.window_handle();
+            let host_id = session.summary().host_id;
             controller.update(cx, |ctrl, _| {
+                ctrl.remote_app_window_hosts.insert(session_id.clone(), host_id);
                 ctrl.remote_app_windows.insert(session_id.clone(), handle);
             });
             cx.new(|cx| {
@@ -3973,7 +4213,14 @@ impl AppController {
         for session in self.remote_app_manager.list_remote_app_sessions() {
             if session.host_id == host_id {
                 close_host_windows(&session.session_id, [&mut self.remote_app_windows], cx);
+                self.remote_app_window_hosts.remove(&session.session_id);
             }
+        }
+        // Retained (disconnected) views are no longer in the manager, so
+        // close them via the host tracking map; other hosts stay open.
+        for session_id in retained_window_session_ids(host_id, &self.remote_app_window_hosts) {
+            close_host_windows(&session_id, [&mut self.remote_app_windows], cx);
+            self.remote_app_window_hosts.remove(&session_id);
         }
         self.remote_app_manager.disconnect_host_sessions(host_id);
         self.remote_app_manager.favorites().remove_host(host_id);
@@ -4435,6 +4682,7 @@ impl AppController {
             pref,
             self.can_manage_virtual_display(),
         ) {
+            self.vd_log.request(request.mode.map(|_| request.layout));
             self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(request)));
         }
     }
@@ -4559,16 +4807,62 @@ impl AppController {
         self.host_client.send_batch(msgs);
         self.cursor_state.window_focused = focused;
         if !focused {
-            self.cursor_state.pointer_in_video_rect = false;
+            self.cursor_state.clear_pointer();
             self.clipboard_controller.window_left();
         }
         self.bridge.set_window_active(focused);
         self.sync_native_control_hooks();
+        if focused {
+            // The native cursor may have been restored out of band while
+            // inactive (resign key / app deactivate). Re-assert the desired
+            // state so Rust and the native side cannot drift apart.
+            self.force_cursor_visibility();
+        }
+    }
+
+    /// The pointer left the canvas, the title bar, or the window entirely.
+    /// Canvas mouse-move alone cannot report this, so the last in-video
+    /// position must not keep the local cursor hidden.
+    /// Consume a native cursor restore recorded synchronously by the
+    /// bridge callback, before the pointer state for this dispatch is
+    /// applied. This keeps a direct re-entry that stops moving from
+    /// being cleared by the queued notification afterwards.
+    fn consume_pending_cursor_restore(&mut self) {
+        if let Some(generation) = self.bridge.shared().take_pending_cursor_restore() {
+            self.native_cursor_restored_outside_window(generation);
+        }
+    }
+
+    pub fn pointer_left_window(&mut self) {
+        self.consume_pending_cursor_restore();
+        self.cursor_state.clear_pointer();
+        self.sync_native_control_hooks();
+    }
+
+    /// The Swift fallback restored the system cursor because the pointer
+    /// left the key window, with no GPUI exit or focus change. The hide
+    /// generation decides whether this restore is current; a re-entry
+    /// confirmed before it arrived is preserved and re-hidden by the sync.
+    pub fn native_cursor_restored_outside_window(&mut self, generation: u64) {
+        self.cursor_state
+            .on_native_restore_outside_window(generation, &mut self.cursor_visibility);
+        self.sync_native_control_hooks();
     }
 
     pub fn update_pointer_state(&mut self, in_video_rect: bool, over_hud: bool) {
-        self.cursor_state.pointer_in_video_rect = in_video_rect;
-        self.cursor_state.pointer_over_hud = over_hud;
+        self.consume_pending_cursor_restore();
+        self.cursor_state.record_pointer_update(in_video_rect, over_hud);
+        self.sync_native_control_hooks();
+    }
+
+    /// Root-window move: update only the video-rect flag, preserving the
+    /// HUD flag that the HUD's own hover handler owns.
+    pub fn set_pointer_in_video(&mut self, in_video_rect: bool) {
+        self.consume_pending_cursor_restore();
+        if in_video_rect != self.cursor_state.pointer_in_video_rect {
+            self.cursor_state.pointer_in_video_rect = in_video_rect;
+            self.cursor_state.pointer_epoch = self.cursor_state.pointer_epoch.saturating_add(1);
+        }
         self.sync_native_control_hooks();
     }
 
@@ -4777,6 +5071,16 @@ impl AppController {
         self.push_session_toast(NoticeLevel::Warning, message);
     }
 
+    /// Re-send the desired cursor visibility unconditionally. Used after
+    /// activation, when the native side may have restored the cursor while
+    /// the window was inactive.
+    fn force_cursor_visibility(&mut self) {
+        let hidden = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
+        let (hidden, generation) =
+            self.cursor_visibility.force(hidden, self.cursor_state.pointer_epoch);
+        self.bridge.set_cursor_hidden(hidden, generation);
+    }
+
     pub fn sync_native_control_hooks(&mut self) {
         self.sync_clipboard_access();
         let controlling = self.effective_control_state() == ControlState::Controlling;
@@ -4789,9 +5093,10 @@ impl AppController {
             self.cursor_state.pointer_in_video_rect = false;
         }
         let should_hide_cursor = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
-        if should_hide_cursor != self.last_cursor_hidden {
-            self.last_cursor_hidden = should_hide_cursor;
-            self.bridge.set_cursor_hidden(should_hide_cursor);
+        if let Some((hidden, generation)) =
+            self.cursor_visibility.update(should_hide_cursor, self.cursor_state.pointer_epoch)
+        {
+            self.bridge.set_cursor_hidden(hidden, generation);
         }
 
         let should_capture_keys =
@@ -5054,7 +5359,10 @@ fn mcp_desktop_session_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video};
+    use super::{
+        DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, retained_window_session_ids,
+        should_auto_select_network_video, should_notify_ui,
+    };
     use crate::model::state::VideoSourcePreference;
 
     #[test]
@@ -5243,5 +5551,160 @@ mod tests {
         .expect("open desktop session must be reported");
         assert_eq!(open.host_id, "host-open");
         assert_eq!(open.control_state, super::ControlState::Paused);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn paced_frame(sequence: u64) -> crate::bridge::IncomingFrame {
+        use objc2_core_video::*;
+        use std::ptr::NonNull;
+        use std::time::Instant;
+        let mut pb: *mut CVPixelBuffer = std::ptr::null_mut();
+        let status = unsafe {
+            CVPixelBufferCreate(None, 2, 2, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, None, NonNull::from(&mut pb))
+        };
+        assert_eq!(status, kCVReturnSuccess);
+        crate::bridge::IncomingFrame {
+            stream_id: 0,
+            pixel_buffer: crate::bridge::SendablePixelBuffer(unsafe {
+                objc2_core_foundation::CFRetained::from_raw(NonNull::new_unchecked(pb.cast()))
+            }),
+            sequence,
+            width: 2,
+            height: 2,
+            pixel_format: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            has_iosurface: false,
+            capture_host_time_ns: 0,
+            pts_us: 0,
+            received_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn switching_off_wakes_two_held_frames_before_the_next_refresh() {
+        use gpui_kit::AppContext as _;
+        use std::time::Duration;
+
+        let profile = tempfile::tempdir().unwrap();
+        crate::platform::TEST_PROFILE.set(Some(profile.path().to_path_buf()));
+        let mut app = gpui_kit::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let controller = app.new(|cx| super::AppController::new(None, None, cx));
+        crate::platform::TEST_PROFILE.set(None);
+        let watcher = app.new(|_| 0u32);
+        let _sub = watcher.update(&mut app, |_, cx| {
+            cx.observe(&controller, |count, _, _| *count += 1)
+        });
+        controller.update(&mut app, |ctrl, cx| {
+            let now = cx.background_executor().now();
+            ctrl.media_host_id = Some("test".into());
+            ctrl.prefs.host_profiles.insert("test".into(), Default::default());
+            ctrl.push_paced_frames(vec![paced_frame(1)], now, 4.0);
+            ctrl.push_paced_frames(vec![paced_frame(2)], now, 10.0);
+        });
+        app.run_until_parked();
+        controller.update(&mut app, |ctrl, _| {
+            ctrl.edit_profile(super::Surface::Session, |profile| profile.vsync = false);
+        });
+        app.run_until_parked();
+        assert_eq!(watcher.read_with(&app, |n, _| *n), 0);
+        for (elapsed, seq) in [(4, 1), (6, 2)] {
+            app.executor().advance_clock(Duration::from_millis(elapsed));
+            app.run_until_parked();
+            assert_eq!(watcher.read_with(&app, |n, _| *n), seq);
+            // Simulate the notified window consuming its due picture.
+            controller.update(&mut app, |ctrl, cx| {
+                let front = ctrl.video_pacer.next_release_at();
+                let (frame, _) = ctrl.video_pacer.pop_due(cx.background_executor().now()).unwrap();
+                assert_eq!(frame.sequence, u64::from(seq));
+                ctrl.signal_pacer_deadline_change(front);
+            });
+            app.run_until_parked();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn production_enqueue_restart_notifies_through_notify_ui() {
+        // Production path: a picked picture sets the suppression
+        // window, then a held frame enters an empty pacing queue.
+        // notify_ui(false) must still schedule a render. The
+        // controller is built under a temporary TEST_PROFILE so the
+        // user's default profile is never read or written.
+        use std::time::Instant;
+        use crate::ui::controller::AppController;
+        use gpui_kit::AppContext as _;
+        let profile = tempfile::tempdir().unwrap();
+        crate::platform::TEST_PROFILE.set(Some(profile.path().to_path_buf()));
+        let mut app = gpui_kit::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let controller = app.new(|cx| AppController::new(None, None, cx));
+        crate::platform::TEST_PROFILE.set(None);
+        let frame = paced_frame(1);
+        let mut watcher = app.new(|_cx| 0u32);
+        let _sub = watcher.update(&mut app, |_, cx| {
+            cx.observe(&controller, |count: &mut u32, _, _| *count += 1)
+        });
+        controller.update(&mut app, |ctrl, cx| {
+            ctrl.video_router.network_video_active = true;
+            ctrl.stream.update(
+                deskpane_protocol::VideoHealth {
+                    epoch: 1,
+                    repair: false,
+                    input_epoch: None,
+                    ordinary: Some(true),
+                    preview: None,
+                    latest: Some(0),
+                    window: None,
+                },
+                Instant::now(),
+                0,
+            );
+            ctrl.stream.picked(0);
+            ctrl.push_paced_frames(vec![frame], Instant::now(), 12.0);
+            ctrl.notify_ui(false, cx);
+        });
+        app.run_until_parked();
+        assert_eq!(watcher.read_with(&app, |count, _| *count), 1);
+        // A real enqueue into a nonempty queue does not restart: the
+        // queue now holds both frames and the count stays at one.
+        let second = paced_frame(2);
+        controller.update(&mut app, |ctrl, cx| {
+            ctrl.push_paced_frames(vec![second], Instant::now(), 12.0);
+            assert_eq!(ctrl.video_pacer.len(), 2);
+            ctrl.notify_ui(false, cx);
+        });
+        app.run_until_parked();
+        assert_eq!(watcher.read_with(&app, |count, _| *count), 1);
+        // Everything the controller persisted went to its own
+        // temporary profile, never the user's default directory.
+        assert!(profile.path().join("client_prefs.json").exists());
+    }
+
+    #[test]
+    fn pacer_restart_notifies_inside_the_suppression_interval() {
+        // A picked picture less than 100 ms ago suppresses ordinary
+        // notifications, but a queue restarting from empty must still
+        // render on the next refresh.
+        assert!(!should_notify_ui(false, false, true));
+        assert!(should_notify_ui(false, true, true));
+        assert!(should_notify_ui(true, false, true));
+        assert!(should_notify_ui(false, false, false));
+    }
+
+    #[test]
+    fn retained_window_cleanup_selects_only_the_unpaired_host() {
+        let mut hosts = std::collections::HashMap::new();
+        hosts.insert("mac_rapp_disconnected".to_string(), "host-a".to_string());
+        hosts.insert("mac_rapp_live".to_string(), "host-a".to_string());
+        hosts.insert("mac_rapp_other".to_string(), "host-b".to_string());
+        let mut found = retained_window_session_ids("host-a", &hosts);
+        found.sort();
+        assert_eq!(found, vec!["mac_rapp_disconnected", "mac_rapp_live"]);
+        assert_eq!(
+            retained_window_session_ids("host-b", &hosts),
+            vec!["mac_rapp_other"]
+        );
+        assert!(retained_window_session_ids("host-missing", &hosts).is_empty());
     }
 }

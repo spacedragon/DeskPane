@@ -39,6 +39,16 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
+// DeskPane modification. Even when the display link admits an early draw,
+// a synchronized layer can block nextDrawable until the next refresh.
+#[cfg(target_os = "macos")]
+pub(crate) fn update_display_sync(layer: &CAMetalLayer, has_video: bool) {
+    let enabled = !has_video || !crate::display_link::EarlyFrame::current_unsynced_video();
+    if layer.displaySyncEnabled() != enabled {
+        layer.setDisplaySyncEnabled(enabled);
+    }
+}
+
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
 #[cfg(feature = "runtime_shaders")]
@@ -502,6 +512,8 @@ impl MetalRenderer {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
         }
+        #[cfg(target_os = "macos")]
+        update_display_sync(&layer, !scene.surfaces.is_empty());
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
