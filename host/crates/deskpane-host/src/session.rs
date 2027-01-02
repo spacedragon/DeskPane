@@ -284,6 +284,41 @@ fn release_input_on_status_keeps_only_confirmed_same_desktop_input() {
     }
 }
 
+/// Production-path replay over a real held tracker: releases of
+/// already-held input are forwarded while the lease is expired
+/// (restart gap or ordinary Running expiry), presses stay gated,
+/// and a desktop switch still releases immediately.
+#[test]
+fn rejected_releases_are_forwarded_while_presses_stay_gated() {
+    use crate::desktop::mock::MockDesktopBackend;
+    use deskpane_protocol::{KeyCode, MouseButton};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let mut held = InputStateTracker::default();
+    let press = |held: &mut InputStateTracker, event: deskpane_protocol::InputEvent| {
+        held.apply_event(&event, displays.first(), &displays, &desktop).unwrap();
+    };
+    // ACK on desktop 7: W and left button accepted.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    press(&mut held, deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    // MediaRestart, still Capture(7): both releases arrive while
+    // permits is false (old and new epoch alike). They must land.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false });
+    press(&mut held, deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: false });
+    assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+    // Ordinary Running lease expiry: same forwarding.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false });
+    assert!(held.pressed_keys().is_empty());
+    // Desktop switch: continuity broken, release immediately.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    assert!(continuity_broken(Some(7), Some(8)));
+    assert_eq!(held.release_all(&desktop), 1);
+    assert!(held.pressed_keys().is_empty());
+}
+
 #[cfg(test)]
 mod control_notice_tests {
     use super::*;
@@ -3875,11 +3910,21 @@ async fn handle_control_session<S>(
                                     ev.video_epoch.is_none()
                                 };
                                 if !accepted {
-                                    if !independent
-                                        && slot_guard.active_video.as_ref().is_some_and(|video|
+                                    if !independent {
+                                        // A release of an already-held
+                                        // key or button must not be
+                                        // swallowed by a restart gap or
+                                        // an expired lease: forward it
+                                        // through the held tracker.
+                                        // Presses and moves stay gated.
+                                        if matches!(ev.event, deskpane_protocol::InputEvent::Key { pressed: false, .. } | deskpane_protocol::InputEvent::MouseButton { pressed: false, .. }) {
+                                            let displays = desktop.list_displays().unwrap_or_default();
+                                            let _ = slot_guard.held.lock().unwrap().apply_event(&ev.event, displays.first(), &displays, desktop.as_ref());
+                                        } else if slot_guard.active_video.as_ref().is_some_and(|video|
                                             continuity_broken(slot_guard.held_desktop, video.current_desktop()))
-                                    {
-                                        slot_guard.release_input();
+                                        {
+                                            slot_guard.release_input();
+                                        }
                                     }
                                     continue;
                                 }
