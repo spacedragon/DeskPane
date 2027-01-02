@@ -4274,6 +4274,7 @@ async fn handle_control_session<S>(
                             MessageBody::StopAudioStream(stop) => {
                                 if let Some(active) = slot_guard.active_audio.take() {
                                     if active.stream_id == stop.stream_id {
+                                        slot_guard.last_audio_instance = active.generation;
                                         active.stop();
                                         if let Some(video) = &slot_guard.active_video {
                                             video.set_pcm(false);

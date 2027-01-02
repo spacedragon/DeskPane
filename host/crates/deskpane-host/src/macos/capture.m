@@ -478,7 +478,7 @@ int dp_audio_exclusion_available(void);
     uint8_t audioOutput;
     uint8_t bt709;
     uint64_t audioGeneration;
-    uint32_t desiredFps;
+    atomic_uint desiredFps;
     uint32_t confirmedFps;
     uint64_t configGeneration;
     BOOL started;
@@ -626,7 +626,7 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
                         // Superseded before failing: retry against the
                         // newest desired rate so the registration still
                         // converges to one success or failure.
-                        [strong updateStreamConfigurationWithFps:strong->desiredFps audioGeneration:audioGeneration announceAudioReady:YES];
+                        [strong updateStreamConfigurationWithFps:atomic_load(&strong->desiredFps) audioGeneration:audioGeneration announceAudioReady:YES];
                     }
                 }
                 return;
@@ -638,7 +638,7 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
                 // desired rate instead of losing its ready/failure
                 // notification.
                 if (ready && audioGeneration == strong->audioGeneration) {
-                    [strong updateStreamConfigurationWithFps:strong->desiredFps audioGeneration:audioGeneration announceAudioReady:YES];
+                    [strong updateStreamConfigurationWithFps:atomic_load(&strong->desiredFps) audioGeneration:audioGeneration announceAudioReady:YES];
                 }
                 return;
             }
@@ -687,7 +687,7 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
         return;
     }
     BOOL ready = plan.announce_ready;
-    [self updateStreamConfigurationWithFps:self->desiredFps audioGeneration:generation announceAudioReady:ready];
+    [self updateStreamConfigurationWithFps:atomic_load(&self->desiredFps) audioGeneration:generation announceAudioReady:ready];
 }
 
 - (BOOL)ensureEncoder {
@@ -800,7 +800,12 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
         return;
     }
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
-    SCStreamConfiguration *config = [self streamConfigurationForRate:self->desiredFps];
+    // Freeze the rate this stream is actually built with, along with
+    // the configuration generation at build time. Startup completion
+    // confirms this value only if no newer update was submitted.
+    uint32_t initialFps = atomic_load(&self->desiredFps);
+    uint64_t buildGeneration = self->configGeneration;
+    SCStreamConfiguration *config = [self streamConfigurationForRate:initialFps];
     BOOL audio = NO;
     if (@available(macOS 13.0, *)) {
         audio = self->captureAudio;
@@ -824,15 +829,16 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
         if (startError == nil) {
             dispatch_async(strong->queue, ^{
                 strong->started = YES;
-                // The initial configuration was built from desiredFps,
-                // which may have changed while starting. Confirm that
-                // actual rate, once, so the reported value matches the
-                // stream that was actually created.
-                if (strong->desiredFps != 0 && strong->desiredFps != strong->confirmedFps) {
-                    strong->confirmedFps = strong->desiredFps;
-                    atomic_store(&strong->fps, strong->desiredFps);
+                // Confirm the rate this stream was actually built
+                // with, once, but only if no newer update was submitted
+                // while starting: a rejected or unconfirmed request
+                // must never overwrite a successful newer value.
+                if (buildGeneration == strong->configGeneration
+                    && initialFps != 0 && initialFps != strong->confirmedFps) {
+                    strong->confirmedFps = initialFps;
+                    atomic_store(&strong->fps, initialFps);
                     char text[16];
-                    snprintf(text, sizeof(text), "%u", strong->desiredFps);
+                    snprintf(text, sizeof(text), "%u", initialFps);
                     [strong emit:kDpFpsConfirmed message:text generation:0];
                 }
                 // Announce for the registration current now, not the one
@@ -1087,9 +1093,9 @@ void *dp_capture_start(const DpCaptureRequest *request, void *ctx, DpVideoFn on_
     capture->displayId = request->display_id;
     capture->width = dp_even(request->width);
     capture->height = dp_even(request->height);
-    capture->desiredFps = request->fps == 0 ? 60 : request->fps;
-    capture->confirmedFps = capture->desiredFps;
-    atomic_store(&capture->fps, capture->desiredFps);
+    atomic_store(&capture->desiredFps, request->fps == 0 ? 60 : request->fps);
+    capture->confirmedFps = atomic_load(&capture->desiredFps);
+    atomic_store(&capture->fps, atomic_load(&capture->desiredFps));
     capture->showsCursor = request->shows_cursor;
     capture->audioGeneration = request->audio_generation;
     capture->captureAudio = request->capture_audio;
@@ -1131,7 +1137,7 @@ void dp_capture_set_fps(void *handle, uint32_t fps) {
         }
         // Remember the request even before the stream exists; the
         // initial configuration is built from desiredFps.
-        strong->desiredFps = fps;
+        atomic_store(&strong->desiredFps, fps);
         if (strong->stream == NULL) {
             return;
         }
