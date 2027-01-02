@@ -155,6 +155,29 @@ impl DesktopSession {
     }
 }
 
+/// Whether a video status update must release held input. Independent
+/// sessions release on a lost or changed input token. Non-independent
+/// sessions have no token in health, so a media restart releases only
+/// when the current desktop differs from the one held input was
+/// accepted on; a normal Running never releases.
+fn release_input_on_status(
+    independent: bool,
+    media_restart: bool,
+    state: VideoStreamState,
+    health_input_epoch: Option<u32>,
+    held_epoch: Option<u32>,
+    held_desktop: Option<u64>,
+    current_desktop: Option<u64>,
+) -> bool {
+    if independent {
+        health_input_epoch.is_none() || (held_epoch.is_some() && health_input_epoch != held_epoch)
+    } else if !media_restart {
+        state != VideoStreamState::Running
+    } else {
+        held_desktop.is_some() && held_desktop != current_desktop
+    }
+}
+
 #[test]
 fn delayed_control_restarts_only_the_notice_clock() {
     let start = Instant::now();
@@ -179,6 +202,40 @@ fn delayed_control_restarts_only_the_notice_clock() {
     session.control(true, again);
     assert_eq!(session.controlled_since, Some(again));
     assert_eq!(session.acquisition, 2);
+}
+
+#[test]
+fn release_input_on_status_keeps_only_confirmed_same_desktop_input() {
+    use VideoStreamState::{Running, SecureDesktopProtected, Starting};
+    // (independent, restart, state, health token, held epoch, held desktop, current desktop, release?)
+    type Case = (bool, bool, VideoStreamState, Option<u32>, Option<u32>, Option<u64>, Option<u64>, bool);
+    let cases: &[Case] = &[
+        // Independent, same token on a media restart: keep.
+        (true, true, Starting, Some(93), Some(93), Some(7), Some(7), false),
+        // Independent, token changed: release immediately.
+        (true, true, Starting, Some(96), Some(93), Some(7), Some(7), true),
+        // Independent, token lost: release immediately.
+        (true, true, Starting, None, Some(93), Some(7), Some(7), true),
+        // Independent, normal Running with the same token: keep.
+        (true, false, Running, Some(93), Some(93), Some(7), Some(7), false),
+        // Independent, protection: release.
+        (true, false, SecureDesktopProtected, None, Some(93), Some(7), Some(7), true),
+        // Non-independent, normal Running: keep despite empty token.
+        (false, false, Running, None, Some(5), Some(7), Some(7), false),
+        // Non-independent, media restart on the same desktop: keep.
+        (false, true, Starting, None, Some(5), Some(7), Some(7), false),
+        // Non-independent, media restart after a desktop switch: release.
+        (false, true, Starting, None, Some(5), Some(7), Some(8), true),
+        // Non-independent, non-restart state change: release.
+        (false, false, Starting, None, Some(5), Some(7), Some(7), true),
+    ];
+    for (independent, restart, state, token, held, held_desktop, current, expected) in cases {
+        assert_eq!(
+            release_input_on_status(*independent, *restart, *state, *token, *held, *held_desktop, *current),
+            *expected,
+            "{independent} {restart} {state:?} {token:?} {held:?} {held_desktop:?} {current:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2348,6 +2405,9 @@ async fn handle_control_session<S>(
         held: Arc<std::sync::Mutex<InputStateTracker>>,
         /// The video input token that everything held was accepted with.
         input_epoch: Option<u32>,
+        /// The desktop everything held was accepted on, for non-independent
+        /// sessions whose health carries no token.
+        held_desktop: Option<u64>,
         /// This session's own claim, if it may use the gamepad.
         gamepad: Option<crate::gamepad::Claim>,
         active_video: Option<ActiveVideoStream>,
@@ -2436,10 +2496,11 @@ async fn handle_control_session<S>(
         }
 
         /// Accepts a token. Nothing held under an earlier one carries over.
-        fn hold(&mut self, epoch: Option<u32>) {
-            if self.input_epoch != epoch {
+        fn hold(&mut self, epoch: Option<u32>, desktop: Option<u64>) {
+            if self.input_epoch != epoch || self.held_desktop != desktop {
                 self.release_input();
                 self.input_epoch = epoch;
+                self.held_desktop = desktop;
             }
         }
 
@@ -2479,6 +2540,7 @@ async fn handle_control_session<S>(
         desktop: runtime.desktop.clone(),
         held: shared_held,
         input_epoch: None,
+        held_desktop: None,
         gamepad: None,
         active_video: None,
         active_audio: None,
@@ -3625,7 +3687,10 @@ async fn handle_control_session<S>(
                                     && !control_paused_for_display_change
                                     && paired(&mut st, &hello).is_some_and(|c| c.gamepad_enabled);
                                 let permit = permit.filter(|_| allowed);
-                                if permit.is_some() { slot_guard.hold(report.video_epoch); }
+                                if permit.is_some() {
+                                    let desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
+                                    slot_guard.hold(report.video_epoch, desktop);
+                                }
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
                                 });
@@ -3765,7 +3830,10 @@ async fn handle_control_session<S>(
                                     continue;
                                 }
                                 if host_control_enabled && client_control_active && !control_paused_for_display_change {
-                                    if independent { slot_guard.hold(ev.video_epoch); }
+                                    if independent {
+                                        let desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
+                                        slot_guard.hold(ev.video_epoch, desktop);
+                                    }
                                     // Input must never pass as watching.
                                     if !control_confirmed {
                                         control_confirmed = true;
@@ -4340,20 +4408,15 @@ async fn handle_control_session<S>(
                     );
                 }
                 let health = video.health(independent);
-                // Independent sessions carry an input token: held input
-                // survives only while health confirms the same token it
-                // was accepted with. A lost or changed token releases
-                // immediately, even during a media restart. Non-independent
-                // sessions have no token in health, so there a normal
-                // Running keeps held input and only a non-restart state
-                // change releases it.
-                let token_changed = independent
-                    && slot_guard.input_epoch.is_some()
-                    && health.input_epoch != slot_guard.input_epoch;
-                if token_changed
-                    || (independent && health.input_epoch.is_none())
-                    || (!independent && !status.media_restart && status.state != VideoStreamState::Running)
-                {
+                if release_input_on_status(
+                    independent,
+                    status.media_restart,
+                    status.state,
+                    health.input_epoch,
+                    slot_guard.input_epoch,
+                    slot_guard.held_desktop,
+                    video.current_desktop(),
+                ) {
                     slot_guard.release_input();
                 }
                 if visibility {

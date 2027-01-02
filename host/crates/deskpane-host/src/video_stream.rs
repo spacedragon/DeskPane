@@ -2985,6 +2985,10 @@ impl ActiveVideoStream {
         self.permit(epoch, independent).valid()
     }
 
+    pub(crate) fn current_desktop(&self) -> Option<u64> {
+        lock_gate(&self.gate, "current_desktop").desktop_id
+    }
+
     pub(crate) fn permit(&self, epoch: Option<u32>, independent: bool) -> Permit {
         Permit {
             gate: self.gate.clone(),
