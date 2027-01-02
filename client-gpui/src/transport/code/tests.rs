@@ -793,6 +793,8 @@ async fn desktop(
         clipboard_enabled: false,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
+        power_capable: None,
     };
     (endpoint, record, hellos)
 }
@@ -1341,6 +1343,7 @@ async fn sessions(relay: RelayUrl) -> (Endpoint, SecretKey, Arc<parking_lot::Mut
                         }),
                         app_catalog: None,
                         remote_app: None,
+                        physical_interfaces: None,
                     }),
                 };
                 let _ = write_message(&mut send, &WireMessage::v1(body)).await;
@@ -1364,6 +1367,8 @@ fn moved(id: deskpane_iroh::EndpointId) -> PairedHostRecord {
         clipboard_enabled: false,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
+        power_capable: None,
     }
 }
 

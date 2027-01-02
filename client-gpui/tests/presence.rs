@@ -29,6 +29,8 @@ fn record(id: &str, address: String, port: u16, fingerprint: String) -> Target {
             clipboard_enabled: false,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         },
         hint: None,
     }

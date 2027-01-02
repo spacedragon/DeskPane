@@ -1,9 +1,10 @@
 use deskpane_i18n as tr;
 use super::{
-    DeviceAction, SidebarNav, app_settings::sidebar_entry, device_actions,
+    DeviceAction, PowerSegment, SidebarNav, app_settings::sidebar_entry, device_actions,
     frosted_preview_image_bounds, tcp_entries,
 };
-use gpui_kit::{ParentElement, Styled, div};
+use gpui_kit::{ParentElement, Styled, div, InteractiveElement as _, StatefulInteractiveElement as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Bounds, Context, DevicePixels, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     Render, TestAppContext, Window, point, px, size,
@@ -89,7 +90,15 @@ struct ActionProbe(Vec<DeviceAction>);
 
 impl Render for ActionProbe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        device_actions(true, window, cx, |probe, action, _, _| probe.0.push(action))
+        device_actions(
+            true,
+            PowerSegment::Hidden,
+            false,
+            window,
+            cx,
+            |probe, action, _, _| probe.0.push(action),
+            |_, _, cx| cx.notify(),
+        )
     }
 }
 
@@ -175,9 +184,15 @@ struct TcpProbe(Vec<DeviceAction>);
 
 impl Render for TcpProbe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let actions = device_actions(false, window, cx, |probe: &mut Self, action, _, _| {
-            probe.0.push(action);
-        });
+        let actions = device_actions(
+            false,
+            PowerSegment::Hidden,
+            false,
+            window,
+            cx,
+            |probe: &mut Self, action, _, _| probe.0.push(action),
+            |_, _, cx| cx.notify(),
+        );
         let entries = tcp_entries(cx, |probe: &mut Self, action, _, _| probe.0.push(action));
         div().size_full().flex().flex_col().child(div().h(px(220.)).child(entries)).child(actions)
     }
@@ -220,4 +235,143 @@ fn without_a_picture_the_page_offers_the_terminal_and_files() {
         use DeviceAction::*;
         assert_eq!(probe.0, [Terminal, Files, Terminal, Files, Settings]);
     });
+}
+
+/// The action row with a power segment that opens a menu.
+#[derive(Default)]
+struct PowerProbe {
+    actions: Vec<DeviceAction>,
+    open: bool,
+}
+
+impl Render for PowerProbe {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.open;
+        let actions = device_actions(
+            true,
+            PowerSegment::Online,
+            open,
+            window,
+            cx,
+            |probe, action, _, _| {
+                // As the real view, choosing a power action closes the menu.
+                if matches!(action, DeviceAction::PowerShutdown | DeviceAction::PowerSleep | DeviceAction::PowerOn) {
+                    probe.open = false;
+                }
+                probe.actions.push(action);
+            },
+            |probe, _, cx| {
+                probe.open = !probe.open;
+                cx.notify();
+            },
+        );
+        // As in the hero card, the bar sits at the bottom, with room above
+        // for the menu; the dismiss layer covers the empty area above it.
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.open && ev.keystroke.key == "escape" {
+                    this.open = false;
+                    cx.notify();
+                }
+            }))
+            .when(open, |root| {
+                root.child(
+                    div()
+                        .id("power-menu-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open = false;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(div().flex_1())
+            .child(actions)
+    }
+}
+
+#[test]
+fn power_segment_opens_a_menu_with_shutdown_and_sleep() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| PowerProbe::default());
+    let width = 646.;
+    cx.simulate_resize(size(px(width), px(300.)));
+    cx.run_until_parked();
+    // Five equal segments: watch, terminal, files, power, settings.
+    let power_point = point(px(width * 0.7), px(268.));
+    cx.simulate_mouse_move(power_point, None, Modifiers::none());
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(probe.open));
+    // The menu sits above the power segment, right-aligned to it.
+    let menu_x = px(width * 0.8 - 110.);
+    cx.simulate_click(point(menu_x, px(166.)), Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| {
+        assert_eq!(probe.actions, [DeviceAction::PowerShutdown]);
+        assert!(!probe.open);
+    });
+}
+
+#[test]
+fn power_menu_closes_on_an_outside_click_and_on_escape() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| PowerProbe::default());
+    let width = 646.;
+    cx.simulate_resize(size(px(width), px(300.)));
+    cx.run_until_parked();
+    let power_point = point(px(width * 0.7), px(268.));
+    // Open the menu, then click the empty area above the bar.
+    cx.simulate_mouse_move(power_point, None, Modifiers::none());
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(probe.open));
+    cx.simulate_click(point(px(width * 0.5), px(60.)), Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(!probe.open));
+    // Reopen and dismiss with Escape.
+    cx.simulate_mouse_move(power_point, None, Modifiers::none());
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(probe.open));
+    let keystroke = cx.update(|_, cx| Keystroke::parse_with_os("escape", cx.platform_info().os).unwrap());
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(!probe.open));
+}
+
+#[test]
+fn power_segment_follows_presence_not_the_desktop_session() {
+    use super::{PowerSegment, power_segment_for};
+    use crate::ui::main_window::presence::HostStatus;
+    // Reachable without an open desktop session: still shut down / sleep.
+    assert_eq!(power_segment_for(HostStatus::Online, Some(true), false), PowerSegment::Online);
+    // A live session behaves the same.
+    assert_eq!(power_segment_for(HostStatus::Connected, Some(true), true), PowerSegment::Online);
+    // Confirmed unreachable: wake only when interfaces are recorded.
+    assert_eq!(power_segment_for(HostStatus::NotFound, Some(true), true), PowerSegment::Wake);
+    assert_eq!(power_segment_for(HostStatus::NotFound, Some(true), false), PowerSegment::NoWakeInfo);
+    // Old Hosts never show the button.
+    assert_eq!(power_segment_for(HostStatus::Online, Some(false), true), PowerSegment::Hidden);
+    assert_eq!(power_segment_for(HostStatus::Connected, Some(false), true), PowerSegment::Hidden);
+    // Reachable but capability never reported (for example, after a
+    // client restart with a pairing made before this was recorded).
+    assert_eq!(power_segment_for(HostStatus::Online, None, false), PowerSegment::UnknownCapability);
+    // Connecting, checking, unknown and failed never show Power On.
+    for status in [HostStatus::Connecting, HostStatus::Checking, HostStatus::Unknown, HostStatus::Failed] {
+        assert_eq!(power_segment_for(status, Some(true), true), PowerSegment::Hidden, "{status:?}");
+    }
 }

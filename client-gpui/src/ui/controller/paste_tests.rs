@@ -500,6 +500,8 @@ impl Session<'_> {
             clipboard_enabled: enabled,
             selected_display_id: None,
             client_id: None,
+            wake_interfaces: Vec::new(),
+            power_capable: None,
         }
     }
 

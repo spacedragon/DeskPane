@@ -82,6 +82,8 @@ pub(crate) fn host(id: &str, token: &str) -> PairedHostRecord {
         clipboard_enabled: true,
         selected_display_id: None,
         client_id: None,
+        wake_interfaces: Vec::new(),
+        power_capable: None,
     }
 }
 
@@ -449,6 +451,8 @@ fn queued_pairing(removed: bool) {
 fn a_pairing_without_a_name_of_its_own_forgets_the_earlier_one() {
     let named = PairedHostRecord {
         client_id: Some("tls:device".into()),
+        wake_interfaces: Vec::new(),
+        power_capable: None,
         selected_display_id: Some("second".into()),
         ..host("a", "1")
     };
@@ -461,6 +465,8 @@ fn a_pairing_without_a_name_of_its_own_forgets_the_earlier_one() {
         let wanted = PairedHostRecord {
             auth_token: token.into(),
             client_id: name.map(Into::into),
+            wake_interfaces: Vec::new(),
+            power_capable: None,
             ..named.clone()
         };
         assert_eq!(list.hosts, [wanted]);
@@ -615,4 +621,80 @@ fn a_pairing_is_saved_even_if_its_attempt_cannot_be_cleared() {
     files.end();
     assert_eq!(files.results(), [true]);
     assert_eq!(files.other().load().hosts, []);
+}
+
+#[test]
+fn wake_interfaces_are_recorded_backfilled_and_replaced() {
+    use deskpane_protocol::{PhysicalInterface, PhysicalInterfaceKind};
+    let wired = PhysicalInterface {
+        name: "Ethernet".into(),
+        mac_address: "aa:bb:cc:dd:ee:01".into(),
+        kind: PhysicalInterfaceKind::Ethernet,
+    };
+    let wireless = PhysicalInterface {
+        name: "Wi-Fi".into(),
+        mac_address: "aa:bb:cc:dd:ee:02".into(),
+        kind: PhysicalInterfaceKind::Wireless,
+    };
+    // A pairing made before wake information was recorded has none.
+    let files = Files::new(&[host("a", "1")]);
+    let pairings = &files.pairings;
+    assert!(pairings.set_wake_interfaces("a", &[wired.clone(), wireless.clone()]));
+    // The same report again changes nothing.
+    assert!(!pairings.set_wake_interfaces("a", &[wired.clone(), wireless.clone()]));
+    pairings.wait_idle();
+    assert_eq!(files.results(), [true]);
+    assert_eq!(
+        pairings.shown().hosts[0].wake_interfaces,
+        vec![wired.clone(), wireless.clone()]
+    );
+    assert_eq!(files.json()["hosts"][0]["wakeInterfaces"][0]["mac_address"], "aa:bb:cc:dd:ee:01");
+    // An interface that disappears is dropped on the next report.
+    assert!(pairings.set_wake_interfaces("a", &[wireless.clone()]));
+    files.end();
+    assert_eq!(files.other().load().hosts[0].wake_interfaces, vec![wireless]);
+    // A host that is not paired is left alone: the queued change fails
+    // on write and the saved list is untouched.
+    let _ = pairings.set_wake_interfaces("missing", &[wired]);
+    files.end();
+    assert_eq!(files.other().load().hosts.len(), 1);
+}
+
+#[test]
+fn an_empty_refresh_clears_stale_wake_interfaces() {
+    use deskpane_protocol::{PhysicalInterface, PhysicalInterfaceKind};
+    let wired = PhysicalInterface {
+        name: "Ethernet".into(),
+        mac_address: "aa:bb:cc:dd:ee:01".into(),
+        kind: PhysicalInterfaceKind::Ethernet,
+    };
+    let mut record = host("a", "1");
+    record.wake_interfaces = vec![wired];
+    let files = Files::new(&[record]);
+    let pairings = &files.pairings;
+    // The Host reports no physical interfaces any more.
+    assert!(pairings.set_wake_interfaces("a", &[]));
+    pairings.wait_idle();
+    assert!(pairings.shown().hosts[0].wake_interfaces.is_empty());
+    files.end();
+    assert!(files.other().load().hosts[0].wake_interfaces.is_empty());
+    assert!(files.json()["hosts"][0].get("wakeInterfaces").is_none());
+}
+
+#[test]
+fn re_pairing_with_no_interfaces_clears_the_old_record() {
+    use deskpane_protocol::{PhysicalInterface, PhysicalInterfaceKind};
+    let wired = PhysicalInterface {
+        name: "Ethernet".into(),
+        mac_address: "aa:bb:cc:dd:ee:01".into(),
+        kind: PhysicalInterfaceKind::Ethernet,
+    };
+    let mut old = host("a", "1");
+    old.wake_interfaces = vec![wired];
+    let files = Files::new(&[old]);
+    let pairings = &files.pairings;
+    // Paired again, this time the Host reported no interfaces.
+    pairings.pair(host("a", "2"), None, 0);
+    files.end();
+    assert!(files.other().load().hosts[0].wake_interfaces.is_empty());
 }

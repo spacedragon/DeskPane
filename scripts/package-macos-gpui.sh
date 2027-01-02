@@ -112,6 +112,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>DeskPane accesses your connected USB UVC HDMI capture card to display the remote computer screen at up to 4K60 NV12.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>DeskPane accesses the audio input of your connected USB HDMI capture card to play remote computer audio in sync with the video stream.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>DeskPane asks this Mac to shut down when a paired device requests it.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>DeskPane discovers Windows Hosts and connects to paired devices for keyboard, mouse and clipboard control.</string>
   <key>NSScreenCaptureUsageDescription</key>

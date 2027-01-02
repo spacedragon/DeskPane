@@ -351,6 +351,7 @@ pub async fn handle_app_catalog_session<S>(
                 windows: windows_slice.to_vec(),
             })),
             remote_app: None,
+            physical_interfaces: None,
         }))
     });
 
@@ -656,6 +657,7 @@ pub async fn handle_remote_app_session<S>(
             disabled_features: disabled_isolation_features(diagnostic_ids),
             read_only,
         })),
+        physical_interfaces: None,
     }));
 
     if write_message(stream, &welcome).await.is_err() {

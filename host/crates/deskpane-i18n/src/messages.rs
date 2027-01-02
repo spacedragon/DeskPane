@@ -1388,6 +1388,98 @@ message!(device_settings,
     "Device settings",
     "设备设置",
     "裝置設定");
+message!(power,
+    "Power",
+    "电源",
+    "電源");
+message!(power_hint,
+    "Shut down, sleep, or wake this computer",
+    "关机、睡眠或唤醒这台电脑",
+    "關機、睡眠或喚醒這台電腦");
+message!(power_shutdown,
+    "Shut down",
+    "关机",
+    "關機");
+message!(power_sleep,
+    "Sleep",
+    "睡眠",
+    "睡眠");
+message!(power_on,
+    "Power on",
+    "开机",
+    "開機");
+message!(power_confirm_title(action: Display, name: Display),
+    "{action} “{name}”?",
+    "对“{name}”{action}？",
+    "對「{name}」{action}？");
+message!(power_confirm_shutdown,
+    "The computer will shut down. Unsaved work will be lost, and you will need to turn it on again to use it.",
+    "这台电脑将关机。未保存的内容会丢失，之后需要重新开机才能使用。",
+    "這台電腦將關機。未儲存的內容會遺失，之後需要重新開機才能使用。");
+message!(power_confirm_sleep,
+    "The computer will go to sleep. To use it again, wake it with Power on from the same local network, or wake it at the computer itself.",
+    "这台电脑将进入睡眠。之后要使用时，请在同一局域网内点「开机」，或在电脑旁唤醒。",
+    "這台電腦將進入睡眠。之後要使用時，請在同一區域網路內點「開機」，或在電腦旁喚醒。");
+message!(power_confirm_wake,
+    "Send a wake signal to this computer over the local network. This only works on the same local network and is not guaranteed to succeed.",
+    "向这台电脑发送局域网唤醒信号。仅在同一局域网内有效，且不保证成功。",
+    "向這台電腦發送區域網路喚醒訊號。僅在同一區域網路內有效，且不保證成功。");
+message!(power_cancel,
+    "Cancel",
+    "取消",
+    "取消");
+message!(power_confirm_action,
+    "Confirm",
+    "确认",
+    "確認");
+message!(power_sent(action: Display, name: Display),
+    "Sent: {action} “{name}”",
+    "已发送：对“{name}”{action}",
+    "已傳送：對「{name}」{action}");
+message!(power_automation_prompt,
+    "This computer is asking for permission. Approve the prompt on that computer, or enable DeskPane under System Settings > Privacy & Security > Automation, then try again.",
+    "这台电脑正在询问授权。请在那台电脑上批准提示，或在「系统设置 > 隐私与安全性 > 自动化」中启用 DeskPane，然后重试。",
+    "這台電腦正在詢問授權。請在那台電腦上批准提示，或在「系統設定 > 隱私權與安全性 > 自動化」中啟用 DeskPane，然後重試。");
+message!(power_denied,
+    "This computer does not allow this device to control its power.",
+    "这台电脑不允许此设备控制电源。",
+    "這台電腦不允許此裝置控制電源。");
+message!(power_unsupported,
+    "This computer cannot be turned off or put to sleep from here.",
+    "这台电脑不支持从这里关机或睡眠。",
+    "這台電腦不支援從這裡關機或睡眠。");
+message!(power_failed,
+    "The computer did not respond. Try again later.",
+    "这台电脑没有回应，请稍后再试。",
+    "這台電腦沒有回應，請稍後再試。");
+message!(power_refused,
+    "The computer could not do that.",
+    "这台电脑无法完成这个操作。",
+    "這台電腦無法完成這個操作。");
+message!(power_wake_sent(name: Display),
+    "Wake signal sent to “{name}”.",
+    "已向“{name}”发送唤醒信号。",
+    "已向「{name}」傳送喚醒訊號。");
+message!(power_wake_failed(name: Display),
+    "Could not send a wake signal to “{name}”.",
+    "无法向“{name}”发送唤醒信号。",
+    "無法向「{name}」傳送喚醒訊號。");
+message!(power_no_wake_info,
+    "Wake information is not recorded yet. Connect once, then you can wake this computer from here.",
+    "尚未记录唤醒信息。先连接一次，之后就可以从这里唤醒这台电脑。",
+    "尚未記錄喚醒資訊。先連線一次，之後就可以從這裡喚醒這台電腦。");
+message!(power_unknown,
+    "Connect once to see whether this computer can be shut down or put to sleep from here.",
+    "先连接一次，查看这台电脑能否从这里关机或睡眠。",
+    "先連線一次，查看這台電腦能否從這裡關機或睡眠。");
+message!(power_sleeping(name: Display),
+    "“{name}” is going to sleep.",
+    "“{name}”正在进入睡眠。",
+    "「{name}」正在進入睡眠。");
+message!(power_shutting_down(name: Display),
+    "“{name}” is shutting down.",
+    "“{name}”正在关机。",
+    "「{name}」正在關機。");
 message!(settings_hint,
     "Video source, display, audio, clipboard and control",
     "视频源、显示器、音频、剪贴板和远程控制",

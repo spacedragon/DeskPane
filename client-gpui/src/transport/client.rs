@@ -132,6 +132,7 @@ pub struct PairOutcome {
     pub auth_token: Option<String>,
     pub cert_fingerprint: String,
     pub reason: Option<String>,
+    pub physical_interfaces: Option<Vec<deskpane_protocol::PhysicalInterface>>,
 }
 
 /// Keep the original grant and the selection known before the offer
@@ -1066,6 +1067,7 @@ impl HostSessionClient {
             };
             capabilities.diagnostic_ids = true;
             capabilities.control_state = true;
+            capabilities.power = true;
             capabilities.host_update = Some(String::new());
             capabilities.host_update_commit = expected_update_host.is_some();
             capabilities.file_transfer = true;
@@ -1815,6 +1817,11 @@ impl HostSessionClient {
         self.active_session_id.load(Ordering::SeqCst) == id
     }
 
+    /// The live desktop session, or 0 when none is open.
+    pub fn current_session_id(&self) -> u64 {
+        self.active_session_id.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn clipboard_still_holds(&self, id: u64, arrived: Arrived) -> bool {
         self.active.lock().as_ref().is_some_and(|handle| {
             self.is_current_session(id) && handle.outbound.lock().still_holds(arrived)
@@ -2046,6 +2053,7 @@ fn only_a_negative_pre_review_route_result_permits_redial() {
         auth_token: None,
         cert_fingerprint: String::new(),
         reason: None,
+        physical_interfaces: None,
     };
     assert!(!outcome.route_pending());
     for reason in [
@@ -2104,6 +2112,7 @@ mod nearby_final {
             host_name: "Host".into(),
             auth_token: Some("fixture".into()),
             reason: None,
+            physical_interfaces: None,
         }))
     }
 
@@ -2216,6 +2225,7 @@ async fn pair_once(
             auth_token: resp.auth_token,
             cert_fingerprint,
             reason: resp.reason,
+            physical_interfaces: resp.physical_interfaces,
         }),
         _ => Err(tr::pair_reply_unexpected().into()),
     }

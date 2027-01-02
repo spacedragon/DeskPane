@@ -344,6 +344,7 @@ pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             file_transfer: None,
             app_catalog: None,
             remote_app: None,
+            physical_interfaces: None,
         }));
         write_message(stream, &welcome).await.map_err(io::Error::other)?;
         match work {

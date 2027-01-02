@@ -165,6 +165,7 @@ where
         file_transfer: None,
         app_catalog: None,
         remote_app: None,
+        physical_interfaces: None,
         route_ticket: None,
     }));
     tracing::info!(

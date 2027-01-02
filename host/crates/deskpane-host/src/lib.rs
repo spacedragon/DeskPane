@@ -25,6 +25,7 @@ pub(crate) mod macos;
 pub mod local;
 mod logging;
 pub mod pairing;
+pub mod power;
 pub mod remote_app;
 pub mod preview {
     use deskpane_protocol::FrostedPreview;

@@ -23,6 +23,7 @@ deskpane-media-win = { path = "../host/crates/deskpane-media-win" }
 gpui-kit = "=1.0.0"
 deskpane-protocol = { path = "../host/crates/deskpane-protocol" }
 deskpane-code = { path = "../host/crates/deskpane-code" }
+netdev = { version = "0.42", default-features = false }
 base64 = "0.22"
 zeroize = "1"
 async-channel = "2.5"

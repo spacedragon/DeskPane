@@ -71,6 +71,10 @@ pub struct MainWindowView {
     // Unpair confirmation modal (spec §13 secondary confirmation)
     unpair: Option<UnpairDialog>,
 
+    // Power segment dropdown and its confirmation modal.
+    power_menu_open: bool,
+    power_confirm: Option<PowerConfirm>,
+
     // Audio volume slider in Capture Card / Settings view
     audio_volume_slider: Entity<SliderState>,
 
@@ -83,6 +87,46 @@ enum DeviceAction {
     Files,
     Watch,
     Settings,
+    PowerShutdown,
+    PowerSleep,
+    PowerOn,
+}
+
+/// What the power segment offers for the selected Host. Online and Wake
+/// open the menu; NoWakeInfo and UnknownCapability explain themselves
+/// under the bar instead of showing a button that could do nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerSegment {
+    Hidden,
+    Online,
+    Wake,
+    NoWakeInfo,
+    UnknownCapability,
+}
+
+/// Decides the power segment from presence, not from the desktop
+/// session: exiting the desktop disconnects, but the Host is still
+/// reachable and can be shut down or put to sleep. Wake is offered
+/// only when the Host is confirmed unreachable (`NotFound`), never
+/// while connecting or unknown.
+fn power_segment_for(status: HostStatus, capable: Option<bool>, has_wake_interfaces: bool) -> PowerSegment {
+    match status {
+        HostStatus::Connected | HostStatus::Online => match capable {
+            Some(true) => PowerSegment::Online,
+            Some(false) => PowerSegment::Hidden,
+            None => PowerSegment::UnknownCapability,
+        },
+        HostStatus::NotFound => {
+            if has_wake_interfaces {
+                PowerSegment::Wake
+            } else {
+                PowerSegment::NoWakeInfo
+            }
+        }
+        HostStatus::Connecting | HostStatus::Checking | HostStatus::Unknown | HostStatus::Failed => {
+            PowerSegment::Hidden
+        }
+    }
 }
 
 /// What the page of a device offers most prominently if there is no picture.
@@ -136,11 +180,94 @@ fn tcp_entries<V: 'static>(
 /// `picture` is false if there is nothing to watch.
 fn device_actions<V: 'static>(
     picture: bool,
+    power: PowerSegment,
+    power_open: bool,
     window: &mut Window,
     cx: &mut Context<V>,
     activate: fn(&mut V, DeviceAction, &mut Window, &mut Context<V>),
+    toggle_power: fn(&mut V, &mut Window, &mut Context<V>),
 ) -> Div {
     let first = if picture { DeviceAction::Watch } else { DeviceAction::Terminal };
+    let power_button = |id: &'static str, window: &mut Window, cx: &mut Context<V>| {
+        let focus = window
+            .use_keyed_state(id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let menu_item = |action: DeviceAction, label: &'static str, icon| {
+            let activate = activate;
+            div()
+                .id(SharedString::from(format!("power-menu-{action:?}")))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(36.))
+                .px(px(12.))
+                .rounded(px(6.))
+                .text_size(px(14.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(tokens::PRIMARY_SOFT_BG)))
+                .on_click(cx.listener(move |view, _, window, cx| activate(view, action, window, cx)))
+                .child(Icon::new(icon).size(px(16.)))
+                .child(label)
+        };
+        let dropdown = if power_open {
+            let items: Vec<_> = match power {
+                PowerSegment::Online => vec![
+                    menu_item(DeviceAction::PowerShutdown, tr::power_shutdown(), LucideIcon::PowerOff),
+                    menu_item(DeviceAction::PowerSleep, tr::power_sleep(), LucideIcon::Moon),
+                ],
+                PowerSegment::Wake => vec![menu_item(DeviceAction::PowerOn, tr::power_on(), LucideIcon::Power)],
+                PowerSegment::Hidden | PowerSegment::NoWakeInfo | PowerSegment::UnknownCapability => Vec::new(),
+            };
+            Some(
+                div()
+                    .absolute()
+                    .bottom(px(72.))
+                    .right(px(0.))
+                    .w(px(220.))
+                    .p(px(6.))
+                    .rounded(px(8.))
+                    .bg(rgb(tokens::BG))
+                    .border_1()
+                    .border_color(rgb(tokens::BORDER))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(items),
+            )
+        } else {
+            None
+        };
+        div()
+            .id(id)
+            .group(id)
+            .relative()
+            .role(Role::Button)
+            .aria_label(tr::power())
+            .aria_description(tr::power_hint())
+            .track_focus(&focus)
+            .tab_index(0)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .text_size(px(16.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(tokens::PRIMARY_SOFT_BG)).text_color(rgb(tokens::PRIMARY)))
+            .active(|s| s.bg(rgb(tokens::PRIMARY_SOFT_BORDER)))
+            .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+            .on_click(cx.listener(move |view, _, window, cx| toggle_power(view, window, cx)))
+            .child(Icon::new(LucideIcon::Power).size(px(21.)))
+            .child(tr::power())
+            .child(Icon::new(LucideIcon::ChevronDown).size(px(14.)))
+            .children(dropdown)
+    };
+    let power_el = power_button("qa-power", window, cx);
     let mut button = |id: &'static str,
                       label: &'static str,
                       description: &'static str,
@@ -211,7 +338,9 @@ fn device_actions<V: 'static>(
             )
     };
     let divider = || div().h(px(24.)).w(px(1.)).bg(rgb(tokens::BORDER));
-    div()
+    // Build the row first, so the `button` closure's borrow of `cx`
+    // ends before the key handler below borrows it again.
+    let row = div()
         .h(px(64.))
         .w_full()
         .border_t_1()
@@ -243,6 +372,9 @@ fn device_actions<V: 'static>(
             LucideIcon::ArrowUpDown,
             Some(DeviceAction::Files),
         ))
+        .when(matches!(power, PowerSegment::Online | PowerSegment::Wake), |row| {
+            row.child(divider()).child(power_el)
+        })
         .child(divider())
         .child(button(
             "device-settings",
@@ -250,7 +382,8 @@ fn device_actions<V: 'static>(
             tr::settings_hint(),
             LucideIcon::Settings,
             Some(DeviceAction::Settings),
-        ))
+        ));
+    row
 }
 
 /// Cover bounds for the frosted preview only. The Host-blurred field is a
@@ -345,6 +478,46 @@ fn network_hint(ctrl: &AppController) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+/// A power action awaiting the user's confirmation in the modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerChoice {
+    Shutdown,
+    Sleep,
+    Wake,
+}
+
+struct PowerConfirm {
+    host_id: String,
+    /// Captured when the dialog opens, so it never names another device
+    /// if the selection changes underneath it.
+    host_name: String,
+    choice: PowerChoice,
+}
+
+impl PowerChoice {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Shutdown => tr::power_shutdown(),
+            Self::Sleep => tr::power_sleep(),
+            Self::Wake => tr::power_on(),
+        }
+    }
+    fn consequence(&self) -> &'static str {
+        match self {
+            Self::Shutdown => tr::power_confirm_shutdown(),
+            Self::Sleep => tr::power_confirm_sleep(),
+            Self::Wake => tr::power_confirm_wake(),
+        }
+    }
+    fn confirm_label(&self) -> &'static str {
+        match self {
+            Self::Shutdown => tr::power_shutdown(),
+            Self::Sleep => tr::power_sleep(),
+            Self::Wake => tr::power_on(),
+        }
     }
 }
 
@@ -445,6 +618,8 @@ impl MainWindowView {
             lan_error: None,
             presence: presence::Presence::start(window, cx),
             unpair: None,
+            power_menu_open: false,
+            power_confirm: None,
             audio_volume_slider,
             _subscriptions: vec![
                 ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub, updates_obs,
@@ -456,6 +631,8 @@ impl MainWindowView {
         if self.nav == SidebarNav::LocalHost && next != SidebarNav::LocalHost {
             self.local_host.update(cx, |panel, _| panel.leave_access());
         }
+        self.power_menu_open = false;
+        self.power_confirm = None;
         self.nav = next;
     }
 
@@ -493,7 +670,28 @@ impl MainWindowView {
             DeviceAction::Watch => self.controller.update(cx, |ctrl, cx| {
                 ctrl.open_or_focus_session_window(ControlState::ViewOnly, cx);
             }),
+            DeviceAction::PowerShutdown | DeviceAction::PowerSleep | DeviceAction::PowerOn => {
+                self.power_menu_open = false;
+                let choice = match action {
+                    DeviceAction::PowerShutdown => PowerChoice::Shutdown,
+                    DeviceAction::PowerSleep => PowerChoice::Sleep,
+                    _ => PowerChoice::Wake,
+                };
+                if let Some(host) = self.controller.read(cx).selected_host().cloned() {
+                    self.power_confirm = Some(PowerConfirm {
+                        host_id: host.host_id,
+                        host_name: host.host_name,
+                        choice,
+                    });
+                }
+                cx.notify();
+            }
         }
+    }
+
+    fn toggle_power(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.power_menu_open = !self.power_menu_open;
+        cx.notify();
     }
 
     fn toggle_popover(&mut self, target: OpenPopover, cx: &mut Context<Self>) {
@@ -736,7 +934,32 @@ impl MainWindowView {
     ) -> impl IntoElement {
         let height = window.viewport_size().height;
         let no_picture = self.controller.read(cx).has_no_picture();
-        let actions = device_actions(!no_picture, window, cx, Self::activate_device_action);
+        let power_segment = {
+            let ctrl = self.controller.read(cx);
+            match ctrl.selected_host() {
+                None => PowerSegment::Hidden,
+                Some(host) => {
+                    let status = self.host_status(&host.host_id, ctrl);
+                    // The just-negotiated capability is fresher; the
+                    // persisted one survives a client restart.
+                    let capable = ctrl
+                        .power_capable_by_host
+                        .get(&host.host_id)
+                        .copied()
+                        .or(host.power_capable);
+                    power_segment_for(status, capable, !host.wake_interfaces.is_empty())
+                }
+            }
+        };
+        let actions = device_actions(
+            !no_picture,
+            power_segment,
+            self.power_menu_open,
+            window,
+            cx,
+            Self::activate_device_action,
+            Self::toggle_power,
+        );
         let tcp_entries = no_picture.then(|| tcp_entries(cx, Self::activate_device_action));
         let ctrl = self.controller.read(cx);
         let selected_host = ctrl.selected_host().cloned();
@@ -1045,7 +1268,21 @@ impl MainWindowView {
                                     }),
                             )
                             // Whole segments are clickable, including the padding.
-                            .child(actions),
+                            .child(actions)
+                            .when(matches!(power_segment, PowerSegment::NoWakeInfo | PowerSegment::UnknownCapability), |card| {
+                                card.child(
+                                    div()
+                                        .px(px(18.))
+                                        .pb(px(12.))
+                                        .text_center()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(tokens::MUTED_FG))
+                                        .child(match power_segment {
+                                            PowerSegment::UnknownCapability => tr::power_unknown(),
+                                            _ => tr::power_no_wake_info(),
+                                        }),
+                                )
+                            }),
                     )
                     // Info Cards Row (2 equal columns, gap 24px, spec §6)
                     .child(
@@ -2337,6 +2574,95 @@ impl MainWindowView {
         ))
     }
 
+    fn render_power_confirm_modal(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let confirm = self.power_confirm.as_ref()?;
+        let title = tr::power_confirm_title(confirm.choice.label(), confirm.host_name.clone());
+        let choice = confirm.choice;
+        let host_id = confirm.host_id.clone();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000066))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("power-confirm-dialog")
+                        .role(Role::AlertDialog)
+                        .aria_label(title.clone())
+                        .w(px(380.))
+                        .p(px(22.))
+                        .rounded(px(12.))
+                        .bg(rgb(tokens::BG))
+                        .border_1()
+                        .border_color(rgb(tokens::BORDER))
+                        .shadow_xl()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(tokens::MUTED_FG))
+                                .child(choice.consequence()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("btn-cancel-power")
+                                        .label(tr::power_cancel())
+                                        .outline()
+                                        .small()
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.power_confirm = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-confirm-power")
+                                        .label(choice.confirm_label())
+                                        .danger()
+                                        .small()
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.power_confirm = None;
+                                            view.controller.update(cx, |ctrl, cx| {
+                                                match choice {
+                                                    PowerChoice::Shutdown => ctrl.request_power(
+                                                        host_id.clone(),
+                                                        deskpane_protocol::PowerAction::Shutdown,
+                                                        cx,
+                                                    ),
+                                                    PowerChoice::Sleep => ctrl.request_power(
+                                                        host_id.clone(),
+                                                        deskpane_protocol::PowerAction::Sleep,
+                                                        cx,
+                                                    ),
+                                                    PowerChoice::Wake => {
+                                                        ctrl.request_wake(host_id.clone(), cx)
+                                                    }
+                                                }
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
     fn unpaired(
         &mut self,
         _: &Entity<AppController>,
@@ -2411,12 +2737,36 @@ impl Render for MainWindowView {
             .text_size(px(14.0))
             .flex()
             .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.power_menu_open && ev.keystroke.key == "escape" {
+                    this.power_menu_open = false;
+                    cx.notify();
+                }
+            }))
             .child(self.render_sidebar(cx))
+            .when(self.power_menu_open, |root| {
+                // Clicking anywhere outside the menu closes it. This
+                // layer sits below the content, so the power segment
+                // and menu items stay clickable; a sidebar click just
+                // closes the menu instead of navigating.
+                root.child(
+                    div()
+                        .id("power-menu-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.power_menu_open = false;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(content)
             .children(self.render_popovers(cx))
             .children(self.render_pair_modal(cx))
             .children(self.render_guest_question(cx))
             .children(self.render_unpair_confirm_modal(cx))
+            .children(self.render_power_confirm_modal(cx))
     }
 }
 
