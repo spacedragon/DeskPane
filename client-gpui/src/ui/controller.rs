@@ -163,6 +163,14 @@ enum DesktopAfterUnpair {
     Keep,
 }
 
+/// A display change replaces the Host's capture, which ends its audio.
+/// The previous request must be discarded and a fresh one started
+/// whenever the Host supports audio, regardless of whether the old
+/// request still looks active.
+fn restart_audio_after_display_change(host_supports_audio_stream: bool) -> bool {
+    host_supports_audio_stream
+}
+
 fn desktop_after_unpair(
     removed: &str,
     selected: bool,
@@ -2561,9 +2569,11 @@ impl AppController {
                 }
                 // The Host chose another display, such as the virtual one or
                 // the main display after it was removed: stream that one.
+                // Replacing the capture ends its audio, so the previous
+                // request is stale even if it still looks active.
                 if moved && self.video_router.network_video_active {
-                    let start_audio = self.host_supports_audio_stream && !self.video_router.network_audio_active;
-                    self.start_active_network_video_stream(start_audio);
+                    self.video_router.network_audio_active = false;
+                    self.start_active_network_video_stream(restart_audio_after_display_change(self.host_supports_audio_stream));
                 }
             }
             HostClientEvent::HostUpdateStatus(session, status) => {
@@ -2908,6 +2918,7 @@ impl AppController {
                     self.audio_snapshot = self.bridge.audio_snapshot();
                 }
                 AudioStreamState::Unsupported => {
+                    self.video_router.network_audio_active = false;
                     self.actual_audio = None;
                     let reason = status
                         .reason
@@ -2917,6 +2928,8 @@ impl AppController {
                     self.push_session_toast(NoticeLevel::Warning, reason);
                 }
                 AudioStreamState::Error => {
+                    self.video_router.network_audio_active = false;
+                    self.requested_audio = None;
                     self.actual_audio = None;
                     let reason = status
                         .reason
@@ -5064,7 +5077,15 @@ fn mcp_desktop_session_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video};
+    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, restart_audio_after_display_change, should_auto_select_network_video};
+
+    #[test]
+    fn display_change_restarts_audio_from_preference_not_stale_active_state() {
+        // A stale network_audio_active=true after an audio Error must
+        // not suppress the restart; only host support gates it.
+        assert!(restart_audio_after_display_change(true));
+        assert!(!restart_audio_after_display_change(false));
+    }
     use crate::model::state::VideoSourcePreference;
 
     #[test]
