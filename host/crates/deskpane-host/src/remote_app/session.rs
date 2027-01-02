@@ -1083,7 +1083,9 @@ pub async fn handle_remote_app_session<S>(
                     && client_control_active
                     && next_lifecycle == RemoteAppLifecycleState::Active
                     && last_geometry_control_gen != 0
-                    && runtime.remote_app_backend.prepare_pending_geometry(&window_id)
+                    && runtime
+                        .remote_app_backend
+                        .prepare_pending_geometry_for(&window_id, &session_id)
                 {
                     match runtime.remote_apps.with_app_control(
                         &hello.client_id,

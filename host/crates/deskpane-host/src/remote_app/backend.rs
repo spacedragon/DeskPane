@@ -100,6 +100,11 @@ pub trait RemoteAppBackend: Send + Sync {
     fn prepare_pending_geometry(&self, window_id: &str) -> bool {
         self.has_pending_geometry(window_id)
     }
+    /// Submitter-scoped variant so only the stream that owns the latest pending
+    /// move/resize spends the probe budget or triggers expiry.
+    fn prepare_pending_geometry_for(&self, window_id: &str, _submitter: &str) -> bool {
+        self.prepare_pending_geometry(window_id)
+    }
     /// Applies a bounded post-settle corrective resize if a mixed-DPI move changed
     /// actual frame insets from the estimate used to issue the resize. Callers must
     /// hold app control (`with_app_control`) before invoking.

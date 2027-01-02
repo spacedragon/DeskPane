@@ -6723,6 +6723,14 @@ async fn same_client_closing_older_stream_preserves_newer_stream_geometry_work()
                 *rs = None;
             }
         }
+        fn has_pending_geometry(&self, _window_id: &str) -> bool {
+            self.move_owner.lock().unwrap().is_some()
+                || self.resize_owner.lock().unwrap().is_some()
+        }
+        fn prepare_pending_geometry_for(&self, _window_id: &str, submitter: &str) -> bool {
+            self.move_owner.lock().unwrap().as_deref() == Some(submitter)
+                || self.resize_owner.lock().unwrap().as_deref() == Some(submitter)
+        }
         fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
             self.inner.request_quit_window(window_id)
         }

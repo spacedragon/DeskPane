@@ -339,6 +339,61 @@ impl WindowsRemoteAppBackend {
         self.geometry.lock().unwrap().clear_window(window_id);
     }
 
+    fn prepare_pending_geometry_inner(&self, window_id: &str, submitter: Option<&str>) -> bool {
+        let Some((hwnd, expected_pid, expected_ctime)) = parse_window_id(window_id) else {
+            self.clear_window_pending(window_id);
+            return false;
+        };
+        let proceed = {
+            let mut g = self.geometry.lock().unwrap();
+            let has_mv = g.deferred_moves.contains_key(window_id);
+            let has_rs = g.pending_size_corrections.contains_key(window_id);
+            if !has_mv && !has_rs {
+                return false;
+            }
+            let owns_mv = has_mv
+                && submitter.is_none_or(|s| {
+                    g.move_submitters.get(window_id).map(String::as_str) == Some(s)
+                });
+            let owns_rs = has_rs
+                && submitter.is_none_or(|s| {
+                    g.resize_submitters.get(window_id).map(String::as_str) == Some(s)
+                });
+            if !owns_mv && !owns_rs {
+                // Another stream owns the pending geometry; do not spend its probe budget.
+                return false;
+            }
+            if !g.consume_probe_budget(window_id) {
+                // Expire ONLY the owned matching work atomically by bumping its seq
+                // under the same lock so a fresh submission arriving concurrently is
+                // never cancelled (workers check seq before calling SetWindowPos).
+                if owns_mv {
+                    g.cancel_move_state(window_id);
+                }
+                if owns_rs {
+                    g.cancel_resize_state(window_id);
+                }
+                g.probe_budgets.remove(window_id);
+                false
+            } else {
+                true
+            }
+        };
+        if !proceed {
+            return false;
+        }
+        if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err() {
+            self.clear_window_pending(window_id);
+            return false;
+        }
+        let raw_hwnd = hwnd as usize as HWND;
+        if unsafe { IsIconic(raw_hwnd) != 0 || IsZoomed(raw_hwnd) != 0 } {
+            return false;
+        }
+        // Probe responsiveness strictly OUTSIDE `handoff_mu`.
+        unsafe { is_window_responsive(raw_hwnd, 100) }
+    }
+
     fn refresh_catalog(&self) -> Vec<CatalogTarget> {
         let targets = discover_authorized_apps();
         let mut cache = self.catalog_cache.lock().unwrap();
@@ -870,10 +925,27 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                             dest_dpi_scale: dst_dpi,
                             pending_raw_origin: None,
                         });
-                        if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
-                            || geom.lock().unwrap().current_resize_seq(&wid) != seq
                         {
-                            return;
+                            let mut g = geom.lock().unwrap();
+                            if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
+                                || g.current_resize_seq(&wid) != seq
+                            {
+                                return;
+                            }
+                            if !g.pending_moves.is_destination_settled(&wid)
+                                || g.deferred_moves.contains_key(&wid)
+                            {
+                                // A later move ran ahead and is still pending/deferred: keep the
+                                // original un-clamped size deferred until that move resolves.
+                                if let Some(entry) = g
+                                    .pending_size_corrections
+                                    .get_mut(&wid)
+                                    .filter(|e| e.request_seq == seq)
+                                {
+                                    entry.deferred_apply = true;
+                                }
+                                return;
+                            }
                         }
                         let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
                         if !plan.move_origin {
@@ -997,29 +1069,11 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
     }
 
     fn prepare_pending_geometry(&self, window_id: &str) -> bool {
-        if !self.has_pending_geometry(window_id) {
-            return false;
-        }
-        let Some((hwnd, expected_pid, expected_ctime)) = parse_window_id(window_id) else {
-            self.clear_window_pending(window_id);
-            return false;
-        };
-        if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err() {
-            self.clear_window_pending(window_id);
-            return false;
-        }
-        let has_budget = self.geometry.lock().unwrap().consume_probe_budget(window_id);
-        if !has_budget {
-            self.cancel_pending_geometry(window_id);
-            return false;
-        }
-        let raw_hwnd = hwnd as usize as HWND;
-        if unsafe { IsIconic(raw_hwnd) != 0 || IsZoomed(raw_hwnd) != 0 } {
-            return false;
-        }
-        // Probe responsiveness strictly OUTSIDE `handoff_mu` so an unresponsive
-        // window never stalls other windows' input or handoffs.
-        unsafe { is_window_responsive(raw_hwnd, 100) }
+        self.prepare_pending_geometry_inner(window_id, None)
+    }
+
+    fn prepare_pending_geometry_for(&self, window_id: &str, submitter: &str) -> bool {
+        self.prepare_pending_geometry_inner(window_id, Some(submitter))
     }
 
     fn apply_pending_size_correction(&self, window_id: &str) -> Option<RemoteWindowInfo> {
@@ -1256,10 +1310,25 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     dest_dpi_scale: dst_dpi,
                     pending_raw_origin: None,
                 });
-                if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
-                    || geom.lock().unwrap().current_resize_seq(&wid) != current_seq
                 {
-                    return;
+                    let mut g = geom.lock().unwrap();
+                    if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
+                        || g.current_resize_seq(&wid) != current_seq
+                    {
+                        return;
+                    }
+                    if !g.pending_moves.is_destination_settled(&wid)
+                        || g.deferred_moves.contains_key(&wid)
+                    {
+                        if let Some(entry) = g
+                            .pending_size_corrections
+                            .get_mut(&wid)
+                            .filter(|e| e.request_seq == current_seq)
+                        {
+                            entry.deferred_apply = true;
+                        }
+                        return;
+                    }
                 }
                 let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
                 if !plan.move_origin {
