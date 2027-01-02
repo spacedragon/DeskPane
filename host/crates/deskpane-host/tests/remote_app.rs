@@ -5781,3 +5781,182 @@ async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation(
     ep_a.close().await;
     ep_b.close().await;
 }
+
+#[tokio::test]
+async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states() {
+    use deskpane_host::remote_app::LaunchError;
+    use std::collections::VecDeque;
+
+    struct DelayedResizeBackend {
+        inner: MockRemoteAppBackend,
+        pending: Mutex<Option<(u32, u32)>>,
+        queued: Mutex<VecDeque<(u32, u32)>>,
+    }
+
+    impl DelayedResizeBackend {
+        fn new() -> Self {
+            Self {
+                inner: MockRemoteAppBackend::with_sample_apps(),
+                pending: Mutex::new(None),
+                queued: Mutex::new(VecDeque::new()),
+            }
+        }
+
+        fn apply_next_queued(&self, window_id: &str) -> Option<(u32, u32)> {
+            let next = self.queued.lock().unwrap().pop_front()?;
+            let _ = self.inner.resize_window(window_id, next.0, next.1);
+            let mut pend = self.pending.lock().unwrap();
+            if *pend == Some(next) {
+                *pend = None;
+            }
+            Some(next)
+        }
+    }
+
+    impl RemoteAppBackend for DelayedResizeBackend {
+        fn supported(&self) -> bool {
+            self.inner.supported()
+        }
+        fn process_audio_supported(&self) -> bool {
+            self.inner.process_audio_supported()
+        }
+        fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String> {
+            self.inner.list_catalog()
+        }
+        fn list_windows(&self) -> Result<Vec<deskpane_protocol::RemoteWindowInfo>, String> {
+            self.inner.list_windows()
+        }
+        fn launch_app(&self, app_id: &str) -> Result<deskpane_protocol::RemoteWindowInfo, LaunchError> {
+            self.inner.launch_app(app_id)
+        }
+        fn inspect_window(&self, window_id: &str) -> Option<deskpane_host::remote_app::WindowInspection> {
+            self.inner.inspect_window(window_id)
+        }
+        fn hit_test(&self, window_id: &str, x: i32, y: i32) -> deskpane_host::remote_app::HitTestOutcome {
+            self.inner.hit_test(window_id, x, y)
+        }
+        fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
+            self.inner.focus_window(window_id, restore)
+        }
+        fn resize_window(
+            &self,
+            window_id: &str,
+            width: u32,
+            height: u32,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            let cur = self
+                .inner
+                .inspect_window(window_id)
+                .ok_or_else(|| "deskpane:app_window_closed".to_string())?
+                .info;
+            let mut pend = self.pending.lock().unwrap();
+            let same_vis = cur.width == width && cur.height == height;
+            let same_pend = pend.is_none_or(|p| p == (width, height));
+            if !(same_vis && same_pend) {
+                *pend = Some((width, height));
+                self.queued.lock().unwrap().push_back((width, height));
+            }
+            // Return the observed (not yet updated) geometry, mirroring SWP_ASYNCWINDOWPOS.
+            Ok(cur)
+        }
+        fn move_window(
+            &self,
+            window_id: &str,
+            x: i32,
+            y: i32,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            self.inner.move_window(window_id, x, y)
+        }
+        fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
+            self.inner.request_quit_window(window_id)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path().to_path_buf()).unwrap();
+    let mut state = HostState::default();
+    state.paired_clients.push(PairedClient {
+        kind: deskpane_protocol::code::Kind::App,
+        client_id: "mac-a".into(),
+        client_name: "Mac A".into(),
+        auth_token: "tok-a".into(),
+        clipboard_enabled: true,
+        terminal_enabled: true,
+        file_transfer_enabled: true,
+        gamepad_enabled: true,
+        gamepad_revision: 0,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let delayed = Arc::new(DelayedResizeBackend::new());
+    let mut rt = HostRuntime::new(store, state, desktop, None);
+    rt.remote_app_backend = delayed.clone();
+    let rt = Arc::new(rt);
+
+    let mut s = spawn_session(rt);
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: "win:00001000:4100:1".into(),
+                },
+                stream_id: Some(1),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+    let sid = w.remote_app.unwrap().stream_id;
+    let size_a = (960u32, 640u32);
+    let size_b = (820u32, 560u32);
+
+    // Send A -> B then back to A before B takes effect.
+    write_message(&mut s, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+        stream_id: sid, width: size_b.0, height: size_b.1,
+    }))).await.unwrap();
+    let MessageBody::RemoteAppState(st1) = recv(&mut s).await else {
+        panic!("expected RemoteAppState after B");
+    };
+    assert_eq!((st1.window.as_ref().unwrap().width, st1.window.as_ref().unwrap().height), size_a);
+
+    write_message(&mut s, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+        stream_id: sid, width: size_a.0, height: size_a.1,
+    }))).await.unwrap();
+    let MessageBody::RemoteAppState(st2) = recv(&mut s).await else {
+        panic!("expected RemoteAppState after A");
+    };
+    assert_eq!((st2.window.as_ref().unwrap().width, st2.window.as_ref().unwrap().height), size_a);
+    assert_eq!(delayed.queued.lock().unwrap().iter().copied().collect::<Vec<_>>(), vec![size_b, size_a]);
+
+    // Target processes B first, then poll publishes B.
+    assert_eq!(delayed.apply_next_queued("win:00001000:4100:1"), Some(size_b));
+    let seen_b = loop {
+        if let MessageBody::RemoteAppState(u) = recv(&mut s).await {
+            let win = u.window.unwrap();
+            if (win.width, win.height) == size_b {
+                break (win.width, win.height);
+            }
+        }
+    };
+    assert_eq!(seen_b, size_b);
+
+    // Target then processes final A, and poll settles back at A.
+    assert_eq!(delayed.apply_next_queued("win:00001000:4100:1"), Some(size_a));
+    let seen_a = loop {
+        if let MessageBody::RemoteAppState(u) = recv(&mut s).await {
+            let win = u.window.unwrap();
+            if (win.width, win.height) == size_a {
+                break (win.width, win.height);
+            }
+        }
+    };
+    assert_eq!(seen_a, size_a);
+    assert_eq!(*delayed.pending.lock().unwrap(), None);
+}

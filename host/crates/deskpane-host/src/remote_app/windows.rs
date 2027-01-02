@@ -11,7 +11,7 @@ use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use deskpane_protocol::{
@@ -43,7 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindow, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
     WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST,
     HWND_TOPMOST, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, WM_CLOSE, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
@@ -55,13 +55,132 @@ use super::backend::{
 };
 use super::ownership::{
     belongs_to_window_tree_with_foreground, evaluate_audio_isolation, foreground_belongs_to_tree,
-    hit_test_window_tree_with_foreground, independent_main_windows, is_independent_main_window,
-    is_valid_main_window_identity, owned_popups_for_with_foreground, HitTestOutcome, WindowNode,
+    hit_test_window_tree_with_foreground, independent_main_windows, is_directly_owned_by,
+    is_explicit_menu_or_dropdown, is_independent_main_window, is_valid_main_window_identity,
+    owned_popups_for_with_foreground, HitTestOutcome, WindowNode,
 };
 
 const WDA_NONE: u32 = 0;
 const HIGH_INTEGRITY_RID: u32 = 0x3000;
 const LAUNCH_WINDOW_TIMEOUT: Duration = Duration::from_secs(8);
+const FOCUS_ACTIVATION_TIMEOUT: Duration = Duration::from_millis(150);
+const PENDING_RESIZE_TTL: Duration = Duration::from_secs(3);
+
+/// Tracks in-flight asynchronous (`SWP_ASYNCWINDOWPOS`) resize targets per window
+/// so an A -> B -> A sequence sent while B is still queued never discards the final A.
+#[derive(Default)]
+struct PendingResizeTracker {
+    entries: HashMap<String, ((u32, u32), Instant)>,
+}
+
+impl PendingResizeTracker {
+    fn pending_for(&mut self, window_id: &str, now: Instant) -> Option<(u32, u32)> {
+        let &(size, updated_at) = self.entries.get(window_id)?;
+        if now.duration_since(updated_at) >= PENDING_RESIZE_TTL {
+            self.entries.remove(window_id);
+            return None;
+        }
+        Some(size)
+    }
+
+    fn record(&mut self, window_id: &str, target: (u32, u32), now: Instant) {
+        self.entries.insert(window_id.to_string(), (target, now));
+    }
+
+    fn observe(&mut self, window_id: &str, observed: (u32, u32), now: Instant) {
+        let clear = match self.entries.get(window_id) {
+            Some(&((tw, th), updated_at)) => {
+                now.duration_since(updated_at) >= PENDING_RESIZE_TTL
+                    || (tw.abs_diff(observed.0) < 2 && th.abs_diff(observed.1) < 2)
+            }
+            None => false,
+        };
+        if clear {
+            self.entries.remove(window_id);
+        }
+    }
+
+    fn remove(&mut self, window_id: &str) {
+        self.entries.remove(window_id);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusDispatchOutcome {
+    Completed,
+    TimedOut,
+    Busy,
+}
+
+/// Single-slot bounded worker for Win32 foreground activation so a window that
+/// stalls *after* the responsiveness probe can neither stall `handoff_mu` nor
+/// leak unbounded activation threads.
+struct BoundedFocusRunner {
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    tx: Mutex<Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>>,
+}
+
+impl BoundedFocusRunner {
+    fn new() -> Self {
+        Self {
+            busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tx: Mutex::new(None),
+        }
+    }
+
+    fn ensure_sender(&self) -> std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>> {
+        let mut guard = self.tx.lock().unwrap();
+        if let Some(tx) = guard.as_ref() {
+            return tx.clone();
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let busy = self.busy.clone();
+        std::thread::Builder::new()
+            .name("deskpane-focus-worker".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                    busy.store(false, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .expect("spawn focus worker");
+        *guard = Some(tx.clone());
+        tx
+    }
+
+    fn run(
+        &self,
+        timeout: Duration,
+        job: impl FnOnce() + Send + 'static,
+    ) -> FocusDispatchOutcome {
+        if self
+            .busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return FocusDispatchOutcome::Busy;
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let sender = self.ensure_sender();
+        let sent = sender.send(Box::new(move || {
+            job();
+            let _ = done_tx.send(());
+        }));
+        if sent.is_err() {
+            self.busy.store(false, std::sync::atomic::Ordering::Release);
+            return FocusDispatchOutcome::Busy;
+        }
+        match done_rx.recv_timeout(timeout) {
+            Ok(()) => FocusDispatchOutcome::Completed,
+            Err(_) => FocusDispatchOutcome::TimedOut,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CatalogTarget {
@@ -75,6 +194,8 @@ struct CatalogTarget {
 pub struct WindowsRemoteAppBackend {
     service_mode: bool,
     catalog_cache: Mutex<HashMap<String, CatalogTarget>>,
+    pending_resizes: Mutex<PendingResizeTracker>,
+    focus_runner: BoundedFocusRunner,
 }
 
 impl WindowsRemoteAppBackend {
@@ -82,6 +203,8 @@ impl WindowsRemoteAppBackend {
         Self {
             service_mode,
             catalog_cache: Mutex::new(HashMap::new()),
+            pending_resizes: Mutex::new(PendingResizeTracker::default()),
+            focus_runner: BoundedFocusRunner::new(),
         }
     }
 
@@ -233,18 +356,27 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
     }
 
     fn inspect_window(&self, window_id: &str) -> Option<WindowInspection> {
-        let (hwnd, expected_pid, expected_ctime) = parse_window_id(window_id)?;
+        let (hwnd, expected_pid, expected_ctime) = match parse_window_id(window_id) {
+            Some(parsed) => parsed,
+            None => {
+                self.pending_resizes.lock().unwrap().remove(window_id);
+                return None;
+            }
+        };
         let raw_hwnd = hwnd as usize as HWND;
         unsafe {
             if IsWindow(raw_hwnd) == 0 {
+                self.pending_resizes.lock().unwrap().remove(window_id);
                 return None;
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(raw_hwnd, &mut pid);
             if pid != expected_pid {
+                self.pending_resizes.lock().unwrap().remove(window_id);
                 return None;
             }
             if process_creation_time(pid) != expected_ctime {
+                self.pending_resizes.lock().unwrap().remove(window_id);
                 return None;
             }
         }
@@ -289,6 +421,10 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             )
         };
         let foreground_in_tree = foreground_belongs_to_tree(node, fg_hwnd, &nodes, self_pid);
+        self.pending_resizes
+            .lock()
+            .unwrap()
+            .observe(window_id, (info.width, info.height), Instant::now());
 
         Some(WindowInspection {
             info,
@@ -357,43 +493,45 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             parse_window_id(window_id).ok_or_else(|| "deskpane:app_not_found".to_string())?;
         verify_live_hwnd(hwnd, expected_pid, expected_ctime)?;
         let raw_hwnd = hwnd as usize as HWND;
-        unsafe {
+        let hwnd_val = hwnd as usize;
+        let self_pid = unsafe { GetCurrentProcessId() };
+
+        let (fg_val, should_preserve, can_attach) = unsafe {
             if restore && IsIconic(raw_hwnd) != 0 {
-                ShowWindow(raw_hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(raw_hwnd, SW_RESTORE);
             }
             let fg = GetForegroundWindow();
             if fg == raw_hwnd {
                 return Ok(());
             }
-            // Avoid stealing focus from an active floating popup/menu belonging to the same process.
-            if !fg.is_null() {
-                let mut fg_pid = 0u32;
-                GetWindowThreadProcessId(fg, &mut fg_pid);
-                if fg_pid == expected_pid {
-                    let fg_class = query_window_class_name(fg);
-                    let fg_style = GetWindowLongW(fg, GWL_STYLE) as u32;
-                    if fg_class == "#32768"
-                        || fg_class == "ComboLBox"
-                        || (fg_style & WS_POPUP) != 0
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-
-            // Only attach thread input when the current foreground window is a responsive,
-            // non-elevated, non-system-dialog window; otherwise SetForegroundWindow alone is tried
-            // so we never deadlock on a hung app or interfere with system dialogs/UIPI boundaries.
-            let fg_class = if !fg.is_null() {
-                query_window_class_name(fg)
-            } else {
-                String::new()
-            };
             let mut fg_pid = 0u32;
             let fg_tid = if !fg.is_null() {
                 GetWindowThreadProcessId(fg, &mut fg_pid)
             } else {
                 0
+            };
+
+            // Check the shared window ownership tree before preserving a foreground popup so
+            // an independent borderless WS_POPUP main window in the same process never blocks
+            // activating this window.
+            let preserve = if !fg.is_null() && fg_pid == expected_pid {
+                let nodes = snapshot_windows();
+                if let (Some(target_node), Some(fg_node)) = (
+                    nodes.iter().find(|n| n.hwnd == hwnd && n.pid == expected_pid),
+                    nodes.iter().find(|n| n.hwnd == fg as usize as u64),
+                ) {
+                    should_preserve_foreground_popup(target_node, fg_node, &nodes, self_pid)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let fg_class = if !fg.is_null() {
+                query_window_class_name(fg)
+            } else {
+                String::new()
             };
             let fg_elevated = fg_pid != 0 && is_process_elevated(fg_pid);
             let can_attach = !fg.is_null()
@@ -403,41 +541,60 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 && is_window_responsive(fg, 100);
 
             if !is_window_responsive(raw_hwnd, 100) {
-                // Never run synchronous activation/z-order APIs against an unresponsive window.
-                let _ = SetForegroundWindow(raw_hwnd);
                 return Ok(());
             }
 
-            if can_attach {
+            (fg as usize, preserve, can_attach)
+        };
+
+        if should_preserve {
+            return Ok(());
+        }
+
+        // Run potentially blocking Win32 activation calls on a single-slot bounded worker so a
+        // target that stalls after the probe cannot hold `handoff_mu` indefinitely.
+        let _ = self.focus_runner.run(FOCUS_ACTIVATION_TIMEOUT, move || unsafe {
+            let target = hwnd_val as HWND;
+            let fg = fg_val as HWND;
+            if IsWindow(target) == 0 {
+                return;
+            }
+            let mut fg_pid = 0u32;
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, &mut fg_pid)
+            } else {
+                0
+            };
+            if can_attach && fg_tid != 0 {
                 let cur_tid = GetCurrentThreadId();
                 let attached = if fg_tid != cur_tid {
                     AttachThreadInput(cur_tid, fg_tid, 1) != 0
                 } else {
                     false
                 };
-                let _ = BringWindowToTop(raw_hwnd);
-                let _ = SetForegroundWindow(raw_hwnd);
+                let _ = BringWindowToTop(target);
+                let _ = SetForegroundWindow(target);
                 if attached {
                     let _ = AttachThreadInput(cur_tid, fg_tid, 0);
                 }
             } else {
-                let _ = BringWindowToTop(raw_hwnd);
-                let _ = SetForegroundWindow(raw_hwnd);
+                let _ = BringWindowToTop(target);
+                let _ = SetForegroundWindow(target);
             }
 
             // If Windows Foreground Lock prevented raising a normal window above other normal
             // windows, lift it non-activatingly via TOPMOST -> NOTOPMOST (still below system
             // topmost dialogs) and retry SetForegroundWindow.
-            if GetForegroundWindow() != raw_hwnd {
-                let ex_style = GetWindowLongW(raw_hwnd, GWL_EXSTYLE) as u32;
+            if GetForegroundWindow() != target {
+                let ex_style = GetWindowLongW(target, GWL_EXSTYLE) as u32;
                 if (ex_style & WS_EX_TOPMOST) == 0 {
                     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-                    let _ = SetWindowPos(raw_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-                    let _ = SetWindowPos(raw_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-                    let _ = SetForegroundWindow(raw_hwnd);
+                    let _ = SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                    let _ = SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                    let _ = SetForegroundWindow(target);
                 }
             }
-        }
+        });
         Ok(())
     }
 
@@ -453,7 +610,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let raw_hwnd = hwnd as usize as HWND;
         unsafe {
             if IsIconic(raw_hwnd) != 0 {
-                ShowWindow(raw_hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(raw_hwnd, SW_RESTORE);
             }
             if IsZoomed(raw_hwnd) != 0 {
                 // Leave maximized windows maximized rather than fighting shell geometry.
@@ -490,14 +647,28 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 None
             };
 
+            let now = Instant::now();
+            let pending_target = self.pending_resizes.lock().unwrap().pending_for(window_id, now);
             let Some(plan) = compute_compensated_resize_rect(
-                raw_rect, vis_rect, work_area, width, height, dpi_scale,
+                raw_rect,
+                vis_rect,
+                work_area,
+                width,
+                height,
+                dpi_scale,
+                pending_target,
             ) else {
                 return self
                     .inspect_window(window_id)
                     .map(|i| i.info)
                     .ok_or_else(|| "deskpane:app_window_closed".into());
             };
+            // Record the target before queueing SWP_ASYNCWINDOWPOS so an immediate A -> B -> A
+            // request reconciles against B instead of skipping A.
+            self.pending_resizes
+                .lock()
+                .unwrap()
+                .record(window_id, (plan.target_vis_width, plan.target_vis_height), now);
             let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
             if !plan.move_origin {
                 flags |= SWP_NOMOVE;
@@ -512,6 +683,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 flags,
             );
             if ok == 0 {
+                self.pending_resizes.lock().unwrap().remove(window_id);
                 return Err("SetWindowPos(resize) failed".into());
             }
         }
@@ -951,18 +1123,45 @@ unsafe fn is_window_responsive(hwnd: HWND, timeout_ms: u32) -> bool {
     ) != 0
 }
 
+/// Preserves foreground only when `fg_node` is an owned dialog/popup of `target`
+/// or an explicit same-thread Win32 menu/dropdown (`#32768` / `ComboLBox`).
+/// Independent borderless `WS_POPUP` main windows in the same process return `false`
+/// so they never block activating `target`.
+fn should_preserve_foreground_popup(
+    target: &WindowNode,
+    fg_node: &WindowNode,
+    nodes: &[WindowNode],
+    self_pid: u32,
+) -> bool {
+    if fg_node.hwnd == target.hwnd || fg_node.pid != target.pid {
+        return false;
+    }
+    if is_directly_owned_by(target, fg_node, nodes, self_pid) {
+        return true;
+    }
+    fg_node.thread_id == target.thread_id
+        && fg_node.owner_hwnd == 0
+        && is_explicit_menu_or_dropdown(fg_node)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResizePlan {
     x: i32,
     y: i32,
     width: i32,
     height: i32,
+    target_vis_width: u32,
+    target_vis_height: u32,
     move_origin: bool,
 }
 
 /// Compensates requested visible client bounds for DWM invisible shadow frame
 /// margins, clamps the size to the monitor work area, and pulls the origin
 /// back inside the work area when growing would push an edge off-screen.
+///
+/// When `pending_target` is `Some`, skips only if both the observed visible
+/// bounds and the in-flight target already match the new request, so an
+/// A -> B -> A sequence sent while B is still queued preserves the final A.
 fn compute_compensated_resize_rect(
     raw: RECT,
     vis: RECT,
@@ -970,6 +1169,7 @@ fn compute_compensated_resize_rect(
     req_width: u32,
     req_height: u32,
     dpi_scale: f64,
+    pending_target: Option<(u32, u32)>,
 ) -> Option<ResizePlan> {
     let raw_w = (raw.right - raw.left).max(0);
     let raw_h = (raw.bottom - raw.top).max(0);
@@ -988,7 +1188,11 @@ fn compute_compensated_resize_rect(
     let target_vis_w = (req_width as i32).clamp(160, max_vis_w);
     let target_vis_h = (req_height as i32).clamp(120, max_vis_h);
 
-    if (target_vis_w - vis_w).abs() < 2 && (target_vis_h - vis_h).abs() < 2 {
+    let matches_vis = (target_vis_w - vis_w).abs() < 2 && (target_vis_h - vis_h).abs() < 2;
+    let matches_pending = pending_target.is_none_or(|(pw, ph)| {
+        (target_vis_w - pw as i32).abs() < 2 && (target_vis_h - ph as i32).abs() < 2
+    });
+    if matches_vis && matches_pending {
         return None;
     }
 
@@ -1011,6 +1215,8 @@ fn compute_compensated_resize_rect(
         y: desired_vis_top - top_inset,
         width: target_vis_w + border_w,
         height: target_vis_h + border_h,
+        target_vis_width: target_vis_w as u32,
+        target_vis_height: target_vis_h as u32,
         move_origin,
     })
 }
@@ -1382,22 +1588,174 @@ mod tests {
         let raw = RECT { left: 0, top: 0, right: 2560, bottom: 1344 };
         let vis = RECT { left: 10, top: 0, right: 2550, bottom: 1334 };
         let wa = RECT { left: 0, top: 0, right: 3840, bottom: 2064 };
-        let plan = compute_compensated_resize_rect(raw, vis, Some(wa), 820, 560, 2.0).unwrap();
+        let plan = compute_compensated_resize_rect(raw, vis, Some(wa), 820, 560, 2.0, None).unwrap();
         assert_eq!(plan.width, 840);
         assert_eq!(plan.height, 570);
+        assert_eq!((plan.target_vis_width, plan.target_vis_height), (820, 560));
         assert!(!plan.move_origin);
 
         // When growing near the right/bottom edge, shift origin back inside work area.
         let edge_raw = RECT { left: 3200, top: 1600, right: 3820, bottom: 2050 };
         let edge_vis = RECT { left: 3210, top: 1600, right: 3810, bottom: 2040 };
-        let edge = compute_compensated_resize_rect(edge_raw, edge_vis, Some(wa), 1000, 800, 2.0).unwrap();
+        let edge = compute_compensated_resize_rect(edge_raw, edge_vis, Some(wa), 1000, 800, 2.0, None).unwrap();
         assert!(edge.move_origin);
         assert_eq!(edge.x, 2830);
         assert_eq!(edge.y, 1264);
         assert_eq!(edge.width, 1020);
         assert_eq!(edge.height, 810);
 
-        // Already matching visible size is a no-op.
-        assert!(compute_compensated_resize_rect(raw, vis, Some(wa), 2540, 1334, 2.0).is_none());
+        // Already matching visible size with no pending resize is a no-op.
+        assert!(compute_compensated_resize_rect(raw, vis, Some(wa), 2540, 1334, 2.0, None).is_none());
+    }
+
+    #[test]
+    fn pending_resize_preserves_final_a_b_a_request_when_window_is_delayed() {
+        let raw = RECT { left: 0, top: 0, right: 1020, bottom: 710 };
+        let vis_a = RECT { left: 10, top: 0, right: 1010, bottom: 700 };
+        let wa = RECT { left: 0, top: 0, right: 3840, bottom: 2064 };
+        let t0 = Instant::now();
+        let mut tracker = PendingResizeTracker::default();
+
+        // Start at A (1000x700), queue B (820x560).
+        let plan_b = compute_compensated_resize_rect(
+            raw,
+            vis_a,
+            Some(wa),
+            820,
+            560,
+            2.0,
+            tracker.pending_for("win:1", t0),
+        )
+        .unwrap();
+        assert_eq!((plan_b.target_vis_width, plan_b.target_vis_height), (820, 560));
+        tracker.record("win:1", (plan_b.target_vis_width, plan_b.target_vis_height), t0);
+
+        // Before B takes effect, client requests A (1000x700) again.
+        // Observed bounds are still A, but pending is B, so A MUST NOT be skipped!
+        let plan_a = compute_compensated_resize_rect(
+            raw,
+            vis_a,
+            Some(wa),
+            1000,
+            700,
+            2.0,
+            tracker.pending_for("win:1", t0 + Duration::from_millis(50)),
+        )
+        .expect("final A resize must override queued B");
+        assert_eq!((plan_a.target_vis_width, plan_a.target_vis_height), (1000, 700));
+        tracker.record(
+            "win:1",
+            (plan_a.target_vis_width, plan_a.target_vis_height),
+            t0 + Duration::from_millis(50),
+        );
+
+        // Intermediate observation B must NOT clear pending target A.
+        tracker.observe("win:1", (820, 560), t0 + Duration::from_millis(120));
+        assert_eq!(
+            tracker.pending_for("win:1", t0 + Duration::from_millis(120)),
+            Some((1000, 700))
+        );
+
+        // Duplicate A while pending A is a no-op.
+        assert!(compute_compensated_resize_rect(
+            raw,
+            vis_a,
+            Some(wa),
+            1000,
+            700,
+            2.0,
+            tracker.pending_for("win:1", t0 + Duration::from_millis(130)),
+        )
+        .is_none());
+
+        // Observing final A clears pending.
+        tracker.observe("win:1", (1000, 700), t0 + Duration::from_millis(200));
+        assert_eq!(
+            tracker.pending_for("win:1", t0 + Duration::from_millis(200)),
+            None
+        );
+
+        // Stale pending target expires if an app clamps its size.
+        tracker.record("win:1", (200, 150), t0);
+        assert_eq!(tracker.pending_for("win:1", t0 + PENDING_RESIZE_TTL), None);
+    }
+
+    fn test_window_node(hwnd: u64, pid: u32, tid: u32, class_name: &str, title: &str) -> WindowNode {
+        WindowNode {
+            hwnd,
+            pid,
+            thread_id: tid,
+            owner_hwnd: 0,
+            root_owner_hwnd: 0,
+            class_name: class_name.into(),
+            is_popup: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+            is_elevated: false,
+            is_protected: false,
+            rect: RemoteWindowRect { x: 0, y: 0, width: 800, height: 600 },
+            title: title.into(),
+            app_name: "TestApp".into(),
+            dpi_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn foreground_popup_guard_distinguishes_owned_menus_from_sibling_main_windows() {
+        let win_a = test_window_node(0x100, 5000, 1, "AppFrame", "Window A");
+        let mut sibling_b = test_window_node(0x200, 5000, 1, "AppFrame", "Window B");
+        sibling_b.is_popup = true;
+        sibling_b.is_app_window = false;
+
+        let mut owned_dialog = test_window_node(0x101, 5000, 1, "#32770", "Find");
+        owned_dialog.owner_hwnd = 0x100;
+        owned_dialog.root_owner_hwnd = 0x100;
+        owned_dialog.is_popup = true;
+        owned_dialog.is_app_window = false;
+
+        let mut menu = test_window_node(0x102, 5000, 1, "#32768", "");
+        menu.is_popup = true;
+        menu.is_app_window = false;
+
+        let nodes = vec![menu.clone(), owned_dialog.clone(), sibling_b.clone(), win_a.clone()];
+        // Independent borderless WS_POPUP main window in same process must NOT suppress activation.
+        assert!(!should_preserve_foreground_popup(&win_a, &sibling_b, &nodes, 9999));
+        // Owned dialog and explicit Win32 menu MUST stay preserved.
+        assert!(should_preserve_foreground_popup(&win_a, &owned_dialog, &nodes, 9999));
+        assert!(should_preserve_foreground_popup(&win_a, &menu, &nodes, 9999));
+    }
+
+    #[test]
+    fn focus_worker_returns_promptly_when_target_stalls_after_probe() {
+        let runner = BoundedFocusRunner::new();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let outcome = runner.run(Duration::from_millis(40), move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        assert_eq!(outcome, FocusDispatchOutcome::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // While stalled, another call fails fast without spawning extra threads.
+        assert_eq!(
+            runner.run(Duration::from_millis(40), || {}),
+            FocusDispatchOutcome::Busy
+        );
+
+        // Once the stalled job finishes, subsequent activations run normally.
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut recovered = false;
+        while Instant::now() < deadline {
+            if runner.run(Duration::from_millis(40), || {}) == FocusDispatchOutcome::Completed {
+                recovered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(recovered);
     }
 }
