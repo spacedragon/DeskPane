@@ -6,7 +6,7 @@
 
 #![cfg(windows)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -53,6 +53,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::backend::{
     window_node_to_info, LaunchError, LaunchWindowStability, RemoteAppBackend, WindowInspection,
 };
+use super::geometry::{
+    compute_compensated_resize_rect, BoundsRect, PendingMoveTracker, PendingSizeCorrection,
+    ResizeContext,
+};
 use super::ownership::{
     belongs_to_window_tree_with_foreground, evaluate_audio_isolation, foreground_belongs_to_tree,
     hit_test_window_tree_with_foreground, independent_main_windows, is_directly_owned_by,
@@ -64,89 +68,6 @@ const WDA_NONE: u32 = 0;
 const HIGH_INTEGRITY_RID: u32 = 0x3000;
 const LAUNCH_WINDOW_TIMEOUT: Duration = Duration::from_secs(8);
 const FOCUS_ACTIVATION_TIMEOUT: Duration = Duration::from_millis(150);
-
-/// Tracks queued asynchronous moves (`SWP_ASYNCWINDOWPOS`) in FIFO order per
-/// window so intermediate moves landing (e.g. A -> B -> C observing B) or an
-/// immediate observation of A during A -> B -> A never discard the final
-/// destination monitor used for resize work-area clamping and DPI estimation.
-#[derive(Debug, Default)]
-struct WindowMoveQueue {
-    queue: VecDeque<(i32, i32)>,
-    last_observed: Option<(i32, i32)>,
-}
-
-#[derive(Default)]
-struct PendingMoveTracker {
-    entries: HashMap<String, WindowMoveQueue>,
-}
-
-impl PendingMoveTracker {
-    fn target_for(&self, window_id: &str) -> Option<(i32, i32)> {
-        self.entries.get(window_id)?.queue.back().copied()
-    }
-
-    fn record(&mut self, window_id: &str, target_origin: (i32, i32), observed_at_issue: (i32, i32)) {
-        let state = self.entries.entry(window_id.to_string()).or_default();
-        if state.last_observed.is_none() {
-            state.last_observed = Some(observed_at_issue);
-        }
-        state.queue.push_back(target_origin);
-    }
-
-    fn observe(&mut self, window_id: &str, observed: (i32, i32)) {
-        let remove_entry = if let Some(state) = self.entries.get_mut(window_id) {
-            if state.queue.front() == Some(&observed) {
-                state.queue.pop_front();
-                state.last_observed = Some(observed);
-            } else if state.last_observed != Some(observed) {
-                // Only consider skipping ahead when the observed origin actually changed
-                // (so an immediate observation of A during A -> B -> A cannot drain [B, A]).
-                if let Some(idx) = state.queue.iter().position(|&t| t == observed) {
-                    state.queue.drain(0..=idx);
-                }
-                state.last_observed = Some(observed);
-            }
-            state.queue.is_empty()
-        } else {
-            false
-        };
-        if remove_entry {
-            self.entries.remove(window_id);
-        }
-    }
-
-    fn remove(&mut self, window_id: &str) {
-        self.entries.remove(window_id);
-    }
-}
-
-/// Tracks the latest requested visible size and the frame insets used when the
-/// resize was issued so a settled mixed-DPI transition can remeasure and correct
-/// any remaining inset mismatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PendingSizeCorrection {
-    desired_vis: (u32, u32),
-    issued_insets: (i32, i32, i32, i32),
-    retries_left: u8,
-}
-
-impl PendingSizeCorrection {
-    fn needs_correction(
-        &self,
-        observed_insets: (i32, i32, i32, i32),
-        observed_vis: (u32, u32),
-    ) -> bool {
-        self.retries_left > 0
-            && observed_insets != self.issued_insets
-            && (observed_vis.0.abs_diff(self.desired_vis.0) >= 2
-                || observed_vis.1.abs_diff(self.desired_vis.1) >= 2)
-    }
-
-    fn is_satisfied(&self, observed_vis: (u32, u32)) -> bool {
-        observed_vis.0.abs_diff(self.desired_vis.0) < 2
-            && observed_vis.1.abs_diff(self.desired_vis.1) < 2
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusDispatchOutcome {
@@ -283,6 +204,7 @@ pub struct WindowsRemoteAppBackend {
     catalog_cache: Mutex<HashMap<String, CatalogTarget>>,
     pending_moves: Mutex<PendingMoveTracker>,
     pending_size_corrections: Mutex<HashMap<String, PendingSizeCorrection>>,
+    geometry_request_seqs: Mutex<HashMap<String, u64>>,
     focus_runner: BoundedFocusRunner,
 }
 
@@ -293,8 +215,25 @@ impl WindowsRemoteAppBackend {
             catalog_cache: Mutex::new(HashMap::new()),
             pending_moves: Mutex::new(PendingMoveTracker::default()),
             pending_size_corrections: Mutex::new(HashMap::new()),
+            geometry_request_seqs: Mutex::new(HashMap::new()),
             focus_runner: BoundedFocusRunner::new(),
         }
+    }
+
+    fn bump_geometry_seq(&self, window_id: &str) -> u64 {
+        let mut seqs = self.geometry_request_seqs.lock().unwrap();
+        let seq = seqs.entry(window_id.to_string()).or_insert(0);
+        *seq += 1;
+        *seq
+    }
+
+    fn current_geometry_seq(&self, window_id: &str) -> u64 {
+        self.geometry_request_seqs
+            .lock()
+            .unwrap()
+            .get(window_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn clear_window_pending(&self, window_id: &str) {
@@ -303,105 +242,7 @@ impl WindowsRemoteAppBackend {
             .lock()
             .unwrap()
             .remove(window_id);
-    }
-
-    /// Re-measures a window after queued moves settle and issues a bounded
-    /// corrective resize if destination DPI changed the actual DWM frame insets.
-    fn maybe_correct_size_after_dpi_change(&self, window_id: &str, raw_hwnd: HWND) {
-        if self
-            .pending_moves
-            .lock()
-            .unwrap()
-            .target_for(window_id)
-            .is_some()
-        {
-            return;
-        }
-        let pending = self
-            .pending_size_corrections
-            .lock()
-            .unwrap()
-            .get(window_id)
-            .copied();
-        let Some(entry) = pending else {
-            return;
-        };
-        unsafe {
-            if IsIconic(raw_hwnd) != 0 || IsZoomed(raw_hwnd) != 0 {
-                return;
-            }
-            let Some((raw_rect, vis_rect)) = read_window_rects(raw_hwnd) else {
-                return;
-            };
-            let observed_vis = (
-                (vis_rect.right - vis_rect.left).max(0) as u32,
-                (vis_rect.bottom - vis_rect.top).max(0) as u32,
-            );
-            if entry.is_satisfied(observed_vis) {
-                self.pending_size_corrections
-                    .lock()
-                    .unwrap()
-                    .remove(window_id);
-                return;
-            }
-            let cur_insets = (
-                vis_rect.left - raw_rect.left,
-                vis_rect.top - raw_rect.top,
-                (raw_rect.right - raw_rect.left) - (vis_rect.right - vis_rect.left),
-                (raw_rect.bottom - raw_rect.top) - (vis_rect.bottom - vis_rect.top),
-            );
-            if !entry.needs_correction(cur_insets, observed_vis) {
-                if entry.retries_left == 0 {
-                    self.pending_size_corrections
-                        .lock()
-                        .unwrap()
-                        .remove(window_id);
-                }
-                return;
-            }
-            let (source_dpi_scale, dest_dpi_scale, work_area) =
-                query_resize_monitor_info(raw_hwnd, None);
-            let plan = compute_compensated_resize_rect(ResizeContext {
-                raw: raw_rect,
-                vis: vis_rect,
-                work_area,
-                req_width: entry.desired_vis.0,
-                req_height: entry.desired_vis.1,
-                source_dpi_scale,
-                dest_dpi_scale,
-                pending_origin: None,
-            });
-            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-            if !plan.move_origin {
-                flags |= SWP_NOMOVE;
-            }
-            if SetWindowPos(
-                raw_hwnd,
-                null_mut(),
-                plan.x,
-                plan.y,
-                plan.width,
-                plan.height,
-                flags,
-            ) != 0
-            {
-                if plan.move_origin {
-                    self.pending_moves.lock().unwrap().record(
-                        window_id,
-                        (plan.clamped_vis_x, plan.clamped_vis_y),
-                        (vis_rect.left, vis_rect.top),
-                    );
-                }
-                self.pending_size_corrections.lock().unwrap().insert(
-                    window_id.to_string(),
-                    PendingSizeCorrection {
-                        desired_vis: (plan.target_vis_w, plan.target_vis_h),
-                        issued_insets: cur_insets,
-                        retries_left: entry.retries_left.saturating_sub(1),
-                    },
-                );
-            }
-        }
+        self.geometry_request_seqs.lock().unwrap().remove(window_id);
     }
 
     fn refresh_catalog(&self) -> Vec<CatalogTarget> {
@@ -617,11 +458,20 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             )
         };
         let foreground_in_tree = foreground_belongs_to_tree(node, fg_hwnd, &nodes, self_pid);
-        self.pending_moves
-            .lock()
-            .unwrap()
-            .observe(window_id, (info.x, info.y));
-        self.maybe_correct_size_after_dpi_change(window_id, raw_hwnd);
+        // Track move settlement strictly in raw outer window coordinates so DWM
+        // visible inset changes never leave a completed move stuck pending.
+        let mut raw_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(raw_hwnd, &mut raw_rect) } != 0 {
+            self.pending_moves
+                .lock()
+                .unwrap()
+                .observe(window_id, (raw_rect.left, raw_rect.top));
+        }
 
         Some(WindowInspection {
             info,
@@ -833,19 +683,19 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             let Some((raw_rect, vis_rect)) = read_window_rects(raw_hwnd) else {
                 return Err("GetWindowRect failed".into());
             };
-            let pending_origin = self.pending_moves.lock().unwrap().target_for(window_id);
+            let pending_raw_origin = self.pending_moves.lock().unwrap().target_for(window_id);
             let (source_dpi_scale, dest_dpi_scale, work_area) =
-                query_resize_monitor_info(raw_hwnd, pending_origin);
+                query_resize_monitor_info(raw_hwnd, pending_raw_origin);
 
             let plan = compute_compensated_resize_rect(ResizeContext {
-                raw: raw_rect,
-                vis: vis_rect,
-                work_area,
+                raw: rect_to_bounds(raw_rect),
+                vis: rect_to_bounds(vis_rect),
+                work_area: work_area.map(rect_to_bounds),
                 req_width: width,
                 req_height: height,
                 source_dpi_scale,
                 dest_dpi_scale,
-                pending_origin,
+                pending_raw_origin,
             });
             // Always enqueue SWP_ASYNCWINDOWPOS in FIFO order (never skip an equal-size request)
             // so rapid A -> B -> A or delayed queues always converge to the final requested size.
@@ -865,24 +715,20 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             if ok == 0 {
                 return Err("SetWindowPos(resize) failed".into());
             }
+            let request_seq = self.bump_geometry_seq(window_id);
             if plan.move_origin {
                 self.pending_moves.lock().unwrap().record(
                     window_id,
-                    (plan.clamped_vis_x, plan.clamped_vis_y),
-                    (vis_rect.left, vis_rect.top),
+                    (plan.x, plan.y),
+                    (raw_rect.left, raw_rect.top),
                 );
             }
-            let cur_insets = (
-                vis_rect.left - raw_rect.left,
-                vis_rect.top - raw_rect.top,
-                (raw_rect.right - raw_rect.left) - (vis_rect.right - vis_rect.left),
-                (raw_rect.bottom - raw_rect.top) - (vis_rect.bottom - vis_rect.top),
-            );
             self.pending_size_corrections.lock().unwrap().insert(
                 window_id.to_string(),
                 PendingSizeCorrection {
+                    request_seq,
                     desired_vis: (plan.target_vis_w, plan.target_vis_h),
-                    issued_insets: cur_insets,
+                    issued_insets: plan.used_insets,
                     retries_left: 2,
                 },
             );
@@ -892,22 +738,127 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             .ok_or_else(|| "deskpane:app_window_closed".into())
     }
 
+    fn apply_pending_size_correction(&self, window_id: &str) -> Option<RemoteWindowInfo> {
+        let (hwnd, expected_pid, expected_ctime) = parse_window_id(window_id)?;
+        if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err() {
+            self.clear_window_pending(window_id);
+            return None;
+        }
+        let raw_hwnd = hwnd as usize as HWND;
+        let pending = self
+            .pending_size_corrections
+            .lock()
+            .unwrap()
+            .get(window_id)
+            .copied()?;
+        let current_seq = self.current_geometry_seq(window_id);
+        if pending.request_seq != current_seq {
+            self.pending_size_corrections
+                .lock()
+                .unwrap()
+                .remove(window_id);
+            return None;
+        }
+        unsafe {
+            if IsIconic(raw_hwnd) != 0 || IsZoomed(raw_hwnd) != 0 {
+                return None;
+            }
+            let (raw_rect, vis_rect) = read_window_rects(raw_hwnd)?;
+            let observed_raw = (raw_rect.left, raw_rect.top);
+            let settled = {
+                let mut moves = self.pending_moves.lock().unwrap();
+                moves.observe(window_id, observed_raw);
+                moves.is_destination_settled(window_id, observed_raw)
+            };
+            if !settled {
+                return None;
+            }
+            let observed_vis = (
+                (vis_rect.right - vis_rect.left).max(0) as u32,
+                (vis_rect.bottom - vis_rect.top).max(0) as u32,
+            );
+            if pending.is_satisfied(observed_vis) {
+                self.pending_size_corrections
+                    .lock()
+                    .unwrap()
+                    .remove(window_id);
+                return None;
+            }
+            let cur_insets = (
+                vis_rect.left - raw_rect.left,
+                vis_rect.top - raw_rect.top,
+                (raw_rect.right - raw_rect.left) - (vis_rect.right - vis_rect.left),
+                (raw_rect.bottom - raw_rect.top) - (vis_rect.bottom - vis_rect.top),
+            );
+            if !pending.needs_correction(current_seq, cur_insets, observed_vis) {
+                if pending.retries_left == 0 {
+                    self.pending_size_corrections
+                        .lock()
+                        .unwrap()
+                        .remove(window_id);
+                }
+                return None;
+            }
+            let (source_dpi_scale, dest_dpi_scale, work_area) =
+                query_resize_monitor_info(raw_hwnd, None);
+            let plan = compute_compensated_resize_rect(ResizeContext {
+                raw: rect_to_bounds(raw_rect),
+                vis: rect_to_bounds(vis_rect),
+                work_area: work_area.map(rect_to_bounds),
+                req_width: pending.desired_vis.0,
+                req_height: pending.desired_vis.1,
+                source_dpi_scale,
+                dest_dpi_scale,
+                pending_raw_origin: None,
+            });
+            // Revalidate sequence right before mutating so superseded requests never apply.
+            if self.current_geometry_seq(window_id) != current_seq {
+                return None;
+            }
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            if !plan.move_origin {
+                flags |= SWP_NOMOVE;
+            }
+            if SetWindowPos(
+                raw_hwnd,
+                null_mut(),
+                plan.x,
+                plan.y,
+                plan.width,
+                plan.height,
+                flags,
+            ) == 0
+            {
+                return None;
+            }
+            if plan.move_origin {
+                self.pending_moves
+                    .lock()
+                    .unwrap()
+                    .record(window_id, (plan.x, plan.y), observed_raw);
+            }
+            self.pending_size_corrections.lock().unwrap().insert(
+                window_id.to_string(),
+                PendingSizeCorrection {
+                    request_seq: current_seq,
+                    desired_vis: (plan.target_vis_w, plan.target_vis_h),
+                    issued_insets: plan.used_insets,
+                    retries_left: pending.retries_left.saturating_sub(1),
+                },
+            );
+        }
+        self.inspect_window(window_id).map(|i| i.info)
+    }
+
     fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<RemoteWindowInfo, String> {
         let (hwnd, expected_pid, expected_ctime) =
             parse_window_id(window_id).ok_or_else(|| "deskpane:app_not_found".to_string())?;
         verify_live_hwnd(hwnd, expected_pid, expected_ctime)?;
         let raw_hwnd = hwnd as usize as HWND;
-        let observed_origin = unsafe {
-            let mut vis = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            if DwmGetWindowAttribute(
-                raw_hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                (&mut vis as *mut RECT).cast(),
-                std::mem::size_of::<RECT>() as u32,
-            ) == 0
-                || GetWindowRect(raw_hwnd, &mut vis) != 0
-            {
-                (vis.left, vis.top)
+        let observed_raw = unsafe {
+            let mut raw = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(raw_hwnd, &mut raw) != 0 {
+                (raw.left, raw.top)
             } else {
                 (x, y)
             }
@@ -926,10 +877,11 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 return Err("SetWindowPos(move) failed".into());
             }
         }
+        self.bump_geometry_seq(window_id);
         self.pending_moves
             .lock()
             .unwrap()
-            .record(window_id, (x, y), observed_origin);
+            .record(window_id, (x, y), observed_raw);
         self.inspect_window(window_id)
             .map(|i| i.info)
             .ok_or_else(|| "deskpane:app_window_closed".into())
@@ -1363,30 +1315,6 @@ fn should_preserve_foreground_popup(
         && is_explicit_menu_or_dropdown(fg_node)
 }
 
-struct ResizeContext {
-    raw: RECT,
-    vis: RECT,
-    work_area: Option<RECT>,
-    req_width: u32,
-    req_height: u32,
-    source_dpi_scale: f64,
-    dest_dpi_scale: f64,
-    pending_origin: Option<(i32, i32)>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ResizePlan {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    target_vis_w: u32,
-    target_vis_h: u32,
-    clamped_vis_x: i32,
-    clamped_vis_y: i32,
-    move_origin: bool,
-}
-
 unsafe fn read_window_rects(raw_hwnd: HWND) -> Option<(RECT, RECT)> {
     let mut raw_rect = RECT {
         left: 0,
@@ -1405,6 +1333,15 @@ unsafe fn read_window_rects(raw_hwnd: HWND) -> Option<(RECT, RECT)> {
         std::mem::size_of::<RECT>() as u32,
     );
     Some((raw_rect, vis_rect))
+}
+
+fn rect_to_bounds(r: RECT) -> BoundsRect {
+    BoundsRect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
 }
 
 unsafe fn query_resize_monitor_info(
@@ -1446,76 +1383,6 @@ unsafe fn query_resize_monitor_info(
         None
     };
     (source_dpi_scale, dest_dpi_scale, work_area)
-}
-
-/// Compensates requested visible client bounds for DWM invisible shadow frame
-/// margins, scales measured insets by `dest_dpi_scale / source_dpi_scale` when
-/// moving across mixed-DPI monitors, clamps the size to the destination monitor
-/// work area, and pulls the origin back inside that work area when growing would
-/// push an edge off-screen.
-///
-/// Never skips an equal-size request so queued asynchronous (`SWP_ASYNCWINDOWPOS`)
-/// resizes (e.g. A -> B -> A, immediate observation, or delays) always converge
-/// to the last requested size in FIFO order.
-/// When `pending_origin` is `Some`, anchors clamping to that destination instead
-/// of the stale pre-move position so cross-monitor moves are never overwritten.
-fn compute_compensated_resize_rect(ctx: ResizeContext) -> ResizePlan {
-    let raw_w = (ctx.raw.right - ctx.raw.left).max(0);
-    let raw_h = (ctx.raw.bottom - ctx.raw.top).max(0);
-    let vis_w = (ctx.vis.right - ctx.vis.left).max(0);
-    let vis_h = (ctx.vis.bottom - ctx.vis.top).max(0);
-
-    let src_scale = ctx.source_dpi_scale.max(0.5);
-    let dst_scale = ctx.dest_dpi_scale.max(0.5);
-    let inset_ratio = dst_scale / src_scale;
-    let scale_inset = |px: i32| ((f64::from(px.max(0)) * inset_ratio).round() as i32).max(0);
-
-    let max_shadow = ((32.0 * dst_scale.max(1.0)).ceil() as i32).max(24);
-    let border_w = scale_inset(raw_w - vis_w).clamp(0, max_shadow);
-    let border_h = scale_inset(raw_h - vis_h).clamp(0, max_shadow);
-    let left_inset = scale_inset(ctx.vis.left - ctx.raw.left).clamp(0, max_shadow);
-    let top_inset = scale_inset(ctx.vis.top - ctx.raw.top).clamp(0, max_shadow);
-
-    let (max_vis_w, max_vis_h) = ctx
-        .work_area
-        .map_or((ctx.req_width as i32, ctx.req_height as i32), |wa| {
-            ((wa.right - wa.left).max(160), (wa.bottom - wa.top).max(120))
-        });
-    let target_vis_w = (ctx.req_width as i32).clamp(160, max_vis_w);
-    let target_vis_h = (ctx.req_height as i32).clamp(120, max_vis_h);
-
-    let (anchor_x, anchor_y) = ctx.pending_origin.unwrap_or((ctx.vis.left, ctx.vis.top));
-    let mut desired_vis_left = anchor_x;
-    let mut desired_vis_top = anchor_y;
-    let mut move_origin = false;
-    if let Some(wa) = ctx.work_area {
-        if desired_vis_left < wa.left {
-            desired_vis_left = wa.left;
-            move_origin = true;
-        } else if desired_vis_left + target_vis_w > wa.right {
-            desired_vis_left = (wa.right - target_vis_w).max(wa.left);
-            move_origin = true;
-        }
-        if desired_vis_top < wa.top {
-            desired_vis_top = wa.top;
-            move_origin = true;
-        } else if desired_vis_top + target_vis_h > wa.bottom {
-            desired_vis_top = (wa.bottom - target_vis_h).max(wa.top);
-            move_origin = true;
-        }
-    }
-
-    ResizePlan {
-        x: desired_vis_left - left_inset,
-        y: desired_vis_top - top_inset,
-        width: target_vis_w + border_w,
-        height: target_vis_h + border_h,
-        target_vis_w: target_vis_w as u32,
-        target_vis_h: target_vis_h as u32,
-        clamped_vis_x: desired_vis_left,
-        clamped_vis_y: desired_vis_top,
-        move_origin,
-    }
 }
 
 fn run_spawn_with_cleanup(
@@ -1900,9 +1767,9 @@ mod tests {
     #[test]
     fn compensated_resize_adds_dwm_shadow_insets_and_clamps_to_work_area() {
         // Mirrors GTI 200% DPI Notepad: 20px horizontal and 10px vertical invisible shadow.
-        let raw = RECT { left: 0, top: 0, right: 2560, bottom: 1344 };
-        let vis = RECT { left: 10, top: 0, right: 2550, bottom: 1334 };
-        let wa = RECT { left: 0, top: 0, right: 3840, bottom: 2064 };
+        let raw = BoundsRect { left: 0, top: 0, right: 2560, bottom: 1344 };
+        let vis = BoundsRect { left: 10, top: 0, right: 2550, bottom: 1334 };
+        let wa = BoundsRect { left: 0, top: 0, right: 3840, bottom: 2064 };
         let plan = compute_compensated_resize_rect(ResizeContext {
             raw,
             vis,
@@ -1911,15 +1778,16 @@ mod tests {
             req_height: 560,
             source_dpi_scale: 2.0,
             dest_dpi_scale: 2.0,
-            pending_origin: None,
+            pending_raw_origin: None,
         });
         assert_eq!(plan.width, 840);
         assert_eq!(plan.height, 570);
+        assert_eq!(plan.used_insets, (10, 0, 20, 10));
         assert!(!plan.move_origin);
 
         // When growing near the right/bottom edge, shift origin back inside work area.
-        let edge_raw = RECT { left: 3200, top: 1600, right: 3820, bottom: 2050 };
-        let edge_vis = RECT { left: 3210, top: 1600, right: 3810, bottom: 2040 };
+        let edge_raw = BoundsRect { left: 3200, top: 1600, right: 3820, bottom: 2050 };
+        let edge_vis = BoundsRect { left: 3210, top: 1600, right: 3810, bottom: 2040 };
         let edge = compute_compensated_resize_rect(ResizeContext {
             raw: edge_raw,
             vis: edge_vis,
@@ -1928,7 +1796,7 @@ mod tests {
             req_height: 800,
             source_dpi_scale: 2.0,
             dest_dpi_scale: 2.0,
-            pending_origin: None,
+            pending_raw_origin: None,
         });
         assert!(edge.move_origin);
         assert_eq!(edge.x, 2830);
@@ -1945,7 +1813,7 @@ mod tests {
             req_height: 1334,
             source_dpi_scale: 2.0,
             dest_dpi_scale: 2.0,
-            pending_origin: None,
+            pending_raw_origin: None,
         });
         assert_eq!(same.width, 2560);
         assert_eq!(same.height, 1344);
@@ -1954,18 +1822,19 @@ mod tests {
 
     #[test]
     fn pending_move_is_preserved_across_cross_monitor_resize_with_different_dpi() {
-        // Window is still observed on Monitor 1 (0..1920, 100% DPI), while async moves
-        // to B (2200, 100) and then C (4900, 100) on Monitor 2 (1920..5760, 200% DPI) are queued.
-        let raw_old = RECT { left: 100, top: 100, right: 916, bottom: 708 };
-        let vis_old = RECT { left: 108, top: 100, right: 908, bottom: 700 };
-        let dest_wa = RECT { left: 1920, top: 0, right: 5760, bottom: 2064 };
+        // Window is still observed on Monitor 1 (raw 100, 100; 100% DPI), while async moves
+        // to raw B (2200, 100) and then raw C (4900, 100) on Monitor 2 (1920..5760, 200% DPI) are queued.
+        let raw_old = BoundsRect { left: 100, top: 100, right: 916, bottom: 708 };
+        let vis_old = BoundsRect { left: 108, top: 100, right: 908, bottom: 700 };
+        let dest_wa = BoundsRect { left: 1920, top: 0, right: 5760, bottom: 2064 };
         let mut moves = PendingMoveTracker::default();
-        moves.record("win:1", (2200, 100), (108, 100));
-        moves.record("win:1", (4900, 100), (108, 100));
+        moves.record("win:1", (2200, 100), (100, 100));
+        moves.record("win:1", (4900, 100), (100, 100));
 
-        // Observing the stale pre-move origin A keeps C intact.
-        moves.observe("win:1", (108, 100));
+        // Observing the stale pre-move raw origin A keeps C intact.
+        moves.observe("win:1", (100, 100));
         assert_eq!(moves.target_for("win:1"), Some((4900, 100)));
+        assert!(!moves.is_destination_settled("win:1", (100, 100)));
 
         // Intermediate move B landing pops only B and MUST preserve C!
         moves.observe("win:1", (2200, 100));
@@ -1980,11 +1849,12 @@ mod tests {
             req_height: 600,
             source_dpi_scale: 1.0,
             dest_dpi_scale: 2.0,
-            pending_origin: moves.target_for("win:1"),
+            pending_raw_origin: moves.target_for("win:1"),
         });
         assert!(!fit.move_origin);
         assert_eq!(fit.width, 832);
         assert_eq!(fit.height, 616);
+        assert_eq!(fit.used_insets, (16, 0, 32, 16));
 
         // Resize exceeds Monitor 2 right edge: clamp against Monitor 2 with 200% scaled insets.
         let clamped = compute_compensated_resize_rect(ResizeContext {
@@ -1995,7 +1865,7 @@ mod tests {
             req_height: 800,
             source_dpi_scale: 1.0,
             dest_dpi_scale: 2.0,
-            pending_origin: moves.target_for("win:1"),
+            pending_raw_origin: moves.target_for("win:1"),
         });
         assert!(clamped.move_origin);
         assert_eq!(clamped.clamped_vis_x, 4560);
@@ -2003,74 +1873,90 @@ mod tests {
         assert_eq!(clamped.x, 4544);
         assert_eq!(clamped.width, 1232);
         assert_eq!(clamped.height, 816);
-        moves.record("win:1", (clamped.clamped_vis_x, clamped.clamped_vis_y), (2200, 100));
+        moves.record("win:1", (clamped.x, clamped.y), (2200, 100));
 
-        // C landing pops C and keeps the clamped destination; clamped landing clears the queue.
+        // C landing pops C and keeps the clamped raw destination; clamped landing clears the queue.
         moves.observe("win:1", (4900, 100));
-        assert_eq!(moves.target_for("win:1"), Some((4560, 100)));
-        moves.observe("win:1", (4560, 100));
+        assert_eq!(moves.target_for("win:1"), Some((4544, 100)));
+        moves.observe("win:1", (4544, 100));
         assert_eq!(moves.target_for("win:1"), None);
 
-        // Return to A while B is pending: immediate observation of A must NOT drain [B, A].
-        moves.record("win:1", (2200, 100), (108, 100));
-        moves.record("win:1", (108, 100), (108, 100));
-        moves.observe("win:1", (108, 100));
-        assert_eq!(moves.target_for("win:1"), Some((108, 100)));
+        // Return to A while B is pending: immediate observation of A keeps [B, A],
+        // and is_destination_settled allows size correction when round trip finishes at A.
+        moves.record("win:1", (2200, 100), (100, 100));
+        moves.record("win:1", (100, 100), (100, 100));
+        moves.observe("win:1", (100, 100));
+        assert_eq!(moves.target_for("win:1"), Some((100, 100)));
+        assert!(moves.is_destination_settled("win:1", (100, 100)));
         moves.observe("win:1", (2200, 100));
-        assert_eq!(moves.target_for("win:1"), Some((108, 100)));
-        moves.observe("win:1", (108, 100));
+        assert_eq!(moves.target_for("win:1"), Some((100, 100)));
+        moves.observe("win:1", (100, 100));
         assert_eq!(moves.target_for("win:1"), None);
     }
 
     #[test]
     fn mixed_dpi_resize_scales_insets_in_both_directions_and_corrects_after_settle() {
-        let wa_200 = RECT { left: 1920, top: 0, right: 5760, bottom: 2064 };
-        let wa_100 = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let wa_200 = BoundsRect { left: 1920, top: 0, right: 5760, bottom: 2064 };
+        let wa_100 = BoundsRect { left: 0, top: 0, right: 1920, bottom: 1040 };
 
         // 100% -> 200%: 16px horizontal inset scales to 32px near the right work-area edge.
         let grow = compute_compensated_resize_rect(ResizeContext {
-            raw: RECT { left: 100, top: 100, right: 916, bottom: 708 },
-            vis: RECT { left: 108, top: 100, right: 908, bottom: 700 },
+            raw: BoundsRect { left: 100, top: 100, right: 916, bottom: 708 },
+            vis: BoundsRect { left: 108, top: 100, right: 908, bottom: 700 },
             work_area: Some(wa_200),
             req_width: 800,
             req_height: 600,
             source_dpi_scale: 1.0,
             dest_dpi_scale: 2.0,
-            pending_origin: Some((5200, 100)),
+            pending_raw_origin: Some((5200, 100)),
         });
         assert!(grow.move_origin);
         assert_eq!(grow.clamped_vis_x, 4960);
         assert_eq!(grow.x, 4944);
         assert_eq!(grow.width, 832);
         assert_eq!(grow.height, 616);
+        assert_eq!(grow.used_insets, (16, 0, 32, 16));
 
         // 200% -> 100%: 32px horizontal inset shrinks to 16px near the right work-area edge.
         let shrink = compute_compensated_resize_rect(ResizeContext {
-            raw: RECT { left: 2000, top: 100, right: 2832, bottom: 716 },
-            vis: RECT { left: 2016, top: 100, right: 2816, bottom: 700 },
+            raw: BoundsRect { left: 2000, top: 100, right: 2832, bottom: 716 },
+            vis: BoundsRect { left: 2016, top: 100, right: 2816, bottom: 700 },
             work_area: Some(wa_100),
             req_width: 800,
             req_height: 600,
             source_dpi_scale: 2.0,
             dest_dpi_scale: 1.0,
-            pending_origin: Some((1500, 100)),
+            pending_raw_origin: Some((1500, 100)),
         });
         assert!(shrink.move_origin);
         assert_eq!(shrink.clamped_vis_x, 1120);
         assert_eq!(shrink.x, 1112);
         assert_eq!(shrink.width, 816);
         assert_eq!(shrink.height, 608);
+        assert_eq!(shrink.used_insets, (8, 0, 16, 8));
 
-        // If the destination app actually applies non-linear insets (e.g. 40px instead of 32px),
-        // the settled post-move correction triggers once and clears once visible size matches.
-        let corr = PendingSizeCorrection {
+        // Comparing against `used_insets` catches unchanged borders (16 stays 16 -> visible 816)
+        // and partially scaled borders (16 becomes 24 -> visible 808), and rejects stale seqs.
+        let corr_grow = PendingSizeCorrection {
+            request_seq: 5,
             desired_vis: (800, 600),
-            issued_insets: (8, 0, 16, 8),
+            issued_insets: grow.used_insets,
             retries_left: 2,
         };
-        assert!(corr.needs_correction((20, 0, 40, 20), (776, 588)));
-        assert!(!corr.needs_correction((8, 0, 16, 8), (776, 588)));
-        assert!(corr.is_satisfied((800, 600)));
+        assert!(corr_grow.needs_correction(5, (8, 0, 16, 8), (816, 608)));
+        assert!(corr_grow.needs_correction(5, (12, 0, 24, 12), (808, 604)));
+        assert!(!corr_grow.needs_correction(6, (8, 0, 16, 8), (816, 608)));
+        assert!(!corr_grow.needs_correction(5, grow.used_insets, (816, 608)));
+        assert!(corr_grow.is_satisfied((800, 600)));
+
+        let corr_shrink = PendingSizeCorrection {
+            request_seq: 7,
+            desired_vis: (800, 600),
+            issued_insets: shrink.used_insets,
+            retries_left: 2,
+        };
+        assert!(corr_shrink.needs_correction(7, (16, 0, 32, 16), (784, 592)));
+        assert!(corr_shrink.needs_correction(7, (12, 0, 24, 12), (792, 596)));
     }
 
     #[test]

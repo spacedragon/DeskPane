@@ -89,6 +89,12 @@ pub trait RemoteAppBackend: Send + Sync {
     fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String>;
     fn resize_window(&self, window_id: &str, width: u32, height: u32)
         -> Result<RemoteWindowInfo, String>;
+    /// Applies a bounded post-settle corrective resize if a mixed-DPI move changed
+    /// actual frame insets from the estimate used to issue the resize. Callers must
+    /// hold app control (`with_app_control`) before invoking.
+    fn apply_pending_size_correction(&self, _window_id: &str) -> Option<RemoteWindowInfo> {
+        None
+    }
     fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<RemoteWindowInfo, String>;
     /// Requests graceful close (`WM_CLOSE` on Windows) so unsaved-work prompts remain intact.
     fn request_quit_window(&self, window_id: &str) -> Result<bool, String>;

@@ -6191,3 +6191,232 @@ async fn delayed_async_move_preserves_final_destination_across_intermediate_and_
     assert_eq!((final_info.x, final_info.y), origin_a);
     assert!(delayed.pending_origins.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards_correction_handoff() {
+    use deskpane_host::remote_app::geometry::{
+        compute_compensated_resize_rect, BoundsRect, PendingMoveTracker, PendingSizeCorrection,
+        ResizeContext,
+    };
+    use deskpane_host::remote_app::LaunchError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let wid = "win:00001000:4100:1";
+
+    // 1. Outer vs visible inset mismatch: estimated left inset 16px (raw 4944 -> vis 4960),
+    // actual left inset 20px (raw 4944 -> vis 4964). Because PendingMoveTracker operates in
+    // raw outer coordinates, observing raw 4944 completes the move and unblocks correction.
+    let mut tracker = PendingMoveTracker::default();
+    tracker.record(wid, (4944, 100), (100, 100));
+    tracker.observe(wid, (4944, 100));
+    assert_eq!(tracker.target_for(wid), None);
+    assert!(tracker.is_destination_settled(wid, (4944, 100)));
+
+    // 2. Round trip A -> B -> A completing between two observations: queue back matches A,
+    // so is_destination_settled reports true and a subsequent resize uses actual destination A.
+    tracker.record(wid, (2200, 100), (100, 100));
+    tracker.record(wid, (100, 100), (100, 100));
+    tracker.observe(wid, (100, 100));
+    assert!(tracker.is_destination_settled(wid, (100, 100)));
+    let plan_after_round_trip = compute_compensated_resize_rect(ResizeContext {
+        raw: BoundsRect { left: 100, top: 100, right: 916, bottom: 708 },
+        vis: BoundsRect { left: 108, top: 100, right: 908, bottom: 700 },
+        work_area: Some(BoundsRect { left: 0, top: 0, right: 1920, bottom: 1040 }),
+        req_width: 800,
+        req_height: 600,
+        source_dpi_scale: 1.0,
+        dest_dpi_scale: 1.0,
+        pending_raw_origin: tracker.target_for(wid),
+    });
+    assert_eq!(plan_after_round_trip.clamped_vis_x, 108);
+    assert_eq!(plan_after_round_trip.x, 100);
+
+    // 3. Unchanged and partially scaled borders compared against `plan.used_insets` in both directions.
+    let grow_plan = compute_compensated_resize_rect(ResizeContext {
+        raw: BoundsRect { left: 100, top: 100, right: 916, bottom: 708 },
+        vis: BoundsRect { left: 108, top: 100, right: 908, bottom: 700 },
+        work_area: Some(BoundsRect { left: 1920, top: 0, right: 5760, bottom: 2064 }),
+        req_width: 800,
+        req_height: 600,
+        source_dpi_scale: 1.0,
+        dest_dpi_scale: 2.0,
+        pending_raw_origin: Some((4944, 100)),
+    });
+    assert_eq!(grow_plan.used_insets, (16, 0, 32, 16));
+    let grow_corr = PendingSizeCorrection {
+        request_seq: 1,
+        desired_vis: (800, 600),
+        issued_insets: grow_plan.used_insets,
+        retries_left: 2,
+    };
+    // Unchanged 16px border (outer 832 -> visible 816) and partially scaled 24px (visible 808) both trigger.
+    assert!(grow_corr.needs_correction(1, (8, 0, 16, 8), (816, 608)));
+    assert!(grow_corr.needs_correction(1, (12, 0, 24, 12), (808, 604)));
+
+    let shrink_plan = compute_compensated_resize_rect(ResizeContext {
+        raw: BoundsRect { left: 2000, top: 100, right: 2832, bottom: 716 },
+        vis: BoundsRect { left: 2016, top: 100, right: 2816, bottom: 700 },
+        work_area: Some(BoundsRect { left: 0, top: 0, right: 1920, bottom: 1040 }),
+        req_width: 800,
+        req_height: 600,
+        source_dpi_scale: 2.0,
+        dest_dpi_scale: 1.0,
+        pending_raw_origin: Some((1112, 100)),
+    });
+    assert_eq!(shrink_plan.used_insets, (8, 0, 16, 8));
+    let shrink_corr = PendingSizeCorrection {
+        request_seq: 2,
+        desired_vis: (800, 600),
+        issued_insets: shrink_plan.used_insets,
+        retries_left: 2,
+    };
+    // Unchanged 32px border (outer 816 -> visible 784) and partially scaled 24px (visible 792) both trigger.
+    assert!(shrink_corr.needs_correction(2, (16, 0, 32, 16), (784, 592)));
+    assert!(shrink_corr.needs_correction(2, (12, 0, 24, 12), (792, 596)));
+
+    // 4. Control handoff between inspect_window and apply_pending_size_correction blocks stale writes.
+    struct HandoffGuardedBackend {
+        inner: MockRemoteAppBackend,
+        correction_calls: AtomicUsize,
+        on_inspect_once: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl RemoteAppBackend for HandoffGuardedBackend {
+        fn supported(&self) -> bool {
+            self.inner.supported()
+        }
+        fn process_audio_supported(&self) -> bool {
+            self.inner.process_audio_supported()
+        }
+        fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String> {
+            self.inner.list_catalog()
+        }
+        fn list_windows(&self) -> Result<Vec<deskpane_protocol::RemoteWindowInfo>, String> {
+            self.inner.list_windows()
+        }
+        fn launch_app(&self, app_id: &str) -> Result<deskpane_protocol::RemoteWindowInfo, LaunchError> {
+            self.inner.launch_app(app_id)
+        }
+        fn inspect_window(&self, window_id: &str) -> Option<deskpane_host::remote_app::WindowInspection> {
+            let insp = self.inner.inspect_window(window_id)?;
+            if let Some(cb) = self.on_inspect_once.lock().unwrap().take() {
+                cb();
+            }
+            Some(insp)
+        }
+        fn hit_test(&self, window_id: &str, x: i32, y: i32) -> deskpane_host::remote_app::HitTestOutcome {
+            self.inner.hit_test(window_id, x, y)
+        }
+        fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
+            self.inner.focus_window(window_id, restore)
+        }
+        fn resize_window(&self, window_id: &str, width: u32, height: u32) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            self.inner.resize_window(window_id, width, height)
+        }
+        fn apply_pending_size_correction(&self, _window_id: &str) -> Option<deskpane_protocol::RemoteWindowInfo> {
+            self.correction_calls.fetch_add(1, Ordering::AcqRel);
+            None
+        }
+        fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            self.inner.move_window(window_id, x, y)
+        }
+        fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
+            self.inner.request_quit_window(window_id)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path().to_path_buf()).unwrap();
+    let mut state = HostState::default();
+    for (id, name, tok) in [("mac-a", "Mac A", "tok-a"), ("mac-b", "Mac B", "tok-b")] {
+        state.paired_clients.push(PairedClient {
+            kind: deskpane_protocol::code::Kind::App,
+            client_id: id.into(),
+            client_name: name.into(),
+            auth_token: tok.into(),
+            clipboard_enabled: true,
+            terminal_enabled: true,
+            file_transfer_enabled: true,
+            gamepad_enabled: true,
+            gamepad_revision: 0,
+            paired_at_unix: 1,
+        });
+    }
+    store.save_state(&state).unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let guarded = Arc::new(HandoffGuardedBackend {
+        inner: MockRemoteAppBackend::with_sample_apps(),
+        correction_calls: AtomicUsize::new(0),
+        on_inspect_once: Mutex::new(None),
+    });
+    let mut rt = HostRuntime::new(store, state, desktop, None);
+    rt.remote_app_backend = guarded.clone();
+    let rt = Arc::new(rt);
+
+    let mut s = spawn_session(rt.clone());
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: wid.into(),
+                },
+                stream_id: Some(1),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+    let sid = w.remote_app.unwrap().stream_id;
+
+    // Connect a second client (mac-b, initially read-only) so takeover("mac-b") is authorized.
+    let mut s_b = spawn_session(rt.clone());
+    write_message(
+        &mut s_b,
+        &app_hello(
+            "mac-b",
+            "tok-b",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: wid.into(),
+                },
+                stream_id: Some(2),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv(&mut s_b).await else {
+        panic!("expected Welcome for mac-b");
+    };
+
+    // Issue resize so session A records last_resize_control_gen.
+    write_message(&mut s, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+        stream_id: sid, width: 820, height: 560,
+    }))).await.unwrap();
+    let _ = recv(&mut s).await;
+
+    // Arm a handoff to mac-b on the very next inspect_window() (outside handoff_mu).
+    let rt_handoff = rt.clone();
+    let guarded_handoff = guarded.clone();
+    let (handed_off_tx, handed_off_rx) = tokio::sync::oneshot::channel::<()>();
+    *guarded.on_inspect_once.lock().unwrap() = Some(Box::new(move || {
+        assert!(rt_handoff.remote_apps.takeover("mac-b").is_some());
+        guarded_handoff.correction_calls.store(0, Ordering::Release);
+        let _ = handed_off_tx.send(());
+    }));
+
+    // Wait for poll_tick to hit inspect_window and trigger handoff, then confirm
+    // apply_pending_size_correction was NEVER called for stale session A.
+    tokio::time::timeout(Duration::from_secs(5), handed_off_rx)
+        .await
+        .expect("poll_tick should run inspect_window")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(guarded.correction_calls.load(Ordering::Acquire), 0);
+}

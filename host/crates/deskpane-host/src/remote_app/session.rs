@@ -784,6 +784,7 @@ pub async fn handle_remote_app_session<S>(
     let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
     let mut consecutive_inspection_misses: u32 = 0;
     let mut publish_geometry = false;
+    let mut last_resize_control_gen: u64 = 0;
 
     let size_changed = |prev: &RemoteWindowInfo, next: &RemoteWindowInfo| {
         (prev.width, prev.height, prev.dpi_scale) != (next.width, next.height, next.dpi_scale)
@@ -1071,8 +1072,28 @@ pub async fn handle_remote_app_session<S>(
                     }
                 }
 
+                let mut current_insp_window = insp.info;
+                if !read_only
+                    && client_control_active
+                    && next_lifecycle == RemoteAppLifecycleState::Active
+                    && last_resize_control_gen != 0
+                {
+                    match runtime.remote_apps.with_app_control(
+                        &hello.client_id,
+                        last_resize_control_gen,
+                        || runtime.remote_app_backend.apply_pending_size_correction(&window_id),
+                    ) {
+                        ControlDispatch::Executed(Some(corrected)) => {
+                            current_insp_window = corrected;
+                        }
+                        ControlDispatch::Executed(None) => {}
+                        ControlDispatch::NotController | ControlDispatch::StaleGeneration => {
+                            last_resize_control_gen = 0;
+                        }
+                    }
+                }
                 if next_lifecycle == RemoteAppLifecycleState::Active && next_lifecycle == current_lifecycle {
-                    if let Some(generation) = geometry_changed(&current_window, &insp.info, &resources) {
+                    if let Some(generation) = geometry_changed(&current_window, &current_insp_window, &resources) {
                         video_input_allowed = false;
                         min_video_gen = generation;
                         last_pointer_norm = None;
@@ -1101,11 +1122,11 @@ pub async fn handle_remote_app_session<S>(
                 let changed = std::mem::take(&mut publish_geometry)
                     || next_lifecycle != current_lifecycle
                     || insp.foreground_in_tree != current_focused
-                    || insp.info != current_window
+                    || current_insp_window != current_window
                     || audio_changed;
                 current_lifecycle = next_lifecycle;
                 current_focused = insp.foreground_in_tree;
-                current_window = insp.info;
+                current_window = current_insp_window;
 
                 if changed {
                     outbound.push(WireMessage::v1(MessageBody::RemoteAppState(
@@ -1193,6 +1214,7 @@ pub async fn handle_remote_app_session<S>(
                                         &hello.client_id, frame_gen,
                                         || runtime.remote_app_backend.resize_window(&window_id, resize.width, resize.height),
                                     ) {
+                                        last_resize_control_gen = frame_gen;
                                         if let Some(generation) = geometry_changed(&current_window, &updated, &resources) {
                                             video_input_allowed = false;
                                             min_video_gen = generation;
