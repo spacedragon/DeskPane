@@ -65,6 +65,18 @@ impl ProbeBudgetTracker {
         self.moves.remove(window_id);
     }
 
+    /// Removes the move probe budget only when its sequence is `<= max_seq`,
+    /// preserving any newer move's budget.
+    pub fn remove_move_up_to(&mut self, window_id: &str, max_seq: u64) {
+        if self
+            .moves
+            .get(window_id)
+            .is_some_and(|&(budget_seq, _)| budget_seq <= max_seq)
+        {
+            self.moves.remove(window_id);
+        }
+    }
+
     pub fn remove_resize(&mut self, window_id: &str) {
         self.resizes.remove(window_id);
     }

@@ -430,7 +430,19 @@ impl GeometryState {
         if seq > *cur {
             *cur = seq;
         }
-        self.pending_moves.complete_up_to(window_id, *cur);
+        let completed = *cur;
+        self.pending_moves.complete_up_to(window_id, completed);
+        if self
+            .deferred_moves
+            .get(window_id)
+            .is_some_and(|&(s, ..)| s <= completed)
+        {
+            self.deferred_moves.remove(window_id);
+        }
+        if self.current_move_seq(window_id) <= completed {
+            self.move_submitters.remove(window_id);
+        }
+        self.probe_budgets.remove_move_up_to(window_id, completed);
     }
 
     fn mark_resize_completed(&mut self, window_id: &str, seq: u64) {
@@ -2999,5 +3011,52 @@ mod tests {
         assert!(!g.cancel_resize_if_seq(wid, rs1));
         assert_eq!(g.pending_size_corrections.get(wid).unwrap().request_seq, rs2);
         assert!(!g.pending_size_corrections.get(wid).unwrap().deferred_apply);
+    }
+
+    #[test]
+    fn late_move_completion_clears_matching_deferred_move_without_clearing_newer() {
+        let wid = "win:00001000:4100:1";
+        let mut g = GeometryState::default();
+
+        // 1. Move 1 times out and enters deferred_moves with its probe budget.
+        let mv1 = g.bump_move_seq(wid);
+        g.move_submitters.insert(wid.into(), "stream-a".into());
+        g.probe_budgets.reset_move(wid, mv1);
+        g.pending_moves.record(wid, mv1, (1800, 120));
+        assert!(g.requeue_move_on_failure(wid, mv1, 1800, 120, 2));
+        assert!(g.deferred_moves.contains_key(wid));
+        assert!(!g.pending_moves.is_destination_settled(wid));
+
+        // Original worker finishes late: must clear pending_moves, deferred_moves,
+        // owner, and budget for mv1 so the next poll never replays the old move.
+        g.mark_move_completed(wid, mv1);
+        assert!(g.pending_moves.is_destination_settled(wid));
+        assert!(!g.deferred_moves.contains_key(wid));
+        assert!(!g.move_submitters.contains_key(wid));
+        assert_eq!(g.check_owned_probe_targets(wid, Some("stream-a")), None);
+
+        // 2. A newer deferred move (mv3) and its budget/owner must NOT be cleared
+        //    when an older move (mv2) reports late completion.
+        let mv2 = g.bump_move_seq(wid);
+        let mv3 = g.bump_move_seq(wid);
+        g.move_submitters.insert(wid.into(), "stream-b".into());
+        g.probe_budgets.reset_move(wid, mv3);
+        g.pending_moves.record(wid, mv3, (2200, 260));
+        g.deferred_moves.insert(wid.into(), (mv3, 2200, 260, 2));
+
+        g.mark_move_completed(wid, mv2);
+        assert!(!g.pending_moves.is_destination_settled(wid));
+        assert!(g
+            .deferred_moves
+            .get(wid)
+            .is_some_and(|&(s, x, y, _)| (s, x, y) == (mv3, 2200, 260)));
+        assert_eq!(
+            g.move_submitters.get(wid).map(String::as_str),
+            Some("stream-b")
+        );
+        assert_eq!(
+            g.check_owned_probe_targets(wid, Some("stream-b")),
+            Some((Some(mv3), None))
+        );
     }
 }

@@ -7571,6 +7571,115 @@ async fn failed_first_move_with_poll_tick_recovers_and_unblocks_resize_across_sp
 }
 
 #[test]
+fn late_move_completion_after_timeout_does_not_replay_over_local_move_or_clear_newer_move() {
+    use deskpane_host::remote_app::geometry::{PendingMoveTracker, ProbeBudgetTracker};
+
+    let wid = "win:00001000:4100:1";
+    let mut pending_moves = PendingMoveTracker::default();
+    let mut deferred_move: Option<(u64, i32, i32, u8)>;
+    let mut move_completed_seq = 0u64;
+    let mut current_move_seq = 0u64;
+    let mut move_owner: Option<String>;
+    let mut budgets = ProbeBudgetTracker::default();
+    let mut window_pos;
+
+    let mark_completed = |completed_seq: u64,
+                          move_completed_seq: &mut u64,
+                          current_move_seq: u64,
+                          pending_moves: &mut PendingMoveTracker,
+                          deferred_move: &mut Option<(u64, i32, i32, u8)>,
+                          move_owner: &mut Option<String>,
+                          budgets: &mut ProbeBudgetTracker| {
+        if completed_seq > *move_completed_seq {
+            *move_completed_seq = completed_seq;
+        }
+        let cur = *move_completed_seq;
+        pending_moves.complete_up_to(wid, cur);
+        if deferred_move.is_some_and(|(s, ..)| s <= cur) {
+            *deferred_move = None;
+        }
+        if current_move_seq <= cur {
+            *move_owner = None;
+        }
+        budgets.remove_move_up_to(wid, cur);
+    };
+
+    // 1. First move times out into deferred_move while worker is still running.
+    current_move_seq += 1;
+    let mv1 = current_move_seq;
+    move_owner = Some("stream-a".into());
+    budgets.reset_move(wid, mv1);
+    pending_moves.record(wid, mv1, (1800, 120));
+    deferred_move = Some((mv1, 1800, 120, 2));
+
+    // Late worker completes mv1 and moves the window to (1800, 120).
+    window_pos = (1800, 120);
+    assert_eq!(window_pos, (1800, 120));
+    mark_completed(
+        mv1,
+        &mut move_completed_seq,
+        current_move_seq,
+        &mut pending_moves,
+        &mut deferred_move,
+        &mut move_owner,
+        &mut budgets,
+    );
+
+    // User locally drags window to C = (500, 400).
+    window_pos = (500, 400);
+
+    // Subsequent poll finds nothing pending and leaves window at C.
+    if let Some((_s, x, y, _)) = deferred_move.take() {
+        window_pos = (x, y);
+    }
+    assert_eq!(window_pos, (500, 400));
+    assert!(deferred_move.is_none());
+    assert!(pending_moves.is_destination_settled(wid));
+    assert!(move_owner.is_none());
+
+    // 2. Older completion must NOT clear a newer deferred move or its budget/owner.
+    current_move_seq += 1;
+    let mv2 = current_move_seq;
+    current_move_seq += 1;
+    let mv3 = current_move_seq;
+    move_owner = Some("stream-b".into());
+    budgets.reset_move(wid, mv3);
+    pending_moves.record(wid, mv3, (2200, 260));
+    deferred_move = Some((mv3, 2200, 260, 2));
+
+    mark_completed(
+        mv2,
+        &mut move_completed_seq,
+        current_move_seq,
+        &mut pending_moves,
+        &mut deferred_move,
+        &mut move_owner,
+        &mut budgets,
+    );
+    assert_eq!(deferred_move, Some((mv3, 2200, 260, 2)));
+    assert_eq!(move_owner.as_deref(), Some("stream-b"));
+    assert!(!pending_moves.is_destination_settled(wid));
+    assert!(budgets.has_move_budget(wid, mv3));
+
+    // Consume mv3 on recovery poll -> window moves to (2200, 260).
+    if let Some((s, x, y, _)) = deferred_move.take() {
+        window_pos = (x, y);
+        mark_completed(
+            s,
+            &mut move_completed_seq,
+            current_move_seq,
+            &mut pending_moves,
+            &mut deferred_move,
+            &mut move_owner,
+            &mut budgets,
+        );
+    }
+    assert_eq!(window_pos, (2200, 260));
+    assert!(pending_moves.is_destination_settled(wid));
+    assert!(move_owner.is_none());
+}
+
+#[test]
 fn deferred_resize_preserves_original_size_across_display_limits_and_retry_exhaustion_cancels_job() {
     use deskpane_host::remote_app::geometry::{
         compute_compensated_resize_rect, BoundsRect, PendingSizeCorrection,
