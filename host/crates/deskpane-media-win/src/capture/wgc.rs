@@ -77,7 +77,8 @@ fn popup_cursor_origin(
 }
 
 #[cfg(any(windows, test))]
-const CURSOR_REFRESH_FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const CURSOR_REFRESH_FIRST_FRAME_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2);
 
 /// Classifies a WinRT `TryGetNextFrame` `HRESULT`.
 ///
@@ -86,30 +87,34 @@ const CURSOR_REFRESH_FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Durat
 /// Any failing `HRESULT` (`< 0`, such as `RO_E_CLOSED` or
 /// `DXGI_ERROR_DEVICE_REMOVED`) is a real capture error, not an idle tick.
 #[cfg(any(windows, test))]
-fn try_get_next_frame_is_empty(hresult: i32) -> bool {
+pub(crate) fn try_get_next_frame_is_empty(hresult: i32) -> bool {
     hresult >= 0
 }
 
 /// Bounds how long a replacement WGC pool started for a cursor-mode switch
-/// may remain empty before capture is rebuilt from scratch. Cleared on the
-/// first frame so normal static windows can stay idle indefinitely.
+/// or recovery reopen may remain empty before capture is rebuilt from scratch.
+/// Cleared on the first frame so normal static windows can stay idle indefinitely.
 #[cfg(any(windows, test))]
 #[derive(Default)]
-struct CursorRefreshWatch {
+pub(crate) struct CursorRefreshWatch {
     deadline: Option<std::time::Instant>,
 }
 
 #[cfg(any(windows, test))]
 impl CursorRefreshWatch {
-    fn arm(&mut self, now: std::time::Instant) {
+    pub(crate) fn arm(&mut self, now: std::time::Instant) {
         self.deadline = Some(now + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT);
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.deadline = None;
     }
 
-    fn timed_out(&self, now: std::time::Instant) -> bool {
+    pub(crate) fn is_armed(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    pub(crate) fn timed_out(&self, now: std::time::Instant) -> bool {
         self.deadline.is_some_and(|limit| now >= limit)
     }
 }
@@ -488,6 +493,14 @@ mod win_impl {
             Some(mode)
         }
 
+        pub fn arm_first_frame_deadline(&mut self) {
+            self.cursor_refresh.arm(Instant::now());
+        }
+
+        pub fn awaiting_first_frame(&self) -> bool {
+            self.cursor_refresh.is_armed()
+        }
+
         fn release_parent(&mut self) {
             if let Some(frame) = self.parent.take() {
                 let _ = frame.Close();
@@ -622,7 +635,6 @@ mod win_impl {
                 }
                 match self.frame_pool.TryGetNextFrame() {
                     Ok(frame) => {
-                        self.cursor_refresh.clear();
                         self.release_parent();
                         break Some(frame);
                     }
@@ -772,6 +784,7 @@ mod win_impl {
                 }
             }
 
+            self.cursor_refresh.clear();
             self.last_composite_rect = layout.composite_rect;
             self.had_popups = !layout.popups.is_empty();
             if self.include_popups {
@@ -1393,21 +1406,25 @@ mod tests {
         let mut watch = CursorRefreshWatch::default();
         let t0 = Instant::now();
         // Normal static windows never time out before a pool swap.
+        assert!(!watch.is_armed());
         assert!(!watch.timed_out(t0 + Duration::from_secs(60)));
 
         // Swapping pools for a cursor change bounds how long the pool can stay empty.
         watch.arm(t0);
+        assert!(watch.is_armed());
         assert!(!watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT - Duration::from_millis(1)));
         assert!(watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
 
         // A rapid mode reversal resets the deadline for the new replacement pool.
         let t1 = t0 + Duration::from_secs(1);
         watch.arm(t1);
+        assert!(watch.is_armed());
         assert!(!watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
         assert!(watch.timed_out(t1 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
 
         // Once the replacement pool delivers its first frame, static idle resumes safely.
         watch.clear();
+        assert!(!watch.is_armed());
         assert!(!watch.timed_out(t1 + Duration::from_secs(60)));
     }
 }

@@ -1470,6 +1470,92 @@ fn drain_window_idle_step<C: ?Sized, S, F, E>(
     drain_ready(ctx)
 }
 
+#[cfg(any(windows, test))]
+const WINDOW_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(180);
+#[cfg(any(windows, test))]
+const WINDOW_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Sleeps up to `delay`, waking promptly when `stop` is set.
+/// Returns `true` if the full delay elapsed, `false` if cancelled by `stop`.
+#[cfg(any(windows, test))]
+fn sleep_cancellable(delay: std::time::Duration, stop: &AtomicBool) -> bool {
+    const SLICE: std::time::Duration = std::time::Duration::from_millis(10);
+    let deadline = std::time::Instant::now() + delay;
+    while !stop.load(Ordering::Acquire) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(SLICE));
+    }
+    false
+}
+
+/// Tracks single-window capture recovery across reopens until a usable frame
+/// is produced: applies capped exponential backoff, suppresses duplicate
+/// `WindowUnavailable` notices, and keeps the first-frame timeout armed on
+/// subsequent reopens after an empty-pool or refresh failure.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WindowRecovery {
+    consecutive_failures: u32,
+    last_unavailable_reason: Option<String>,
+    needs_first_frame_deadline: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WindowRecovery {
+    fn record_failure(
+        &mut self,
+        reason: &str,
+        require_first_frame: bool,
+    ) -> (Option<String>, std::time::Duration) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.needs_first_frame_deadline |= require_first_frame;
+        let shift = self.consecutive_failures.saturating_sub(1).min(4);
+        let delay = WINDOW_RETRY_BASE
+            .saturating_mul(1u32 << shift)
+            .min(WINDOW_RETRY_MAX);
+        let notify = if self.last_unavailable_reason.as_deref() != Some(reason) {
+            self.last_unavailable_reason = Some(reason.to_owned());
+            Some(reason.to_owned())
+        } else {
+            None
+        };
+        (notify, delay)
+    }
+
+    fn on_failure<F>(
+        &mut self,
+        stream_id: u16,
+        reason: &str,
+        require_first_frame: bool,
+        stop: &AtomicBool,
+        on_event: &mut F,
+    ) -> bool
+    where
+        F: FnMut(StreamPipelineEvent) -> bool,
+    {
+        let (notify, delay) = self.record_failure(reason, require_first_frame);
+        if let Some(reason) = notify {
+            if !on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason }) {
+                return false;
+            }
+        }
+        sleep_cancellable(delay, stop)
+    }
+
+    fn note_usable_frame(&mut self) {
+        self.consecutive_failures = 0;
+        self.last_unavailable_reason = None;
+        self.needs_first_frame_deadline = false;
+    }
+
+    fn arm_first_frame_on_open(&self) -> bool {
+        self.needs_first_frame_deadline
+    }
+}
+
 /// Wire reason for a single-window capture failure. Only genuinely distinct,
 /// client-visible states get their own reason; every other failure keeps the
 /// generic capture-failed reason, but callers must log the raw error first
@@ -1572,7 +1658,7 @@ fn run_windows_window_pipeline<F>(
     let stream_id = config.stream_id;
     let fps = config.max_fps.clamp(15, 120);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
-    let mut last_unavailable_reason: Option<String> = None;
+    let mut recovery = WindowRecovery::default();
     let mut requested = config.cursor_mode;
     let mut cursor_mode = requested;
 
@@ -1591,8 +1677,10 @@ fn run_windows_window_pipeline<F>(
         let mut backend = match open_window_capture(&mut cursor_mode, |mode| {
             WgcCaptureBackend::new(stream_id, hwnd, pid, include_popups, mode)
         }) {
-            Ok(b) => {
-                last_unavailable_reason = None;
+            Ok(mut b) => {
+                if recovery.arm_first_frame_on_open() {
+                    b.arm_first_frame_deadline();
+                }
                 b
             }
             Err(CaptureError::WindowClosed(_)) => {
@@ -1604,14 +1692,10 @@ fn run_windows_window_pipeline<F>(
             }
             Err(err) => {
                 log_window_pipeline_error(stream_id, hwnd, pid, "backend_create", &err);
-                let reason = window_unavailable_reason(&err).to_string();
-                if last_unavailable_reason.as_deref() != Some(reason.as_str()) {
-                    last_unavailable_reason = Some(reason.clone());
-                    if !on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason }) {
-                        break;
-                    }
+                let reason = window_unavailable_reason(&err);
+                if !recovery.on_failure(stream_id, reason, false, &stop, on_event) {
+                    break;
                 }
-                std::thread::sleep(Duration::from_millis(180));
                 continue;
             }
         };
@@ -1664,13 +1748,15 @@ fn run_windows_window_pipeline<F>(
             Err(err) => {
                 // `open_encode` already logged the precise stage and raw error.
                 let _ = &err;
-                if !on_event(StreamPipelineEvent::WindowUnavailable {
+                if !recovery.on_failure(
                     stream_id,
-                    reason: "deskpane:app_capture_failed".into(),
-                }) {
+                    "deskpane:app_capture_failed",
+                    backend.awaiting_first_frame(),
+                    &stop,
+                    on_event,
+                ) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
         };
@@ -1682,6 +1768,7 @@ fn run_windows_window_pipeline<F>(
             break;
         }
         let mut started = false;
+        let mut captured_frame = false;
         let mut last_rect = None;
         let mut next_due = Instant::now();
         let mut capture_clock = MonotonicCaptureClock::default();
@@ -1702,8 +1789,20 @@ fn run_windows_window_pipeline<F>(
                     // Retry the requested mode through open_window_capture,
                     // which also handles unsupported cursor suppression.
                     cursor_mode = desired;
+                    if !recovery.on_failure(
+                        stream_id,
+                        "deskpane:app_capture_failed",
+                        true,
+                        &stop,
+                        on_event,
+                    ) {
+                        closed = true;
+                    }
                     break;
                 };
+                if effective != cursor_mode {
+                    captured_frame = false;
+                }
                 cursor_mode = effective;
             }
             let frame = match backend.acquire_frame(16) {
@@ -1727,6 +1826,9 @@ fn run_windows_window_pipeline<F>(
                     );
                     match pending {
                         Ok(frames) => {
+                            if captured_frame && !backend.awaiting_first_frame() && !frames.is_empty() {
+                                recovery.note_usable_frame();
+                            }
                             for encoded in frames {
                                 let mode = window_cursor.output(encoded.capture_ts_us);
                                 if !on_event(StreamPipelineEvent::CursorFrame(encoded, generation.clone(), mode)) {
@@ -1740,10 +1842,15 @@ fn run_windows_window_pipeline<F>(
                         }
                         Err(err) => {
                             log_window_pipeline_error(stream_id, hwnd, pid, "idle_drain", &err);
-                            let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                            if !recovery.on_failure(
                                 stream_id,
-                                reason: "deskpane:app_capture_failed".into(),
-                            });
+                                "deskpane:app_capture_failed",
+                                backend.awaiting_first_frame(),
+                                &stop,
+                                on_event,
+                            ) {
+                                closed = true;
+                            }
                             break;
                         }
                     }
@@ -1759,9 +1866,16 @@ fn run_windows_window_pipeline<F>(
                 }
                 Err(err) => {
                     log_window_pipeline_error(stream_id, hwnd, pid, "acquire_frame", &err);
-                    let reason = window_unavailable_reason(&err).to_string();
-                    last_unavailable_reason = Some(reason.clone());
-                    let _ = on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason });
+                    let reason = window_unavailable_reason(&err);
+                    if !recovery.on_failure(
+                        stream_id,
+                        reason,
+                        backend.awaiting_first_frame(),
+                        &stop,
+                        on_event,
+                    ) {
+                        closed = true;
+                    }
                     break;
                 }
             };
@@ -1795,10 +1909,15 @@ fn run_windows_window_pipeline<F>(
                     Err(err) => {
                         // `open_encode` already logged the precise stage and raw error.
                         let _ = &err;
-                        let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                        if !recovery.on_failure(
                             stream_id,
-                            reason: "deskpane:app_capture_failed".into(),
-                        });
+                            "deskpane:app_capture_failed",
+                            backend.awaiting_first_frame(),
+                            &stop,
+                            on_event,
+                        ) {
+                            closed = true;
+                        }
                         break;
                     }
                 }
@@ -1829,10 +1948,15 @@ fn run_windows_window_pipeline<F>(
                 Ok(tex) => tex,
                 Err(err) => {
                     log_window_pipeline_error(stream_id, hwnd, pid, "nv12_convert", &err);
-                    let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                    if !recovery.on_failure(
                         stream_id,
-                        reason: "deskpane:app_capture_failed".into(),
-                    });
+                        "deskpane:app_capture_failed",
+                        backend.awaiting_first_frame(),
+                        &stop,
+                        on_event,
+                    ) {
+                        closed = true;
+                    }
                     break;
                 }
             };
@@ -1841,6 +1965,10 @@ fn run_windows_window_pipeline<F>(
             window_cursor.captured(frame_ts_us, cursor_mode);
             match encoder.encode_nv12(&nv12, frame_ts_us, need_idr) {
                 Ok(frames) => {
+                    captured_frame = true;
+                    if !frames.is_empty() {
+                        recovery.note_usable_frame();
+                    }
                     for encoded in frames {
                         let mode = window_cursor.output(encoded.capture_ts_us);
                         if !on_event(StreamPipelineEvent::CursorFrame(encoded, generation.clone(), mode)) {
@@ -1854,10 +1982,15 @@ fn run_windows_window_pipeline<F>(
                 }
                 Err(err) => {
                     log_window_pipeline_error(stream_id, hwnd, pid, "encode", &err);
-                    let _ = on_event(StreamPipelineEvent::WindowUnavailable {
+                    if !recovery.on_failure(
                         stream_id,
-                        reason: "deskpane:app_capture_failed".into(),
-                    });
+                        "deskpane:app_capture_failed",
+                        backend.awaiting_first_frame(),
+                        &stop,
+                        on_event,
+                    ) {
+                        closed = true;
+                    }
                     break;
                 }
             }
@@ -2103,6 +2236,187 @@ fn window_cursor_suppression_rejection_reopens_once_and_keeps_the_fallback() {
         Err(CaptureError::WindowClosed("closed".into()))
     }).is_err());
     assert_eq!(mode, LocalSynced);
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_window_read_failures_back_off_deduplicate_cancel_and_reset_on_recovery() {
+    use crate::capture::{wgc::try_get_next_frame_is_empty, CaptureError};
+    use std::time::{Duration, Instant};
+
+    const RO_E_CLOSED: i32 = 0x8000_0013_u32 as i32;
+    assert!(!try_get_next_frame_is_empty(RO_E_CLOSED));
+
+    let mut recovery = WindowRecovery::default();
+    let mut notices = Vec::new();
+    let mut delays = Vec::new();
+    let mut mode = StreamCursorMode::LocalSynced;
+
+    // Repeated successful reopens whose first frame read fails with RO_E_CLOSED:
+    // failure count survives successful opens, backoff grows to the 2s cap, and
+    // duplicate WindowUnavailable notifications are suppressed until recovery.
+    for _ in 0..6 {
+        open_window_capture(&mut mode, |_| Ok(())).unwrap();
+        let err = CaptureError::Backend(format!("WGC TryGetNextFrame: {RO_E_CLOSED:#x}"));
+        let reason = window_unavailable_reason(&err);
+        let (notify, delay) = recovery.record_failure(reason, false);
+        if let Some(msg) = notify {
+            notices.push(msg);
+        }
+        delays.push(delay);
+    }
+    assert_eq!(notices, ["deskpane:app_capture_failed"]);
+    assert_eq!(
+        delays,
+        [
+            Duration::from_millis(180),
+            Duration::from_millis(360),
+            Duration::from_millis(720),
+            Duration::from_millis(1440),
+            WINDOW_RETRY_MAX,
+            WINDOW_RETRY_MAX,
+        ]
+    );
+
+    // Backoff sleep must cancel promptly when stop is requested.
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = stop.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        cancel.store(true, Ordering::Release);
+    });
+    let started = Instant::now();
+    let mut events = Vec::new();
+    let keep_going = recovery.on_failure(
+        7,
+        "deskpane:app_capture_failed",
+        false,
+        &stop,
+        &mut |ev| {
+            events.push(ev);
+            true
+        },
+    );
+    stopper.join().unwrap();
+    assert!(!keep_going);
+    assert!(events.is_empty(), "duplicate notice must stay suppressed");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "backoff sleep must cancel promptly on stop"
+    );
+
+    // Only a usable frame resets backoff and notification deduplication.
+    recovery.note_usable_frame();
+    assert!(!recovery.arm_first_frame_on_open());
+    let (notify, delay) = recovery.record_failure("deskpane:app_capture_failed", false);
+    assert_eq!(notify.as_deref(), Some("deskpane:app_capture_failed"));
+    assert_eq!(delay, WINDOW_RETRY_BASE);
+
+    // A WindowClosed error terminates recovery immediately without WindowUnavailable.
+    let closed = open_window_capture::<()>(&mut mode, |_| {
+        Err(CaptureError::WindowClosed("closed".into()))
+    });
+    assert!(matches!(closed, Err(CaptureError::WindowClosed(_))));
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_refresh_timeout_rearms_first_frame_deadline_across_empty_reopens_until_valid_frame() {
+    use crate::capture::wgc::{
+        try_get_next_frame_is_empty, CursorRefreshWatch, CURSOR_REFRESH_FIRST_FRAME_TIMEOUT,
+    };
+    use std::time::{Duration, Instant};
+    use StreamCursorMode::{LocalSynced, RemoteOnly};
+
+    assert!(try_get_next_frame_is_empty(0)); // S_OK / Error::empty()
+
+    let mut recovery = WindowRecovery::default();
+    let mut watch = CursorRefreshWatch::default();
+    let mut cursor = WindowCursor::new(LocalSynced);
+    let mut mode = LocalSynced;
+    let t0 = Instant::now();
+
+    // Initial healthy frame in LocalSynced.
+    cursor.captured(1, mode);
+    recovery.note_usable_frame();
+    assert!(!watch.is_armed() && !recovery.arm_first_frame_on_open());
+
+    // Switch cursor mode to RemoteOnly: pool swaps, deadline arms, and any
+    // idle IDR before the first replacement frame keeps the previous tag.
+    mode = RemoteOnly;
+    watch.arm(t0);
+    assert_eq!(mode, RemoteOnly);
+    let force_idr = Arc::new(AtomicBool::new(true));
+    let idr_ts = drain_window_idle_step(
+        &mut cursor,
+        &force_idr,
+        Some(&()),
+        |cur, _| {
+            cur.submit_surface(2);
+            Ok::<_, ()>(vec![2u64])
+        },
+        |_| Ok(Vec::new()),
+    )
+    .unwrap();
+    assert_eq!(idr_ts, [2]);
+    assert_eq!(cursor.output(2), Some(LocalSynced));
+    assert!(!force_idr.load(Ordering::Acquire));
+
+    // Rapid reversal before the first frame resets the deadline for the latest mode.
+    let t_rev = t0 + Duration::from_secs(1);
+    mode = LocalSynced;
+    watch.arm(t_rev);
+    assert_eq!(mode, LocalSynced);
+    assert!(!watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
+    mode = RemoteOnly;
+    let t_sw = t_rev + Duration::from_millis(500);
+    watch.arm(t_sw);
+
+    // Empty pool #1 times out at its deadline -> arms recovery first-frame tracking.
+    let t_to1 = t_sw + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT;
+    assert!(watch.timed_out(t_to1));
+    let (notify1, delay1) = recovery.record_failure("deskpane:app_capture_failed", watch.is_armed());
+    assert_eq!(notify1.as_deref(), Some("deskpane:app_capture_failed"));
+    assert_eq!(delay1, WINDOW_RETRY_BASE);
+    assert!(recovery.arm_first_frame_on_open());
+
+    // Reopen #1 with UNCHANGED mode (RemoteOnly): must receive a fresh deadline
+    // even though set_cursor_mode is not called again.
+    open_window_capture(&mut mode, |_| Ok(())).unwrap();
+    assert_eq!(mode, RemoteOnly);
+    let mut watch = CursorRefreshWatch::default();
+    let t_open1 = t_to1 + delay1;
+    if recovery.arm_first_frame_on_open() {
+        watch.arm(t_open1);
+    }
+    assert!(watch.is_armed());
+    assert!(!watch.timed_out(t_open1 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT - Duration::from_millis(1)));
+
+    // Empty pool #2 also stays empty past its fresh deadline -> times out again
+    // instead of hanging blank forever, suppresses duplicate notice, backs off.
+    let t_to2 = t_open1 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT;
+    assert!(watch.timed_out(t_to2));
+    let (notify2, delay2) = recovery.record_failure("deskpane:app_capture_failed", watch.is_armed());
+    assert_eq!(notify2, None);
+    assert_eq!(delay2, WINDOW_RETRY_BASE * 2);
+    assert!(recovery.arm_first_frame_on_open());
+
+    // Reopen #2 receives a fresh deadline and finally produces a valid RemoteOnly frame.
+    open_window_capture(&mut mode, |_| Ok(())).unwrap();
+    let mut watch = CursorRefreshWatch::default();
+    let t_open2 = t_to2 + delay2;
+    if recovery.arm_first_frame_on_open() {
+        watch.arm(t_open2);
+    }
+    assert!(watch.is_armed());
+    watch.clear();
+    cursor.captured(3, mode);
+    assert_eq!(cursor.output(3), Some(RemoteOnly));
+    recovery.note_usable_frame();
+    assert!(!watch.is_armed() && !recovery.arm_first_frame_on_open());
+
+    // Subsequent long static idle never triggers a false timeout or rebuild.
+    assert!(!watch.timed_out(t_open2 + Duration::from_secs(300)));
 }
 
 #[cfg(test)]
