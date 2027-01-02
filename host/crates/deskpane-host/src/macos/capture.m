@@ -824,6 +824,17 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
         if (startError == nil) {
             dispatch_async(strong->queue, ^{
                 strong->started = YES;
+                // The initial configuration was built from desiredFps,
+                // which may have changed while starting. Confirm that
+                // actual rate, once, so the reported value matches the
+                // stream that was actually created.
+                if (strong->desiredFps != 0 && strong->desiredFps != strong->confirmedFps) {
+                    strong->confirmedFps = strong->desiredFps;
+                    atomic_store(&strong->fps, strong->desiredFps);
+                    char text[16];
+                    snprintf(text, sizeof(text), "%u", strong->desiredFps);
+                    [strong emit:kDpFpsConfirmed message:text generation:0];
+                }
                 // Announce for the registration current now, not the one
                 // captured when the stream was built: audio can register
                 // while capture is starting, and its configuration may

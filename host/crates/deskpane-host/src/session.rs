@@ -2352,6 +2352,10 @@ async fn handle_control_session<S>(
         gamepad: Option<crate::gamepad::Claim>,
         active_video: Option<ActiveVideoStream>,
         active_audio: Option<ActiveAudioStream>,
+        /// Most recent audio start instance whose terminal status was
+        /// handled, so a replayed or delayed terminal status from it
+        /// is not forwarded or acted on twice.
+        last_audio_instance: u64,
     }
     impl SessionSlotGuard {
         fn begin_cleanup(&self) {
@@ -2470,6 +2474,7 @@ async fn handle_control_session<S>(
         gamepad: None,
         active_video: None,
         active_audio: None,
+        last_audio_instance: 0,
     };
 
     let providers = (
@@ -4327,9 +4332,11 @@ async fn handle_control_session<S>(
                 // Generations are bound at start, so only this start's
                 // own statuses may act on the active stream. Delayed
                 // statuses from a previous start on the same stream ID
-                // are neither forwarded nor able to tear it down.
+                // are neither forwarded nor able to tear it down; a
+                // replay of the last handled instance is filtered too.
                 let current = slot_guard.active_audio.as_ref()
                     .is_some_and(|a| a.stream_id == status.stream_id && a.generation == status.generation);
+                let replayed = status.generation != 0 && status.generation == slot_guard.last_audio_instance;
                 if current && status.state == AudioStreamState::Error {
                     if let Some(active) = slot_guard.active_audio.take() {
                         active.stop();
@@ -4337,8 +4344,12 @@ async fn handle_control_session<S>(
                     if let Some(video) = &slot_guard.active_video {
                         video.set_pcm(false);
                     }
+                    slot_guard.last_audio_instance = status.generation;
                 }
-                if current || slot_guard.active_audio.is_none() && status.state == AudioStreamState::Error {
+                let forward = current
+                    || (slot_guard.active_audio.is_none() && !replayed && status.state == AudioStreamState::Error)
+                    || (status.state == AudioStreamState::Stopped && replayed);
+                if forward {
                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(status)));
                 }
             }
