@@ -294,8 +294,13 @@ impl FrameDemand {
         self.presented.set(false);
     }
 
-    fn should_pause_after_frame(&self) -> bool {
-        !self.presented.get() && !self.woken.get()
+    fn end_frame(&self) -> bool {
+        let pause = !self.presented.get() && !self.woken.get();
+        if pause {
+            // Time spent idle is not a gap between active refreshes.
+            self.reset_video_cadence();
+        }
+        pause
     }
 }
 
@@ -513,6 +518,8 @@ impl DisplayLinkFrames {
     /// Replaces the `CADisplayLink` with a new one from `create`, keeping the
     /// frame demand and paused state.
     pub fn rebuild(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
+        // A new link starts a new timeline even at the same refresh rate.
+        self.source.demand.reset_video_cadence();
         self.link.borrow_mut().recreate(create);
     }
 
@@ -556,7 +563,7 @@ impl DisplayLinkFrames {
     /// Ends a tick, pausing the link if GPUI neither presented nor asked for
     /// another frame while it ran. Returns whether it paused.
     pub fn end_frame(&self) -> bool {
-        let pause = self.source.demand.should_pause_after_frame();
+        let pause = self.source.demand.end_frame();
         if pause {
             self.link.borrow().set_paused(true);
         }
@@ -767,40 +774,67 @@ mod tests {
     }
 
     #[test]
+    fn video_cadence_starts_fresh_after_idle_or_a_same_rate_rebuild() {
+        for idle in [true, false] {
+            for (gap, missed) in [(1.0 / 120.0, false), (2.0 / 120.0, true)] {
+                let demand = FrameDemand::default();
+                demand.set_unsynced_video(true);
+                demand.video_tick(1.0, 120.0);
+                demand.video_tick(1.017, 120.0);
+                demand.presented.set(true);
+                assert!(!demand.end_frame());
+                assert!(demand.missed_refresh.get());
+                demand.begin_frame();
+                if idle {
+                    assert!(demand.end_frame());
+                } else {
+                    demand.reset_video_cadence();
+                }
+                assert!(!demand.missed_refresh.get());
+                assert!(demand.is_unsynced_video());
+                demand.video_tick(3.0, 120.0);
+                assert!(!demand.missed_refresh.get());
+                demand.video_tick(3.0 + gap, 120.0);
+                assert_eq!(demand.missed_refresh.get(), missed);
+            }
+        }
+    }
+
+    #[test]
     fn frames_pause_only_when_gpui_neither_presents_nor_asks_again() {
         let demand = FrameDemand::default();
 
         demand.begin_frame();
         demand.presented.set(true);
         assert!(
-            !demand.should_pause_after_frame(),
+            !demand.end_frame(),
             "a frame that presented keeps the link running"
         );
 
         demand.begin_frame();
         demand.wake();
         assert!(
-            !demand.should_pause_after_frame(),
+            !demand.end_frame(),
             "a wake during the tick, like a throttled frame's retry, keeps it running"
         );
 
         demand.wake();
         demand.begin_frame();
         assert!(
-            demand.should_pause_after_frame(),
+            demand.end_frame(),
             "a wake before the tick was served by it"
         );
 
         demand.presented.set(true);
         demand.begin_frame();
         assert!(
-            demand.should_pause_after_frame(),
+            demand.end_frame(),
             "a present before the tick, like an input-driven frame, was not this tick's"
         );
 
         demand.begin_frame();
         assert!(
-            demand.should_pause_after_frame(),
+            demand.end_frame(),
             "an idle tick pauses the link"
         );
     }
