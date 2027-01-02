@@ -39,6 +39,9 @@ export class Picture {
   refreshPending = false;
   #repairKey = null;
   #inside = new Map();
+  #waitForHealth = false;
+  #healthEpoch = null;
+  #pending = null;
   #count = 0;
   #errors = [];
 
@@ -60,6 +63,17 @@ export class Picture {
 
   get waiting() {
     return this.#waiting;
+  }
+
+  // Control started before a replacement picture could be confirmed. Both
+  // the held output and callbacks still in the decoder predate this turn.
+  discardUnconfirmed() {
+    if (!this.#waitForHealth || (!this.#pending && !this.backlog)) return false;
+    this.#pending?.picture.close();
+    this.#pending = null;
+    // Keep the decoder references for a new delta, but ignore old output.
+    this.#inside.clear();
+    return true;
   }
 
   // Video and health can arrive in either order. An older key must
@@ -125,6 +139,28 @@ export class Picture {
     for (const timestamp of this.#inside.keys()) {
       if (timestamp <= picture.timestamp) this.#inside.delete(timestamp);
     }
+    // A replacement key may beat the ordered stop reply and health. Keep
+    // decoding deltas, but hold only the newest output off the canvas.
+    if (this.#waitForHealth && frame.epoch !== this.#healthEpoch) {
+      this.#pending?.picture.close();
+      this.#pending = { frame, picture };
+      return;
+    }
+    this.#present(frame, picture);
+  }
+
+  confirmHealth(epoch) {
+    this.#healthEpoch = epoch;
+    if (!this.#pending || this.#pending.frame.epoch !== epoch) return;
+    const { frame, picture } = this.#pending;
+    this.#pending = null;
+    this.#present(frame, picture);
+  }
+
+  #present(frame, picture) {
+    this.#pending?.picture.close();
+    this.#pending = null;
+    this.#waitForHealth = false;
     const { displayWidth: width, displayHeight: height } = picture;
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
@@ -181,6 +217,8 @@ export class Picture {
   }
 
   #drop() {
+    this.#pending?.picture.close();
+    this.#pending = null;
     if (this.#decoder && this.#decoder.state !== 'closed') this.#decoder.close();
     this.#decoder = null;
     this.#config = '';
@@ -188,8 +226,10 @@ export class Picture {
   }
 
   /** Stops decoding. The last picture stays unless `clear` is set. */
-  stop({ clear = false } = {}) {
+  stop({ clear = false, waitForHealth = false } = {}) {
     this.#drop();
+    this.#waitForHealth = waitForHealth;
+    this.#healthEpoch = null;
     this.#waiting = true;
     this.#asked = 0;
     this.refreshPending = false;

@@ -126,7 +126,7 @@ function watching(t) {
   picture.drawTrack = () => true;
   picture.accept = (frame) => desktop.shown(frame);
   const desktop = new Desktop({
-    welcome: { displays: [{ id: 'a' }], control_enabled: true, capabilities: { video_stream: true, webrtc_lan: true } },
+    welcome: { displays: [{ id: 'a' }], control_enabled: true, capabilities: { video_stream: true, video_visibility: true, webrtc_lan: true } },
     listen: (sink) => { host = sink; }, send: (type, payload) => sent.push({ type, payload }), close() {},
   }, { picture, input, control: false, codecs: ['h264'], on: { change() {}, ended() {} } });
   t.after(() => desktop.stop());
@@ -179,6 +179,19 @@ test('a late direct picture from the previous Host epoch cannot cancel a refresh
   p.tag(30, 3, 42);
   p.draw(30);
   assert.ok(input.active);
+});
+
+test('a repeated direct stream error cannot tear down the new relay request', (t) => {
+  const { desktop, host, sent } = watching(t);
+  const status = (state) => host.message({ type: 'video_stream_status', payload: { stream_id: 0, state } });
+  status('error');
+  assert.equal(desktop.fallback, 'codec');
+  status('error');
+  assert.equal(sent.filter((m) => m.type === 'rtc_stop').length, 1);
+  assert.ok(!sent.some((m) => m.type === 'stop_stream'));
+  status('starting');
+  status('error');
+  assert.equal(sent.filter((m) => m.type === 'stop_stream').length, 1);
 });
 
 test('a still direct picture requests a refresh and keeps the same peer', (t) => {

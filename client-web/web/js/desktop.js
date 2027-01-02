@@ -5,6 +5,12 @@ import { LanPath } from './rtc.js';
 
 /** The first sound stream. Each further one counts down. */
 const AUDIO_STREAM = 65535;
+// Running or a single good frame between errors must not refill this budget.
+const VIDEO_RETRY_MS = [500, 2000];
+const VIDEO_RESTART_MS = 10_000;
+// A delivered key can hold the Host's repair slot for one second.
+// Allow one more health interval before asking for a replacement.
+const TURN_REFRESH_MS = 1250;
 
 export class Desktop {
   #link;
@@ -25,9 +31,18 @@ export class Desktop {
   #wanted;
   #turn = 0;
   #resumedAt = 0;
+  #refreshTurn = false;
   #visible = true;
   #stopsPending = 0;
+  #missedLegacyFrame = false;
+  #layoutRevision = 0;
   #streaming = null;
+  #replacing = false;
+  #retries = 0;
+  #retryAt = null;
+  #recovering = false;
+  #restartDeadline = null;
+  #retired = null;
   #listening;
   #audioStream = AUDIO_STREAM + 1;
   #ended = false;
@@ -58,6 +73,7 @@ export class Desktop {
     this.capabilities = welcome.capabilities;
     /** What the Host last said about its picture and sound. */
     this.video = null;
+    this.videoInterrupted = false;
     this.audio = null;
     this.undecodable = false;
     this.#heard = now();
@@ -68,9 +84,9 @@ export class Desktop {
     this.#link.listen({
       message: (message) => this.#receive(message),
       video: (frame) => this.#frame(frame),
-      gap: (epoch) => this.#streaming && this.#picture.lost(epoch, 'frame_lost'),
+      gap: (epoch) => !this.#ended && this.#streaming && !this.#retired?.has(epoch) && this.#picture.lost(epoch, 'frame_lost'),
       // Packets of a stream that was stopped can still be on their way.
-      audio: (stream, seq, data) => stream === this.#audioStream && this.#sound?.accept(seq, data),
+      audio: (stream, seq, data) => !this.#ended && stream === this.#audioStream && this.#sound?.accept(seq, data),
       closed: (reason) => {
         if (reason === 'revoked') this.#error = { code: 'unauthorized', message: 'deskpane:revoked' };
         if (reason === 'taken_over') this.#error = { code: 'session_busy', message: 'taken_over' };
@@ -142,6 +158,7 @@ export class Desktop {
       // must not re-enable input after a pause.
       this.#turn++;
       this.#resumedAt = this.#now();
+      if (this.#retired && this.#picture.discardUnconfirmed()) this.#refreshTurn = true;
     }
     this.#ready = false;
     // The Host closes a direct peer on any inactive declaration. A watcher
@@ -165,7 +182,7 @@ export class Desktop {
   /** The Host accepts input only for the desktop that this page has shown. */
   #confirmed() {
     const epoch = this.#health?.input_epoch ?? null;
-    if (!this.#visible || !this.#wanted || !this.hostControl || this.#streaming === null
+    if (!this.capabilities.video_visibility || !this.#visible || !this.#wanted || !this.hostControl || this.#streaming === null
         || epoch === null || this.#health.epoch == null || this.#acked?.turn !== this.#turn) return null;
     // As in the native client, a new video epoch can repair the same
     // confirmed desktop. Keep its input token so a physical key-up can
@@ -175,6 +192,11 @@ export class Desktop {
   }
 
   #gate(reason) {
+    if (this.#acked && this.#acked.epoch === this.#health?.epoch) {
+      this.#retired = null;
+      this.#recovering = false;
+      this.#restartDeadline = null;
+    }
     const epoch = this.#confirmed();
     const before = this.#input.epoch;
     if (epoch !== null && !this.#ready) {
@@ -195,6 +217,9 @@ export class Desktop {
 
   selectDisplay(id) {
     if (id === this.display) return;
+    if (!this.#lan && this.#streaming !== null) this.#stopPicture();
+    this.#retryAt = this.#restartDeadline = null;
+    this.videoInterrupted = false;
     this.display = id;
     this.#send('select_display', { display_id: id });
     this.#on.change();
@@ -202,9 +227,20 @@ export class Desktop {
 
   #watch() {
     const target = this.target;
-    if (!this.#visible || !target || !this.capabilities.video_stream || !this.codecs.length) return;
-    this.#picture.stop();
+    if (this.#ended || !this.#visible || !target || !this.capabilities.video_stream || !this.codecs.length) return;
+    this.#retryAt = null;
+    this.#refreshTurn = false;
+    this.#restartDeadline = this.#recovering ? this.#now() + VIDEO_RESTART_MS : null;
+    this.video = null;
+    this.videoInterrupted = false;
+    this.#picture.stop({ waitForHealth: this.#retired !== null });
     this.#shown = this.#acked = null;
+    this.#replacing = this.#streaming !== null;
+    if (this.#replacing) {
+      this.#health = null;
+      this.#ready = false;
+      this.#input.allow(null, 'signal_lost');
+    }
     this.#streaming = target.id;
     this.#send('start_stream', {
       ...(this.capabilities.video_policy && { policy: this.policy }),
@@ -217,6 +253,60 @@ export class Desktop {
       max_fps: 60,
       cursor_mode: 'remote_only',
     });
+  }
+
+  #stopPicture() {
+    const streaming = this.#streaming !== null;
+    // The last draw and the last health report can belong to different
+    // epochs. Neither is evidence for the next stream.
+    if (streaming) {
+      this.#input.allow(null, 'signal_lost');
+      this.#ready = false;
+      if (this.capabilities.video_visibility && (this.#shown || this.#health || !this.#retired)) {
+        this.#retired = new Set([this.#shown?.epoch, this.#health?.epoch]);
+      }
+    }
+    this.#missedLegacyFrame = false;
+    this.#health = this.#shown = this.#acked = null;
+    this.#streaming = null;
+    this.#retryAt = this.#restartDeadline = null;
+    if (streaming) {
+      // Health and stop replies share the ordered control stream. A new
+      // start can race the last status and key from the old stream.
+      this.#stopsPending++;
+      this.#send('stop_stream', { stream_id: 0 });
+    }
+    this.#picture.stop({ clear: true });
+  }
+
+  #replacePicture() {
+    // A codec or display change reuses stream zero. Starting/Running can
+    // still be queued for the previous sender, so require the stop reply.
+    if (this.#streaming !== null) this.#stopPicture();
+    if (this.target) this.#watch();
+  }
+
+  #interrupt(retryable) {
+    // A failed sender may never answer an IDR. Retire it on the ordered
+    // control stream without touching the visit or the independent audio.
+    this.#input.allow(null, 'signal_lost');
+    if (this.#ready) this.#announce(false);
+    this.#ready = false;
+    this.#turn++;
+    this.#stopPicture();
+    this.#recovering = retryable && this.#retries < VIDEO_RETRY_MS.length;
+    if (this.#recovering) {
+      this.#retryAt = this.#now() + VIDEO_RETRY_MS[this.#retries++];
+    } else this.videoInterrupted = true;
+    this.#on.change();
+  }
+
+  retryVideo() {
+    if (!this.videoInterrupted || this.#ended || !this.#visible) return;
+    this.#retries = 0;
+    this.#recovering = true;
+    this.#watch();
+    this.#on.change();
   }
 
   setPolicy(policy) {
@@ -232,29 +322,25 @@ export class Desktop {
     if (visible) {
       // Timers and packets stood still too. Give the Host a moment to answer.
       this.#heard = Math.max(this.#heard, this.#now() - 3000);
-      this.#watch();
+      if (!this.videoInterrupted) this.#watch();
     } else {
       this.#input.allow(null, 'window_blur');
       this.#relay('hidden');
       this.#announce(false);
-      // Health and stop replies share the ordered control stream. A quick
-      // foreground return can race both the last health and the last key.
-      this.#health = null;
-      this.#stopsPending++;
-      this.#send('stop_stream', { stream_id: 0 });
-      this.#streaming = null;
-      this.#picture.stop();
+      this.#stopPicture();
     }
     this.#on.change();
   }
 
   /** The decoder gave up on a codec. */
   decoderFailed(codec) {
+    if (this.#ended || this.#streaming === null) return;
     this.codecs = this.codecs.filter((c) => c !== codec);
-    this.#picture.stop();
-    if (this.codecs.length) this.#watch();
+    if (this.codecs.length) this.#replacePicture();
     else {
+      this.#picture.stop();
       this.undecodable = true;
+      this.#restartDeadline = null;
       this.#streaming = null;
       this.#send('stop_stream', { stream_id: 0 });
       this.#gate('signal_lost');
@@ -267,8 +353,15 @@ export class Desktop {
   }
 
   #frame(frame) {
+    if (this.#ended || this.#retired?.has(frame.epoch)) return;
     this.#heard = this.#now();
     if (this.#streaming !== null) {
+      // Untagged video cannot be matched to health. Do not decode across
+      // the ordered stop barrier, even if the new key beats the reply.
+      if (!this.capabilities.video_visibility && this.#stopsPending) {
+        this.#missedLegacyFrame = true;
+        return;
+      }
       frame.turn = this.#turn;
       this.#picture.accept(frame, this.#health?.epoch);
     }
@@ -276,10 +369,18 @@ export class Desktop {
 
   /** Called once the canvas holds the frame. */
   shown({ epoch, seq, key, turn = this.#turn }) {
+    if (this.#ended || this.#streaming === null || this.#retired?.has(epoch)) return;
+    if (this.#retired && epoch !== this.#health?.epoch) return;
+    if (this.#retired && turn !== this.#turn) return;
+    this.#refreshTurn = false;
     const first = this.#shown === null;
     const urgent = key || this.#acked?.epoch !== epoch || this.#acked.turn !== turn;
     this.#shown = { epoch, seq, turn };
-    if (urgent || this.#now() - this.#ackedAt >= 100) this.#ack();
+    if (!this.capabilities.video_visibility) {
+      // A legacy picture restores viewing only. It cannot confirm input.
+      this.#recovering = false;
+      this.#restartDeadline = null;
+    } else if (urgent || this.#now() - this.#ackedAt >= 100) this.#ack();
     if (first) this.#on.change();
   }
 
@@ -298,6 +399,7 @@ export class Desktop {
   // Messages -----------------------------------------------------------------
 
   #receive({ type, payload }) {
+    if (this.#ended) return;
     this.#heard = this.#now();
     switch (type) {
       case 'rtc_candidate':
@@ -309,19 +411,35 @@ export class Desktop {
       case 'ping':
         return this.#send('pong', payload);
       case 'video_health':
-        if (this.#stopsPending) return;
+        if (!this.capabilities.video_visibility || this.#stopsPending || (!this.#lan && this.#streaming === null)) return;
+        if (this.#retired?.has(payload.epoch)) return;
         this.#health = payload;
+        if (this.#retired) this.#picture.confirmHealth(payload.epoch);
         if (this.#picture.refreshPending) this.#picture.confirmRefresh(payload.epoch);
         return this.#gate();
       case 'video_stream_status':
         if (payload.stream_id !== 0) return;
-        if (this.#lan && ['unsupported', 'error'].includes(payload.state)) return this.#relay('codec');
         if (this.#stopsPending && payload.state === 'stopped' && payload.reason === 'stopped_by_client') {
           this.#stopsPending--;
+          if (!this.#stopsPending && this.#missedLegacyFrame) {
+            this.#missedLegacyFrame = false;
+            this.needKey(null, 'waiting_for_key');
+          }
+          return;
         }
-        // An answer to an earlier request can arrive after a new one.
-        if (payload.state === 'stopped' && this.#streaming !== null) return;
+        if (this.#stopsPending) return;
+        if (this.#lan && ['unsupported', 'error'].includes(payload.state)) return this.#relay('codec');
+        if (this.#streaming === null || this.#streaming !== this.target?.id) return;
+        // An in-place replacement (e.g. RTC fallback) has no stop reply.
+        // The Host sends Starting before it can fail the new request.
+        if (payload.state === 'starting' || payload.state === 'running') this.#replacing = false;
+        if (this.#replacing && payload.state === 'error') return;
+        if (payload.state === 'stopped') return;
         this.video = payload;
+        if (payload.state === 'error' || payload.state === 'unsupported') {
+          return this.#interrupt(payload.state === 'error' && payload.reason == null);
+        }
+        if (payload.state === 'secure_desktop_protected') this.#restartDeadline = null;
         return this.#on.change();
       case 'audio_stream_status':
         if (payload.stream_id !== this.#audioStream) return;
@@ -341,12 +459,18 @@ export class Desktop {
         this.#gate('host_paused');
         return this.#on.change();
       case 'display_state': {
+        if (payload.layout_revision > 0) {
+          if (payload.layout_revision <= this.#layoutRevision) return;
+          this.#layoutRevision = payload.layout_revision;
+        }
+        this.#retryAt = this.#restartDeadline = null;
+        this.#retries = 0;
+        this.videoInterrupted = false;
         this.displays = payload.displays;
         this.display = payload.selected_display_id ?? this.display;
         // The same display can come back with another size or place.
         if (this.#lan) return this.#relay('display');
-        if (this.target) this.#watch();
-        else this.#streaming = null;
+        this.#replacePicture();
         this.#gate('display_changed');
         return this.#on.change();
       }
@@ -360,6 +484,7 @@ export class Desktop {
   }
 
   tick() {
+    if (this.#ended) return;
     const now = this.#now();
     if (now - this.#lastPing >= 2000) {
       this.#lastPing = now;
@@ -367,6 +492,15 @@ export class Desktop {
     }
     // The Host reports its state four times a second.
     if (this.#visible && now - this.#heard > 6000) return this.#end(true);
+    if (this.#retryAt !== null && now >= this.#retryAt) this.#watch();
+    if (this.#restartDeadline !== null && now >= this.#restartDeadline) return this.#interrupt(false);
+    // An idle desktop may send nothing after the discarded key. Ask once
+    // for this turn, unless a new picture or a decoder repair got there first.
+    if (this.#refreshTurn && this.#health?.epoch != null && now - this.#resumedAt >= TURN_REFRESH_MS
+        && !this.#picture.backlog) {
+      this.#refreshTurn = false;
+      if (!this.#picture.refreshPending) this.needKey(this.#health.epoch, 'awaiting_picture');
+    }
     // A lost or throttled request may be the last event on a still desktop.
     // Retry against the current Host epoch even before the first presentation.
     if (!this.#lan && this.#streaming !== null && this.#health?.epoch != null && this.#picture.refreshPending) {
@@ -382,7 +516,7 @@ export class Desktop {
       if (now - this.#resumedAt >= 4000) return this.#relay('stalled');
       this.#picture.ask(this.#health.epoch, 'awaiting_picture');
     }
-    if (!this.#shown) return;
+    if (!this.#shown || !this.capabilities.video_visibility) return;
     const pending = this.#shown !== this.#acked;
     const still = this.#health?.latest === this.#shown.seq && this.#health.epoch === this.#shown.epoch;
     if (!this.#lan && still && !this.#picture.refreshPending && this.#wanted && this.hostControl && this.#shown.turn !== this.#turn
