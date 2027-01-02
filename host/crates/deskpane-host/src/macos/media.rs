@@ -325,12 +325,17 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     fn note_audio_failed(&mut self, generation: u64) {
+        self.note_audio_failed_with(generation, "audio-output-failed");
+    }
+
+    fn note_audio_failed_with(&mut self, generation: u64, message: &str) {
         let Some(hook) = self.audio.as_ref() else { return };
         if hook.generation != generation {
             return;
         }
-        self.fail_audio("audio-output-failed");
+        self.fail_audio(message);
     }
 
     fn fail_audio(&mut self, message: &str) {
@@ -534,7 +539,14 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, code: c_int, text: *const c_char
         }
         match code {
             5 => return session.note_audio_ready(generation),
-            6 => return session.note_audio_failed(generation),
+            6 => {
+                let message = if text.is_null() {
+                    "audio-output-failed".into()
+                } else {
+                    CStr::from_ptr(text).to_string_lossy()
+                };
+                return session.note_audio_failed_with(generation, &message);
+            }
             7 => {
                 if !text.is_null() {
                     let text = unsafe { std::ffi::CStr::from_ptr(text) }
@@ -893,6 +905,131 @@ mod tests {
         assert_eq!(unsafe { ffi::dp_test_fps_order() }, 0);
         assert_eq!(unsafe { ffi::dp_test_audio_ready_order() }, 0);
         assert_eq!(unsafe { ffi::dp_test_audio_ready_generations() }, 0, "dp_test_audio_ready_generations failed");
+    }
+
+    #[test]
+    fn native_audio_startup_is_bounded_under_superseding_updates_and_isolates_replacements() {
+        assert_eq!(
+            unsafe { ffi::dp_test_audio_superseding_bounded() },
+            0,
+            "dp_test_audio_superseding_bounded failed"
+        );
+        assert_eq!(
+            unsafe { ffi::dp_test_audio_timeout_and_replacement() },
+            0,
+            "dp_test_audio_timeout_and_replacement failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_audio_stream_timeout_clears_macos_registration_for_replacement() {
+        use deskpane_iroh::{iroh::endpoint::presets, media_transport_config, Endpoint, RelayMode, ALPN_V2};
+        use deskpane_protocol::{AudioStreamState, StartAudioStream};
+        use std::time::Duration;
+
+        struct SessionProvider(Shared);
+        impl AudioStreamProvider for SessionProvider {
+            fn start_stream(
+                &self,
+                config: AudioCaptureConfig,
+                event_tx: mpsc::Sender<AudioPipelineEvent>,
+            ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+                let encoder = OpusAudioEncoder::for_codec(
+                    OpusEncoderConfig {
+                        stream_id: config.stream_id,
+                        sample_rate: config.sample_rate,
+                        channels: config.channels,
+                        frame_duration_ms: config.frame_duration_ms,
+                        bitrate_bps: config.bitrate_bps,
+                    },
+                    config.codec,
+                )
+                .map_err(|e| e.to_string())?;
+                open_audio(&self.0, config, event_tx, encoder)
+            }
+        }
+
+        let endpoint = || {
+            Endpoint::builder(presets::Minimal)
+                .transport_config(media_transport_config())
+                .alpns(vec![ALPN_V2.to_vec()])
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+        };
+        let (a, b) = (endpoint().bind().await.unwrap(), endpoint().bind().await.unwrap());
+        let (conn, _peer) = tokio::join!(a.connect(b.addr(), ALPN_V2), async {
+            b.accept().await.unwrap().await.unwrap()
+        });
+        let conn = conn.unwrap();
+
+        let session = Shared::default();
+        session.lock().unwrap().capture = Some((0, 0));
+        let provider = SessionProvider(session.clone());
+        let (_route, monitored) = tokio::sync::watch::channel(None);
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+        let req = StartAudioStream {
+            stream_id: 11,
+            ..StartAudioStream::default_low_latency()
+        };
+
+        // First registration receives no native ready/failed callback and times out.
+        let first = crate::audio_stream::ActiveAudioStream::start_with_sequence_and_timeout(
+            &provider,
+            &req,
+            conn.clone(),
+            status_tx.clone(),
+            None,
+            monitored.clone(),
+            Arc::default(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let first_native_gen = session.lock().unwrap().audio.as_ref().unwrap().generation;
+        let timed_out = tokio::time::timeout(Duration::from_millis(400), status_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(timed_out.generation, first.generation);
+        assert_eq!(timed_out.state, AudioStreamState::Error);
+        assert!(session.lock().unwrap().audio.is_none(), "timeout cleared old macOS registration");
+
+        // Late native callbacks for the timed-out registration are inert.
+        session.lock().unwrap().note_audio_ready(first_native_gen);
+        session.lock().unwrap().note_audio_failed(first_native_gen);
+
+        // Replacement stream reuses the same session and stream_id cleanly.
+        let second = crate::audio_stream::ActiveAudioStream::start_with_sequence_and_timeout(
+            &provider,
+            &req,
+            conn,
+            status_tx,
+            None,
+            monitored,
+            Arc::default(),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        drop(first);
+        let second_native_gen = session.lock().unwrap().audio.as_ref().unwrap().generation;
+        assert_ne!(first_native_gen, second_native_gen);
+        session.lock().unwrap().note_audio_ready(first_native_gen);
+        session.lock().unwrap().note_audio_failed(first_native_gen);
+        assert!(session.lock().unwrap().audio.is_some());
+
+        session.lock().unwrap().note_audio_ready(second_native_gen);
+        let running = tokio::time::timeout(Duration::from_millis(300), status_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(running.generation, second.generation);
+        assert_eq!(running.state, AudioStreamState::Running);
+
+        second.stop();
+        assert!(session.lock().unwrap().audio.is_none());
+        a.close().await;
+        b.close().await;
     }
 
     #[test]

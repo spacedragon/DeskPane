@@ -31,6 +31,14 @@ static const int kDpPictureLost = 4;
 static const int kDpAudioReady = 5;
 static const int kDpAudioFailed = 6;
 static const int kDpFpsConfirmed = 7;
+static const uint64_t kDpAudioStartTimeoutNs = 5ull * NSEC_PER_SEC;
+static const uint32_t kDpAudioMaxConfigRetries = 3;
+
+typedef enum {
+    kDpAudioRetryIgnore = 0,
+    kDpAudioRetryNow = 1,
+    kDpAudioRetryFail = 2,
+} DpAudioRetryDecision;
 
 typedef struct {
     int requested;
@@ -485,6 +493,13 @@ int dp_audio_exclusion_available(void);
     BOOL started;
     BOOL audioConfigured;
     BOOL audioReadyAnnounced;
+    BOOL audioSettled;
+    uint64_t audioStartTimeoutNs;
+    uint32_t audioMaxConfigRetries;
+    uint64_t audioStartDeadlineUs;
+    uint32_t audioConfigRetries;
+    dispatch_source_t audioStartTimer;
+    void (^configSubmitHook)(uint64_t configGen, uint32_t fps, uint64_t audioGen, BOOL ready);
     BOOL sawPicture;
     atomic_int pictureLost;
     int64_t next_pts;
@@ -499,8 +514,35 @@ static BOOL dp_fps_apply_valid(uint64_t generation, uint64_t applied, BOOL live,
     return live && succeeded && generation > applied;
 }
 
-static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio, BOOL announced, BOOL generation_matches, BOOL live) {
-    return live && started && configured && capture_audio && !announced && generation_matches;
+static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio, BOOL announced, BOOL settled, BOOL generation_matches, BOOL live) {
+    return live && started && configured && capture_audio && !announced && !settled && generation_matches;
+}
+
+// Superseded audio configuration failures may retry only within the
+// registration's original deadline and retry budget. Continuous FPS
+// updates never extend that deadline or reset the budget.
+static DpAudioRetryDecision dp_audio_retry_decision(
+    BOOL ready,
+    BOOL live,
+    BOOL capture_audio,
+    BOOL settled,
+    BOOL generation_matches,
+    BOOL is_latest_config,
+    uint64_t now_us,
+    uint64_t deadline_us,
+    uint32_t retries_used,
+    uint32_t max_retries
+) {
+    if (!ready || !live || !capture_audio || settled || !generation_matches) {
+        return kDpAudioRetryIgnore;
+    }
+    if (is_latest_config) {
+        return kDpAudioRetryFail;
+    }
+    if (deadline_us == 0 || now_us >= deadline_us || retries_used >= max_retries) {
+        return kDpAudioRetryFail;
+    }
+    return kDpAudioRetryNow;
 }
 
 @implementation DpCapture
@@ -538,6 +580,75 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
     }
 }
 
+- (uint64_t)effectiveAudioStartTimeoutNs {
+    return self->audioStartTimeoutNs > 0 ? self->audioStartTimeoutNs : kDpAudioStartTimeoutNs;
+}
+
+- (uint32_t)effectiveAudioMaxConfigRetries {
+    return self->audioMaxConfigRetries > 0 ? self->audioMaxConfigRetries : kDpAudioMaxConfigRetries;
+}
+
+- (void)clearAudioStartBudget {
+    if (self->audioStartTimer != nil) {
+        dispatch_source_cancel(self->audioStartTimer);
+        self->audioStartTimer = nil;
+    }
+    self->audioStartDeadlineUs = 0;
+    self->audioConfigRetries = 0;
+}
+
+- (void)beginAudioStartBudget:(uint64_t)generation {
+    [self clearAudioStartBudget];
+    if (generation == 0 || atomic_load(&self->stopped) || atomic_load(&self->revoked)) {
+        return;
+    }
+    uint64_t timeoutNs = [self effectiveAudioStartTimeoutNs];
+    uint64_t timeoutUs = timeoutNs / 1000ull;
+    if (timeoutUs == 0) {
+        timeoutUs = 1;
+    }
+    self->audioStartDeadlineUs = dp_now_us() + timeoutUs;
+    self->audioConfigRetries = 0;
+    if (self->queue == nil) {
+        return;
+    }
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->queue);
+    if (timer == nil) {
+        return;
+    }
+    uint64_t leewayNs = timeoutNs / 10ull;
+    if (leewayNs > 50ull * NSEC_PER_MSEC) {
+        leewayNs = 50ull * NSEC_PER_MSEC;
+    }
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutNs), DISPATCH_TIME_FOREVER, leewayNs);
+    __weak DpCapture *weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        DpCapture *strong = weakSelf;
+        if (strong == nil) {
+            return;
+        }
+        [strong handleAudioStartTimeout:generation];
+    });
+    self->audioStartTimer = timer;
+    dispatch_resume(timer);
+}
+
+- (void)settleAudioFailed:(uint64_t)generation message:(const char *)message {
+    BOOL live = !atomic_load(&self->stopped) && !atomic_load(&self->revoked);
+    if (!live || generation == 0 || generation != self->audioGeneration || self->audioSettled) {
+        return;
+    }
+    self->audioSettled = YES;
+    self->captureAudio = 0;
+    self->audioConfigured = NO;
+    [self clearAudioStartBudget];
+    [self emit:kDpAudioFailed message:message generation:generation];
+}
+
+- (void)handleAudioStartTimeout:(uint64_t)generation {
+    [self settleAudioFailed:generation message:"audio-start-timeout"];
+}
+
 - (BOOL)acceptAccess:(BOOL)authorized {
     if (atomic_load(&self->stopped) || atomic_load(&self->revoked) || self->callbacks.ctx == NULL) {
         return NO;
@@ -547,6 +658,8 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
     }
     atomic_store(&self->revoked, 1);
     self->captureAudio = 0;
+    self->audioSettled = YES;
+    [self clearAudioStartBudget];
     [self losePicture];
     [self emit:kDpPermission message:"screen-recording-revoked"];
     [self->stream stopCaptureWithCompletionHandler:nil];
@@ -557,6 +670,8 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
     if (dp_own_console()) return YES;
     if (!atomic_exchange(&self->revoked, 1)) {
         self->captureAudio = 0;
+        self->audioSettled = YES;
+        [self clearAudioStartBudget];
         [self losePicture];
         [self emit:kDpFailed message:"capture-stopped"];
         [self->stream stopCaptureWithCompletionHandler:nil];
@@ -583,23 +698,83 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
     if ([self attachAudioOutput]) {
         return YES;
     }
-    self->captureAudio = 0;
-    [self emit:kDpAudioFailed message:"audio-output-failed" generation:generation];
+    [self settleAudioFailed:generation message:"audio-output-failed"];
     return NO;
 }
 
 // Both readiness conditions land on this queue from different completions
 // (startCapture and updateConfiguration), in either order. Announce only
-// once both hold, for the registration still current, never after a stop
-// or revocation.
+// once both hold, for the registration still current, never after a stop,
+// timeout, or revocation.
 - (void)announceAudioReadyIfReady:(uint64_t)generation {
     if (!dp_audio_ready_now(self->started, self->audioConfigured, self->captureAudio,
-                            self->audioReadyAnnounced, generation == self->audioGeneration,
+                            self->audioReadyAnnounced, self->audioSettled,
+                            generation == self->audioGeneration,
                             !atomic_load(&self->stopped) && !atomic_load(&self->revoked))) {
         return;
     }
     self->audioReadyAnnounced = YES;
+    self->audioSettled = YES;
+    [self clearAudioStartBudget];
     [self emit:kDpAudioReady message:"audio-ready" generation:generation];
+}
+
+- (void)handleConfigCompletionForGeneration:(uint64_t)generation
+                                        fps:(uint32_t)rate
+                            audioGeneration:(uint64_t)audioGen
+                         announceAudioReady:(BOOL)ready
+                                      error:(BOOL)failed
+                                      nowUs:(uint64_t)nowUs {
+    BOOL live = !atomic_load(&self->stopped) && !atomic_load(&self->revoked);
+    if (failed) {
+        DpAudioRetryDecision decision = dp_audio_retry_decision(
+            ready,
+            live,
+            self->captureAudio != 0,
+            self->audioSettled,
+            audioGen == self->audioGeneration,
+            generation == self->configGeneration,
+            nowUs,
+            self->audioStartDeadlineUs,
+            self->audioConfigRetries,
+            [self effectiveAudioMaxConfigRetries]
+        );
+        if (decision == kDpAudioRetryNow) {
+            // Superseded before failing while still within this registration's
+            // original deadline and retry budget: retry against the newest
+            // desired rate without extending the deadline.
+            self->audioConfigRetries++;
+            [self updateStreamConfigurationWithFps:atomic_load(&self->desiredFps) audioGeneration:audioGen announceAudioReady:YES];
+        } else if (decision == kDpAudioRetryFail) {
+            [self settleAudioFailed:audioGen message:"audio-output-failed"];
+        }
+        return;
+    }
+    // A successful completion applies its rate even if a newer
+    // submission has since been made, provided no newer update
+    // has already succeeded; a later failure must not erase a
+    // rate the stream actually adopted.
+    if (dp_fps_apply_valid(generation, self->appliedGeneration, live, YES)) {
+        self->appliedGeneration = generation;
+        atomic_store(&self->fps, rate);
+        if (self->encoder != NULL) {
+            int32_t expectedRate = (int32_t)rate;
+            CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &expectedRate);
+            VTSessionSetProperty(self->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, n);
+            CFRelease(n);
+        }
+        if (rate != self->confirmedFps) {
+            self->confirmedFps = rate;
+            char text[16];
+            snprintf(text, sizeof(text), "%u", rate);
+            [self emit:kDpFpsConfirmed message:text generation:0];
+        }
+    }
+    // Audio state is independent of the rate application order.
+    if (ready && live && audioGen == self->audioGeneration && !self->audioSettled && self->captureAudio) {
+        self->audioConfigured = self->audioOutput != 0;
+        [self announceAudioReadyIfReady:audioGen];
+    }
 }
 
 // The single path through which every full-stream configuration
@@ -609,84 +784,82 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
 // newest submission and the capture is alive. An audio update
 // therefore cannot clobber an in-flight rate change (or vice versa),
 // and the final applied rate always matches the final confirmation.
-- (void)updateStreamConfigurationWithFps:(uint32_t)fps audioGeneration:(uint64_t)audioGeneration announceAudioReady:(BOOL)ready {
-    if (self->stream == nil || atomic_load(&self->stopped) || atomic_load(&self->revoked)) {
+- (void)updateStreamConfigurationWithFps:(uint32_t)rate audioGeneration:(uint64_t)audioGen announceAudioReady:(BOOL)ready {
+    if ((self->stream == nil && self->configSubmitHook == nil) || atomic_load(&self->stopped) || atomic_load(&self->revoked)) {
         return;
     }
     uint64_t generation = ++self->configGeneration;
+    if (self->configSubmitHook != nil) {
+        self->configSubmitHook(generation, rate, audioGen, ready);
+        return;
+    }
     __weak DpCapture *weakSelf = self;
-    [self->stream updateConfiguration:[self streamConfigurationForRate:fps] completionHandler:^(NSError *error) {
+    [self->stream updateConfiguration:[self streamConfigurationForRate:rate] completionHandler:^(NSError *error) {
         DpCapture *strong = weakSelf;
         if (strong == nil) {
             return;
         }
         dispatch_async(strong->queue, ^{
-            BOOL live = !atomic_load(&strong->stopped) && !atomic_load(&strong->revoked);
-            if (error != nil) {
-                if (ready && live && audioGeneration == strong->audioGeneration) {
-                    if (generation == strong->configGeneration) {
-                        strong->captureAudio = 0;
-                        [strong emit:kDpAudioFailed message:"audio-output-failed" generation:audioGeneration];
-                    } else {
-                        // Superseded before failing: retry against the
-                        // newest desired rate so the registration still
-                        // converges to one success or failure.
-                        [strong updateStreamConfigurationWithFps:atomic_load(&strong->desiredFps) audioGeneration:audioGeneration announceAudioReady:YES];
-                    }
-                }
-                return;
-            }
-            // A successful completion applies its rate even if a newer
-            // submission has since been made, provided no newer update
-            // has already succeeded; a later failure must not erase a
-            // rate the stream actually adopted.
-            if (dp_fps_apply_valid(generation, strong->appliedGeneration, live, YES)) {
-                strong->appliedGeneration = generation;
-                atomic_store(&strong->fps, fps);
-                if (strong->encoder != NULL) {
-                    int32_t rate = (int32_t)fps;
-                    CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &rate);
-                    VTSessionSetProperty(strong->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, n);
-                    CFRelease(n);
-                }
-                if (fps != strong->confirmedFps) {
-                    strong->confirmedFps = fps;
-                    char text[16];
-                    snprintf(text, sizeof(text), "%u", fps);
-                    [strong emit:kDpFpsConfirmed message:text generation:0];
-                }
-            }
-            // Audio state is independent of the rate application order.
-            if (ready && audioGeneration == strong->audioGeneration) {
-                strong->audioConfigured = ready && strong->audioOutput;
-                [strong announceAudioReadyIfReady:audioGeneration];
-            }
+            [strong handleConfigCompletionForGeneration:generation
+                                                    fps:rate
+                                        audioGeneration:audioGen
+                                     announceAudioReady:ready
+                                                  error:(error != nil)
+                                                  nowUs:dp_now_us()];
         });
     }];
 }
 
 - (void)applyAudio:(uint64_t)generation requested:(BOOL)requested {
+    [self applyAudio:generation requested:requested authorized:CGPreflightScreenCaptureAccess()];
+}
+
+- (void)applyAudio:(uint64_t)generation requested:(BOOL)requested authorized:(BOOL)authorized {
+    // A late disable or stale request for an older registration must never
+    // overwrite or cancel a replacement registration.
+    if (generation < self->audioGeneration) {
+        return;
+    }
+    if (!requested) {
+        self->audioGeneration = generation;
+        self->audioReadyAnnounced = NO;
+        self->audioConfigured = NO;
+        self->audioSettled = YES;
+        self->captureAudio = 0;
+        [self clearAudioStartBudget];
+        if (self->stream != nil || self->configSubmitHook != nil) {
+            [self updateStreamConfigurationWithFps:atomic_load(&self->desiredFps) audioGeneration:0 announceAudioReady:NO];
+        }
+        return;
+    }
     self->audioGeneration = generation;
     self->audioReadyAnnounced = NO;
-    if (requested && ![self acceptAccess:CGPreflightScreenCaptureAccess()]) {
+    self->audioConfigured = NO;
+    self->audioSettled = NO;
+    [self clearAudioStartBudget];
+    if (![self acceptAccess:authorized]) {
+        self->audioSettled = YES;
         return;
     }
     DpAudioPlan plan = {0};
-    plan.requested = requested ? 1 : 0;
+    plan.requested = 1;
     plan.exclusion = dp_audio_exclusion_available();
-    plan.stream = self->stream != nil;
+    plan.stream = (self->stream != nil || self->configSubmitHook != nil);
     plan.output = self->audioOutput;
     dp_plan_audio(&plan);
-    self->audioConfigured = NO;
+    if (!plan.capture_audio) {
+        [self settleAudioFailed:generation message:"audio-output-failed"];
+        return;
+    }
+    [self beginAudioStartBudget:generation];
     if (plan.add_output && ![self registerAudioOutput:generation]) {
         return;
     }
-    self->captureAudio = plan.capture_audio ? 1 : 0;
-    if (!plan.update_config || self->stream == nil) {
+    self->captureAudio = 1;
+    if (!plan.update_config || (self->stream == nil && self->configSubmitHook == nil)) {
         return;
     }
-    BOOL ready = plan.announce_ready;
-    [self updateStreamConfigurationWithFps:atomic_load(&self->desiredFps) audioGeneration:generation announceAudioReady:ready];
+    [self updateStreamConfigurationWithFps:atomic_load(&self->desiredFps) audioGeneration:generation announceAudioReady:plan.announce_ready];
 }
 
 - (BOOL)ensureEncoder {
@@ -722,6 +895,8 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
         // decoder chain. Retire the picture before reporting the failure.
         atomic_store(&self->revoked, 1);
         self->captureAudio = 0;
+        self->audioSettled = YES;
+        [self clearAudioStartBudget];
         [self losePicture];
         [self emit:kDpFailed message:"encode-failed"];
         [self->stream stopCaptureWithCompletionHandler:nil];
@@ -738,7 +913,13 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
     if (atomic_load(&self->stopped)) {
         return;
     }
+    if (self->captureAudio && self->audioGeneration != 0 && !self->audioSettled) {
+        [self beginAudioStartBudget:self->audioGeneration];
+    }
     if (!CGPreflightScreenCaptureAccess()) {
+        self->captureAudio = 0;
+        self->audioSettled = YES;
+        [self clearAudioStartBudget];
         [self emit:kDpPermission message:"screen-recording-missing"];
         return;
     }
@@ -757,6 +938,9 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
                 }
             }
             if (found == nil) {
+                self->captureAudio = 0;
+                self->audioSettled = YES;
+                [self clearAudioStartBudget];
                 [self emit:kDpFailed message:"display-unavailable"];
                 return;
             }
@@ -808,11 +992,14 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
     SCStreamConfiguration *config = [self streamConfigurationForRate:initialFps];
     BOOL audio = NO;
     if (@available(macOS 13.0, *)) {
-        audio = self->captureAudio;
+        audio = self->captureAudio && !self->audioSettled;
     }
     NSError *addError = nil;
     SCStream *created = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
     if (![created addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self->queue error:&addError]) {
+        self->captureAudio = 0;
+        self->audioSettled = YES;
+        [self clearAudioStartBudget];
         [self emit:kDpFailed message:"capture-start-failed"];
         return;
     }
@@ -854,6 +1041,9 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
             return;
         }
         dispatch_async(strong->queue, ^{
+            strong->captureAudio = 0;
+            strong->audioSettled = YES;
+            [strong clearAudioStartBudget];
             if (!CGPreflightScreenCaptureAccess()) {
                 [strong emit:kDpPermission message:"screen-recording-missing"];
             } else {
@@ -865,6 +1055,10 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
 
 - (void)shutdownLocked {
     self->callbacks.ctx = NULL;
+    self->captureAudio = 0;
+    self->audioSettled = YES;
+    [self clearAudioStartBudget];
+    self->configSubmitHook = nil;
     if (self->stream != nil) {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [self->stream stopCaptureWithCompletionHandler:^(NSError *error) {
@@ -1012,6 +1206,8 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
             return;
         }
         self->captureAudio = 0;
+        self->audioSettled = YES;
+        [self clearAudioStartBudget];
         [self losePicture];
         if (!CGPreflightScreenCaptureAccess()) {
             [self emit:kDpPermission message:"screen-recording-revoked"];
@@ -1141,7 +1337,7 @@ void dp_capture_set_fps(void *handle, uint32_t fps) {
         // Remember the request even before the stream exists; the
         // initial configuration is built from desiredFps.
         atomic_store(&strong->desiredFps, fps);
-        if (strong->stream == NULL) {
+        if (strong->stream == NULL && strong->configSubmitHook == nil) {
             return;
         }
         [strong updateStreamConfigurationWithFps:fps audioGeneration:0 announceAudioReady:NO];
@@ -1532,13 +1728,14 @@ int dp_test_fps_order(void) {
 int dp_test_audio_ready_order(void) {
     // Simulate the two completions in both orders against one state each.
     for (int config_first = 0; config_first < 2; config_first++) {
-        BOOL started = NO, configured = NO, capture_audio = YES, announced = NO;
+        BOOL started = NO, configured = NO, capture_audio = YES, announced = NO, settled = NO;
         int ready = 0;
         for (int step = 0; step < 2; step++) {
             BOOL is_config = config_first ? step == 0 : step == 1;
             if (is_config) configured = YES; else started = YES;
-            if (dp_audio_ready_now(started, configured, capture_audio, announced, YES, YES)) {
+            if (dp_audio_ready_now(started, configured, capture_audio, announced, settled, YES, YES)) {
                 announced = YES;
+                settled = YES;
                 ready++;
             }
         }
@@ -1547,29 +1744,45 @@ int dp_test_audio_ready_order(void) {
     // A replacement registration arriving between the completions keeps the
     // old generation from announcing, and announces exactly once itself.
     {
-        BOOL started = YES, configured = NO, capture_audio = YES, announced = NO;
+        BOOL started = YES, configured = NO, capture_audio = YES, announced = NO, settled = NO;
         uint64_t current = 1;
-        if (dp_audio_ready_now(started, configured, capture_audio, announced, 0 == current, YES)) return 2;
+        if (dp_audio_ready_now(started, configured, capture_audio, announced, settled, 0 == current, YES)) return 2;
         current = 2;
         announced = NO;
         configured = YES;
-        if (!dp_audio_ready_now(started, configured, capture_audio, announced, 2 == current, YES)) return 3;
+        if (!dp_audio_ready_now(started, configured, capture_audio, announced, settled, 2 == current, YES)) return 3;
     }
-    // Failure, stop and revocation paths never announce.
-    if (dp_audio_ready_now(YES, NO, YES, NO, YES, YES)) return 4;
-    if (dp_audio_ready_now(YES, YES, NO, NO, YES, YES)) return 5;
-
-    if (dp_audio_ready_now(YES, YES, YES, NO, YES, NO)) return 7;
+    // Failure, stop, settled, and revocation paths never announce.
+    if (dp_audio_ready_now(YES, NO, YES, NO, NO, YES, YES)) return 4;
+    if (dp_audio_ready_now(YES, YES, NO, NO, NO, YES, YES)) return 5;
+    if (dp_audio_ready_now(YES, YES, YES, NO, YES, YES, YES)) return 6;
+    if (dp_audio_ready_now(YES, YES, YES, NO, NO, YES, NO)) return 7;
     return 0;
 }
 
-typedef struct { int ready; uint64_t last_generation; } DpReadyRecord;
-static void dp_record_ready(void *ctx, int32_t code, const char *message, uint64_t generation) {
+typedef struct {
+    int ready;
+    int failed;
+    uint64_t last_ready_generation;
+    uint64_t last_failed_generation;
+    dispatch_semaphore_t signal;
+} DpAudioTestRecord;
+
+static void dp_record_audio_event(void *ctx, int32_t code, const char *message, uint64_t generation) {
     (void)message;
+    DpAudioTestRecord *record = ctx;
     if (code == kDpAudioReady) {
-        DpReadyRecord *record = ctx;
         record->ready++;
-        record->last_generation = generation;
+        record->last_ready_generation = generation;
+        if (record->signal != nil) {
+            dispatch_semaphore_signal(record->signal);
+        }
+    } else if (code == kDpAudioFailed) {
+        record->failed++;
+        record->last_failed_generation = generation;
+        if (record->signal != nil) {
+            dispatch_semaphore_signal(record->signal);
+        }
     }
 }
 
@@ -1578,17 +1791,18 @@ static void dp_record_ready(void *ctx, int32_t code, const char *message, uint64
 // configuration first, then start. The stale build generation must not
 // announce; the current one announces exactly once.
 int dp_test_audio_ready_generations(void) {
-    DpReadyRecord record = {0, 0};
+    DpAudioTestRecord record = {0};
     DpCapture *capture = [DpCapture new];
     capture->callbacks.ctx = &record;
-    capture->callbacks.on_event = dp_record_ready;
+    capture->callbacks.on_event = dp_record_audio_event;
     int *ready = &record.ready;
-    uint64_t *last_generation = &record.last_generation;
+    uint64_t *last_generation = &record.last_ready_generation;
     capture->captureAudio = 1;
     capture->audioOutput = 1;
     capture->audioGeneration = 0;
     capture->audioGeneration = 1;
     capture->audioReadyAnnounced = NO;
+    capture->audioSettled = NO;
     capture->audioConfigured = YES;
     capture->started = NO;
     [capture announceAudioReadyIfReady:1];
@@ -1602,6 +1816,7 @@ int dp_test_audio_ready_generations(void) {
     if (*ready != 1) return 4;
     capture->audioGeneration = 2;
     capture->audioReadyAnnounced = NO;
+    capture->audioSettled = NO;
     capture->audioConfigured = YES;
     [capture announceAudioReadyIfReady:1];
     if (*ready != 1) return 5;
@@ -1610,9 +1825,244 @@ int dp_test_audio_ready_generations(void) {
     atomic_store(&capture->stopped, 1);
     capture->audioGeneration = 3;
     capture->audioReadyAnnounced = NO;
+    capture->audioSettled = NO;
     [capture announceAudioReadyIfReady:3];
     if (*ready != 2) return 7;
     return 0;
+}
+
+// Verifies that continuous superseding FPS updates cannot renew an audio
+// registration's startup deadline or retry indefinitely, that exhaustion
+// settles once and cleans up registration/budget, and that late callbacks
+// are ignored.
+int dp_test_audio_superseding_bounded(void) {
+    // Pure retry decision matrix checks.
+    if (dp_audio_retry_decision(YES, YES, YES, NO, YES, NO, 100, 500, 0, 3) != kDpAudioRetryNow) return 1;
+    if (dp_audio_retry_decision(YES, YES, YES, NO, YES, NO, 500, 500, 0, 3) != kDpAudioRetryFail) return 2;
+    if (dp_audio_retry_decision(YES, YES, YES, NO, YES, NO, 100, 500, 3, 3) != kDpAudioRetryFail) return 3;
+    if (dp_audio_retry_decision(YES, YES, YES, NO, YES, YES, 100, 500, 0, 3) != kDpAudioRetryFail) return 4;
+    if (dp_audio_retry_decision(YES, YES, YES, YES, YES, NO, 100, 500, 0, 3) != kDpAudioRetryIgnore) return 5;
+    if (dp_audio_retry_decision(YES, YES, YES, NO, NO, NO, 100, 500, 0, 3) != kDpAudioRetryIgnore) return 6;
+
+    // 1. Continuous superseding FPS updates hit the retry cap and settle once.
+    DpAudioTestRecord record = {0};
+    DpAudioTestRecord *rec = &record;
+    DpCapture *capture = [DpCapture new];
+    capture->queue = dispatch_queue_create("deskpane.test.audio.supersede", DISPATCH_QUEUE_SERIAL);
+    capture->callbacks.ctx = rec;
+    capture->callbacks.on_event = dp_record_audio_event;
+    capture->audioOutput = 1;
+    capture->started = YES;
+    capture->audioStartTimeoutNs = 5ull * NSEC_PER_SEC;
+    capture->audioMaxConfigRetries = 3;
+    atomic_store(&capture->desiredFps, 60);
+
+    __block uint64_t lastAudioConfigGen = 0;
+    __block int audioSubmissions = 0;
+    capture->configSubmitHook = ^(uint64_t configGen, uint32_t fps, uint64_t audioGen, BOOL ready) {
+        (void)fps;
+        if (ready && audioGen != 0) {
+            lastAudioConfigGen = configGen;
+            audioSubmissions++;
+        }
+    };
+
+    __block int result = 0;
+    dispatch_sync(capture->queue, ^{
+        [capture applyAudio:1 requested:YES authorized:YES];
+        uint64_t initialDeadline = capture->audioStartDeadlineUs;
+        if (initialDeadline == 0 || audioSubmissions != 1 || capture->audioStartTimer == nil) {
+            result = 10;
+            return;
+        }
+        // Supersede each attempt with a new FPS update and fail the superseded audio config.
+        for (int attempt = 0; attempt < 4; attempt++) {
+            uint64_t pendingAudioGen = lastAudioConfigGen;
+            uint32_t nextFps = (uint32_t)(30 + attempt);
+            atomic_store(&capture->desiredFps, nextFps);
+            [capture updateStreamConfigurationWithFps:nextFps audioGeneration:0 announceAudioReady:NO];
+            if (capture->audioStartDeadlineUs != initialDeadline) {
+                result = 11;
+                return;
+            }
+            [capture handleConfigCompletionForGeneration:pendingAudioGen
+                                                     fps:60
+                                         audioGeneration:1
+                                      announceAudioReady:YES
+                                                   error:YES
+                                                   nowUs:(initialDeadline - 100)];
+        }
+        // Initial submission + 3 bounded retries = 4 total submissions; 4th failure settles once.
+        if (audioSubmissions != 4 || rec->failed != 1 || rec->ready != 0 || rec->last_failed_generation != 1) {
+            result = 12;
+            return;
+        }
+        if (capture->captureAudio != 0 || !capture->audioSettled || capture->audioStartDeadlineUs != 0
+            || capture->audioConfigRetries != 0 || capture->audioStartTimer != nil) {
+            result = 13;
+            return;
+        }
+        // Late success and late failure callbacks after settlement are completely inert.
+        [capture handleConfigCompletionForGeneration:lastAudioConfigGen
+                                                 fps:60
+                                     audioGeneration:1
+                                  announceAudioReady:YES
+                                               error:NO
+                                               nowUs:(initialDeadline - 50)];
+        [capture handleConfigCompletionForGeneration:lastAudioConfigGen
+                                                 fps:60
+                                     audioGeneration:1
+                                  announceAudioReady:YES
+                                               error:YES
+                                               nowUs:(initialDeadline - 40)];
+        if (rec->failed != 1 || rec->ready != 0 || audioSubmissions != 4) {
+            result = 14;
+            return;
+        }
+
+        // 2. Deadline expiry settles immediately even when retries remain, without renewing.
+        [capture applyAudio:2 requested:YES authorized:YES];
+        uint64_t deadline2 = capture->audioStartDeadlineUs;
+        uint64_t pending2 = lastAudioConfigGen;
+        if (deadline2 == 0 || capture->audioConfigRetries != 0 || capture->audioSettled) {
+            result = 15;
+            return;
+        }
+        atomic_store(&capture->desiredFps, 45);
+        [capture updateStreamConfigurationWithFps:45 audioGeneration:0 announceAudioReady:NO];
+        if (capture->audioStartDeadlineUs != deadline2) {
+            result = 16;
+            return;
+        }
+        [capture handleConfigCompletionForGeneration:pending2
+                                                 fps:60
+                                     audioGeneration:2
+                                  announceAudioReady:YES
+                                               error:YES
+                                               nowUs:deadline2];
+        if (rec->failed != 2 || rec->last_failed_generation != 2 || audioSubmissions != 5
+            || capture->captureAudio != 0 || !capture->audioSettled || capture->audioStartTimer != nil) {
+            result = 17;
+            return;
+        }
+        [capture shutdownLocked];
+    });
+    return result;
+}
+
+// Verifies no-callback timeout under continuous FPS overwrites, single
+// settlement + budget cleanup, late callback ignoring, and full isolation
+// of a replacement registration on the same capture.
+int dp_test_audio_timeout_and_replacement(void) {
+    DpAudioTestRecord record = {0};
+    record.signal = dispatch_semaphore_create(0);
+    DpAudioTestRecord *rec = &record;
+    DpCapture *capture = [DpCapture new];
+    capture->queue = dispatch_queue_create("deskpane.test.audio.timeout", DISPATCH_QUEUE_SERIAL);
+    capture->callbacks.ctx = rec;
+    capture->callbacks.on_event = dp_record_audio_event;
+    capture->audioOutput = 1;
+    capture->started = NO;
+    capture->audioStartTimeoutNs = 40ull * NSEC_PER_MSEC;
+    capture->audioMaxConfigRetries = 3;
+    atomic_store(&capture->desiredFps, 60);
+
+    __block uint64_t gen1Config = 0;
+    __block uint64_t gen2Config = 0;
+    capture->configSubmitHook = ^(uint64_t configGen, uint32_t fps, uint64_t audioGen, BOOL ready) {
+        (void)fps;
+        if (ready && audioGen == 1) gen1Config = configGen;
+        if (ready && audioGen == 2) gen2Config = configGen;
+        // Intentionally invoke no completion callback here to simulate a hung stream update.
+    };
+
+    __block uint64_t initialDeadline = 0;
+    dispatch_sync(capture->queue, ^{
+        [capture applyAudio:1 requested:YES authorized:YES];
+        initialDeadline = capture->audioStartDeadlineUs;
+    });
+    if (initialDeadline == 0 || gen1Config == 0) {
+        dispatch_sync(capture->queue, ^{ [capture shutdownLocked]; });
+        return 1;
+    }
+
+    // Continuous FPS overwrites while waiting must never renew the deadline.
+    for (uint32_t fps = 20; fps <= 35; fps += 5) {
+        dp_capture_set_fps((__bridge void *)capture, fps);
+        usleep(5000);
+    }
+    __block BOOL deadlineUnchanged = NO;
+    dispatch_sync(capture->queue, ^{
+        deadlineUnchanged = (capture->audioStartDeadlineUs == initialDeadline || capture->audioSettled);
+    });
+    if (!deadlineUnchanged) {
+        dispatch_sync(capture->queue, ^{ [capture shutdownLocked]; });
+        return 2;
+    }
+
+    // Wait for the per-registration timer to settle generation 1.
+    if (dispatch_semaphore_wait(rec->signal, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500ull * NSEC_PER_MSEC))) != 0) {
+        dispatch_sync(capture->queue, ^{ [capture shutdownLocked]; });
+        return 3;
+    }
+
+    __block int result = 0;
+    dispatch_sync(capture->queue, ^{
+        if (rec->failed != 1 || rec->ready != 0 || rec->last_failed_generation != 1) {
+            result = 4;
+            return;
+        }
+        if (capture->captureAudio != 0 || !capture->audioSettled || capture->audioStartTimer != nil
+            || capture->audioStartDeadlineUs != 0 || capture->audioConfigRetries != 0) {
+            result = 5;
+            return;
+        }
+        // Late config success, late config error, and late start completion for generation 1 are ignored.
+        capture->started = YES;
+        [capture handleConfigCompletionForGeneration:gen1Config fps:60 audioGeneration:1 announceAudioReady:YES error:NO nowUs:dp_now_us()];
+        [capture handleConfigCompletionForGeneration:gen1Config fps:60 audioGeneration:1 announceAudioReady:YES error:YES nowUs:dp_now_us()];
+        [capture announceAudioReadyIfReady:1];
+        if (rec->failed != 1 || rec->ready != 0) {
+            result = 6;
+            return;
+        }
+
+        // Start replacement registration 2; stale generation 1 timeout/disable/callbacks cannot affect it.
+        capture->audioStartTimeoutNs = 60ull * NSEC_PER_MSEC;
+        [capture applyAudio:2 requested:YES authorized:YES];
+        if (capture->audioGeneration != 2 || !capture->captureAudio || capture->audioSettled || gen2Config == 0) {
+            result = 7;
+            return;
+        }
+        [capture handleAudioStartTimeout:1];
+        [capture applyAudio:1 requested:NO authorized:YES];
+        [capture handleConfigCompletionForGeneration:gen1Config fps:60 audioGeneration:1 announceAudioReady:YES error:YES nowUs:dp_now_us()];
+        if (capture->audioGeneration != 2 || !capture->captureAudio || capture->audioSettled || rec->failed != 1) {
+            result = 8;
+            return;
+        }
+        // Completing generation 2 announces ready once and cancels its timer.
+        [capture handleConfigCompletionForGeneration:gen2Config fps:60 audioGeneration:2 announceAudioReady:YES error:NO nowUs:dp_now_us()];
+        if (rec->ready != 1 || rec->last_ready_generation != 2 || rec->failed != 1
+            || !capture->audioSettled || capture->audioStartTimer != nil || capture->audioStartDeadlineUs != 0) {
+            result = 9;
+            return;
+        }
+    });
+    if (result != 0) {
+        dispatch_sync(capture->queue, ^{ [capture shutdownLocked]; });
+        return result;
+    }
+
+    // Past generation 2's original 60 ms deadline, its cancelled timer must never fire.
+    usleep(90000);
+    dispatch_sync(capture->queue, ^{
+        if (rec->failed != 1 || rec->ready != 1) {
+            result = 10;
+        }
+        [capture shutdownLocked];
+    });
+    return result;
 }
 
 int dp_test_audio_plan(void) {

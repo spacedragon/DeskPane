@@ -86,6 +86,10 @@ extern "C" {
     #[cfg(test)]
     pub fn dp_test_audio_ready_generations() -> c_int;
     #[cfg(test)]
+    pub fn dp_test_audio_superseding_bounded() -> c_int;
+    #[cfg(test)]
+    pub fn dp_test_audio_timeout_and_replacement() -> c_int;
+    #[cfg(test)]
     pub fn dp_test_timestamp_monotonic() -> c_int;
     #[cfg(test)]
     pub fn dp_test_audio_gating(ctx: *mut c_void, notify: EventFn, registration_failure: c_int, generation: u64) -> c_int;
