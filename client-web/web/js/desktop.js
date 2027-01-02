@@ -19,7 +19,10 @@ export class Desktop {
   #heard;
   #health = null;
   #invalidated = false;
+  #recoveryHealth = null;
   #blockedEpoch = null;
+  #awaitingRecoveryKey = false;
+  #recoveredAt = 0;
   #audioRequested = false;
   #shown = null;
   #acked = null;
@@ -273,14 +276,32 @@ export class Desktop {
     if (this.#streaming !== null) this.#send('request_idr', { stream_id: 0, reason, ...(epoch && { epoch }) });
   }
 
+  // A key frame may recover a cleared picture only when it matches the
+  // health report that announced the Host's return: same epoch and a
+  // sequence at least as new as that health's latest. An old key frame
+  // racing the recovery has a smaller sequence, and an epoch alone
+  // cannot tell it apart because the Host reuses epochs after a Blank.
+  #isRecoveryFrame(frame) {
+    const health = this.#recoveryHealth;
+    if (!health || !frame.key || frame.epoch !== health.epoch) return false;
+    if (health.latest != null) return frame.seq >= health.latest;
+    return this.#blockedEpoch === null || frame.epoch > this.#blockedEpoch;
+  }
+
   #frame(frame) {
     this.#heard = this.#now();
-    // Frames at or below the epoch the Host last reported when the picture
-    // was cleared are from the old desktop, key frames included.
-    if (this.#blockedEpoch !== null && frame.epoch != null && frame.epoch <= this.#blockedEpoch) return;
-    // After protection or an error only a key frame can start a new
-    // picture; deltas from the cleared desktop must not redraw it.
-    if (this.#invalidated && !frame.key) return;
+    if (this.#invalidated) {
+      if (this.#isRecoveryFrame(frame)) {
+        this.#invalidated = false;
+        this.#recoveryHealth = null;
+        this.#awaitingRecoveryKey = false;
+        if (this.#streaming !== null) {
+          frame.turn = this.#turn;
+          this.#picture.accept(frame, this.#health?.epoch);
+        }
+      }
+      return;
+    }
     if (this.#streaming !== null) {
       frame.turn = this.#turn;
       this.#picture.accept(frame, this.#health?.epoch);
@@ -288,10 +309,13 @@ export class Desktop {
   }
 
   /** The picture is gone: clear it at once, drop the input token, and wait
-   *  for a key frame before anything can be shown or controlled again. */
+   *  for a health report showing the Host is back before any frame can be
+   *  shown or controlled again. */
   #invalidate(reason) {
     this.#invalidated = true;
+    this.#recoveryHealth = null;
     this.#blockedEpoch = this.#health?.epoch ?? null;
+    this.#awaitingRecoveryKey = false;
     this.#shown = this.#acked = null;
     this.#ready = false;
     this.#input.allow(null, reason);
@@ -301,9 +325,8 @@ export class Desktop {
 
   /** Called once the canvas holds the frame. */
   shown({ epoch, seq, key, turn = this.#turn }) {
-    if (this.#blockedEpoch !== null && epoch <= this.#blockedEpoch) return;
-    if (this.#invalidated && !key) return;
-    if (key) this.#invalidated = false;
+    if (this.#invalidated) return;
+    if (key) this.#awaitingRecoveryKey = false;
     const first = this.#shown === null;
     const urgent = key || this.#acked?.epoch !== epoch || this.#acked.turn !== turn;
     this.#shown = { epoch, seq, turn };
@@ -339,7 +362,16 @@ export class Desktop {
       case 'video_health':
         if (this.#stopsPending) return;
         this.#health = payload;
-        if (this.#blockedEpoch !== null && payload.epoch > this.#blockedEpoch) this.#blockedEpoch = null;
+        // The Host may be back when a health report after the clear
+        // carries an input token (or the page only watches, so no token
+        // is expected). Remember it: only a key frame matching it may
+        // redraw the cleared picture, and the epoch may be one the old
+        // picture already used.
+        if (this.#invalidated && (!this.#wanted || payload.input_epoch != null)) {
+          this.#recoveryHealth = payload;
+          this.#awaitingRecoveryKey = true;
+          this.#recoveredAt = this.#now();
+        }
         if (this.#picture.refreshPending) this.#picture.confirmRefresh(payload.epoch);
         return this.#gate();
       case 'video_stream_status':
@@ -419,6 +451,10 @@ export class Desktop {
       // can draw it. Start over on the relay with a fresh input gate.
       if (now - this.#resumedAt >= 4000) return this.#relay('stalled');
       this.#picture.ask(this.#health.epoch, 'awaiting_picture');
+    }
+    if (this.#awaitingRecoveryKey && this.#health?.epoch != null && now - this.#recoveredAt >= 400) {
+      this.#awaitingRecoveryKey = false;
+      this.#picture.ask?.(this.#health.epoch, 'awaiting_picture');
     }
     if (!this.#shown) return;
     const pending = this.#shown !== this.#acked;

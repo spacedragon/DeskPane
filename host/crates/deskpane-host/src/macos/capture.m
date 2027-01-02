@@ -486,8 +486,8 @@ int dp_audio_exclusion_available(void);
 }
 @end
 
-static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio, BOOL announced, BOOL generation_matches) {
-    return started && configured && capture_audio && !announced && generation_matches;
+static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio, BOOL announced, BOOL generation_matches, BOOL live) {
+    return live && started && configured && capture_audio && !announced && generation_matches;
 }
 
 @implementation DpCapture
@@ -580,9 +580,9 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
 // once both hold, for the registration still current, never after a stop
 // or revocation.
 - (void)announceAudioReadyIfReady:(uint64_t)generation {
-    if (atomic_load(&self->stopped) || atomic_load(&self->revoked)
-        || !dp_audio_ready_now(self->started, self->audioConfigured, self->captureAudio,
-                               self->audioReadyAnnounced, generation == self->audioGeneration)) {
+    if (!dp_audio_ready_now(self->started, self->audioConfigured, self->captureAudio,
+                            self->audioReadyAnnounced, generation == self->audioGeneration,
+                            !atomic_load(&self->stopped) && !atomic_load(&self->revoked))) {
         return;
     }
     self->audioReadyAnnounced = YES;
@@ -762,7 +762,12 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
         if (startError == nil) {
             dispatch_async(strong->queue, ^{
                 strong->started = YES;
-                [strong announceAudioReadyIfReady:generation];
+                // Announce for the registration current now, not the one
+                // captured when the stream was built: audio can register
+                // while capture is starting, and its configuration may
+                // already have completed. Liveness (stopped/revoked) is
+                // checked separately from registration validity.
+                [strong announceAudioReadyIfReady:strong->audioGeneration];
             });
             return;
         }
@@ -1412,7 +1417,7 @@ int dp_test_audio_ready_order(void) {
         for (int step = 0; step < 2; step++) {
             BOOL is_config = config_first ? step == 0 : step == 1;
             if (is_config) configured = YES; else started = YES;
-            if (dp_audio_ready_now(started, configured, capture_audio, announced, YES)) {
+            if (dp_audio_ready_now(started, configured, capture_audio, announced, YES, YES)) {
                 announced = YES;
                 ready++;
             }
@@ -1424,16 +1429,69 @@ int dp_test_audio_ready_order(void) {
     {
         BOOL started = YES, configured = NO, capture_audio = YES, announced = NO;
         uint64_t current = 1;
-        if (dp_audio_ready_now(started, configured, capture_audio, announced, 0 == current)) return 2;
+        if (dp_audio_ready_now(started, configured, capture_audio, announced, 0 == current, YES)) return 2;
         current = 2;
         announced = NO;
         configured = YES;
-        if (!dp_audio_ready_now(started, configured, capture_audio, announced, 2 == current)) return 3;
+        if (!dp_audio_ready_now(started, configured, capture_audio, announced, 2 == current, YES)) return 3;
     }
     // Failure, stop and revocation paths never announce.
-    if (dp_audio_ready_now(YES, NO, YES, NO, YES)) return 4;
-    if (dp_audio_ready_now(YES, YES, NO, NO, YES)) return 5;
-    if (dp_audio_ready_now(YES, YES, YES, YES, YES)) return 6;
+    if (dp_audio_ready_now(YES, NO, YES, NO, YES, YES)) return 4;
+    if (dp_audio_ready_now(YES, YES, NO, NO, YES, YES)) return 5;
+
+    if (dp_audio_ready_now(YES, YES, YES, NO, YES, NO)) return 7;
+    return 0;
+}
+
+typedef struct { int ready; uint64_t last_generation; } DpReadyRecord;
+static void dp_record_ready(void *ctx, int32_t code, const char *message, uint64_t generation) {
+    (void)message;
+    if (code == kDpAudioReady) {
+        DpReadyRecord *record = ctx;
+        record->ready++;
+        record->last_generation = generation;
+    }
+}
+
+// Exercises the production announce method on a real capture instance
+// with actual generations: build at 0, register 1 during startup,
+// configuration first, then start. The stale build generation must not
+// announce; the current one announces exactly once.
+int dp_test_audio_ready_generations(void) {
+    DpReadyRecord record = {0, 0};
+    DpCapture *capture = [DpCapture new];
+    capture->callbacks.ctx = &record;
+    capture->callbacks.on_event = dp_record_ready;
+    int *ready = &record.ready;
+    uint64_t *last_generation = &record.last_generation;
+    capture->captureAudio = 1;
+    capture->audioOutput = 1;
+    capture->audioGeneration = 0;
+    capture->audioGeneration = 1;
+    capture->audioReadyAnnounced = NO;
+    capture->audioConfigured = YES;
+    capture->started = NO;
+    [capture announceAudioReadyIfReady:1];
+    if (*ready != 0) return 1;
+    capture->started = YES;
+    [capture announceAudioReadyIfReady:0];
+    if (*ready != 0) return 2;
+    [capture announceAudioReadyIfReady:capture->audioGeneration];
+    if (*ready != 1 || *last_generation != 1) return 3;
+    [capture announceAudioReadyIfReady:1];
+    if (*ready != 1) return 4;
+    capture->audioGeneration = 2;
+    capture->audioReadyAnnounced = NO;
+    capture->audioConfigured = YES;
+    [capture announceAudioReadyIfReady:1];
+    if (*ready != 1) return 5;
+    [capture announceAudioReadyIfReady:2];
+    if (*ready != 2 || *last_generation != 2) return 6;
+    atomic_store(&capture->stopped, 1);
+    capture->audioGeneration = 3;
+    capture->audioReadyAnnounced = NO;
+    [capture announceAudioReadyIfReady:3];
+    if (*ready != 2) return 7;
     return 0;
 }
 

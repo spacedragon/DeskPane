@@ -806,6 +806,7 @@ mod tests {
         assert_eq!(unsafe { ffi::dp_test_idle_keeps_the_picture() }, 1);
         assert_eq!(unsafe { ffi::dp_test_audio_plan() }, 0);
         assert_eq!(unsafe { ffi::dp_test_audio_ready_order() }, 0);
+        assert_eq!(unsafe { ffi::dp_test_audio_ready_generations() }, 0, "dp_test_audio_ready_generations failed");
     }
 
     #[test]

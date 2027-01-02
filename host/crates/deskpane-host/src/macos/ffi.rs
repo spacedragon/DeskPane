@@ -77,7 +77,10 @@ extern "C" {
     pub fn dp_test_idle_keeps_the_picture() -> c_int;
     #[cfg(test)]
     pub fn dp_test_audio_plan() -> c_int;
+    #[cfg(test)]
     pub fn dp_test_audio_ready_order() -> c_int;
+    #[cfg(test)]
+    pub fn dp_test_audio_ready_generations() -> c_int;
     #[cfg(test)]
     pub fn dp_test_timestamp_monotonic() -> c_int;
     #[cfg(test)]

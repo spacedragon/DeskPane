@@ -73,11 +73,14 @@ export class Picture {
     const codec = CODECS[frame.codec];
     if (!codec) return this.on.failed('unknown');
     // A newer epoch already decoded: an older frame racing it must not
-    // redraw the current picture. The watermark survives decoder resets.
-    if (frame.epoch != null) {
-      if (this.#epochWatermark !== null && frame.epoch < this.#epochWatermark) return;
-      this.#epochWatermark = Math.max(this.#epochWatermark ?? 0, frame.epoch);
+    // redraw the current picture. The watermark survives decoder resets
+    // (including protective clears), but a frame behind by at least half
+    // of the 24-bit epoch range starts a new cycle, as after a Host
+    // restart, and resets it instead of being dropped.
+    if (frame.epoch != null && this.#epochWatermark !== null) {
+      if (frame.epoch < this.#epochWatermark && this.#epochWatermark - frame.epoch < 0x80_0000) return;
     }
+    if (frame.epoch != null) this.#epochWatermark = frame.epoch;
     this.stats.bytes += frame.data.length;
     if (this.#waiting && !frame.key) return this.ask(frame.epoch, 'waiting_for_key');
     if (frame.key) {

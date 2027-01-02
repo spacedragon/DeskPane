@@ -54,50 +54,82 @@ test('control starts only after the current desktop was shown', (t) => {
   assert.equal(s.input.epoch, 1);
 });
 
-test('a protected or failed desktop clears the picture and waits for a new key frame', (t) => {
+test('the QUIC Blank then Complete order recovers on the same epoch first frame', (t) => {
   const stops = [];
   const accepted = [];
   const picture = { stop: (options) => stops.push(options), accept: (frame) => accepted.push(frame), lost() {} };
   const s = start(t, { picture });
   s.say('video_health', health(1));
-  s.desktop.shown({ epoch: 1, seq: 4, key: true });
+  s.desktop.shown({ epoch: 1, seq: 0, key: true });
   assert.ok(s.desktop.picturing);
-  assert.equal(s.input.epoch, 1);
-  s.say('video_health', health(101, null));
+  // Blank: health moves to epoch 3 without a token, then protection.
+  s.say('video_health', health(3, null, null));
   s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
   assert.deepEqual(stops.at(-1), { clear: true });
   assert.ok(!s.desktop.picturing);
   assert.equal(s.input.epoch, null);
-  // Deltas and late key frames from the cleared desktop must not redraw it.
-  s.video({ epoch: 1, seq: 5, key: false });
-  s.video({ epoch: 100, seq: 5, key: true });
+  // Complete: health is still epoch 3, now with a token and latest 2.
+  s.say('video_health', health(3, 4, 2));
+  // An older sequence from the pre-Blank stream must not redraw it.
+  s.video({ epoch: 3, seq: 1, key: true });
   assert.equal(accepted.length, 0);
-  s.desktop.shown({ epoch: 100, seq: 5, key: true });
-  assert.ok(!s.desktop.picturing);
-  // A new key frame recovers the picture and control.
-  s.video({ epoch: 102, seq: 0, key: true });
+  // The legitimate first frame of the recovered stream displays at once.
+  s.video({ epoch: 3, seq: 2, key: true });
   assert.equal(accepted.length, 1);
-  s.say('video_health', health(102, 81));
-  s.desktop.shown({ epoch: 102, seq: 0, key: true });
+  s.desktop.shown({ epoch: 3, seq: 2, key: true });
   assert.ok(s.desktop.picturing);
-  assert.equal(s.input.epoch, 81);
+  assert.equal(s.input.epoch, 4);
 });
 
-test('a failed desktop also blocks late key frames until a newer epoch', (t) => {
+test('a new health after an error does not let an old key frame redraw', (t) => {
   const accepted = [];
   const s = start(t, { picture: { stop() {}, accept: (frame) => accepted.push(frame), lost() {} } });
   s.say('video_health', health(50));
   s.desktop.shown({ epoch: 50, seq: 1, key: true });
   s.say('video_stream_status', { stream_id: 0, state: 'error', reason: 'boom' });
   assert.ok(!s.desktop.picturing);
-  s.video({ epoch: 50, seq: 2, key: true });
-  s.desktop.shown({ epoch: 50, seq: 2, key: true });
+  s.say('video_health', health(50, 50, 2));
+  s.video({ epoch: 50, seq: 1, key: true });
+  s.desktop.shown({ epoch: 50, seq: 1, key: true });
   assert.equal(accepted.length, 0);
   assert.ok(!s.desktop.picturing);
-  s.say('video_health', health(51, 51));
-  s.video({ epoch: 51, seq: 0, key: true });
-  s.desktop.shown({ epoch: 51, seq: 0, key: true });
+  s.video({ epoch: 50, seq: 2, key: true });
+  s.desktop.shown({ epoch: 50, seq: 2, key: true });
+  assert.equal(accepted.length, 1);
   assert.ok(s.desktop.picturing);
+});
+
+test('a recovery key arriving before its health is asked for again', (t) => {
+  const accepted = [];
+  const requests = [];
+  const picture = { stop() {}, accept: (frame) => accepted.push(frame), lost() {}, ask: (...args) => requests.push(args) };
+  const s = start(t, { picture });
+  s.say('video_health', health(3));
+  s.desktop.shown({ epoch: 3, seq: 0, key: true });
+  s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
+  s.video({ epoch: 3, seq: 2, key: true });
+  assert.equal(accepted.length, 0);
+  s.say('video_health', health(3, 4, 2));
+  s.pass(400);
+  assert.deepEqual(requests, [[3, 'awaiting_picture']]);
+  s.video({ epoch: 3, seq: 2, key: true });
+  s.desktop.shown({ epoch: 3, seq: 2, key: true });
+  assert.ok(s.desktop.picturing);
+});
+
+test('a restarted Host with a low epoch recovers after a protected desktop', (t) => {
+  const accepted = [];
+  const s = start(t, { picture: { stop() {}, accept: (frame) => accepted.push(frame), lost() {} } });
+  s.say('video_health', health(105, 105));
+  s.desktop.shown({ epoch: 105, seq: 1, key: true });
+  s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
+  assert.ok(!s.desktop.picturing);
+  s.say('video_health', health(1, 1, 0));
+  s.video({ epoch: 1, seq: 0, key: true });
+  s.desktop.shown({ epoch: 1, seq: 0, key: true });
+  assert.equal(accepted.length, 1);
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, 1);
 });
 
 test('returning to the page restarts audio the Host ended with the video', (t) => {
