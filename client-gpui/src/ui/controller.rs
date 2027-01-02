@@ -3894,6 +3894,7 @@ impl AppController {
         let client_id = self.store_data.client_id.clone();
         let client_name = self.store_data.client_name.clone();
         let transport = self.host_client.transport();
+        let requested_ids = window_ids.clone();
         cx.spawn(async move |weak, cx| {
             let fetched = crate::transport::client::shared_runtime()
                 .spawn(crate::remote_app::fetch_remote_app_snapshots(
@@ -3919,7 +3920,7 @@ impl AppController {
             let _ = weak.update(cx, |ctrl, cx| {
                 if ctrl
                     .remote_app_manager
-                    .finish_snapshot_fetch(&host_id, generation, rendered)
+                    .finish_snapshot_fetch(&host_id, generation, &requested_ids, rendered)
                 {
                     cx.notify();
                 }

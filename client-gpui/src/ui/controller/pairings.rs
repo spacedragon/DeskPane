@@ -355,5 +355,7 @@ impl AppController {
             assert!(written.result.is_ok());
         }
         self.sync_pairing_records();
+        self.prefs
+            .initialize_profiles(&self.store_data.hosts, Default::default());
     }
 }

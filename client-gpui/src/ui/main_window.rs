@@ -72,10 +72,11 @@ pub struct MainWindowView {
     unpair: Option<UnpairDialog>,
 
     // Remote app launcher modal (`+` tile) and right-click context menu
-    app_launcher_open: bool,
+    app_launcher_host_id: Option<String>,
     app_launcher_search: Entity<InputState>,
     app_launcher_query: String,
     tile_context_menu: Option<super::remote_apps_panel::AppTileContextMenu>,
+    tile_menu_focus: FocusHandle,
 
     // Audio volume slider in Capture Card / Settings view
     audio_volume_slider: Entity<SliderState>,
@@ -270,17 +271,18 @@ fn frosted_preview_image_bounds(
     ObjectFit::Cover.get_bounds(bounds, image_size)
 }
 
-/// Draws the frosted preview cropped to the card. `paint_image` receives the
-/// card bounds first and the cover bounds second, so it paints only the
-/// central sub-tile that fits; the card's `overflow_hidden` keeps the
-/// rounded top corners. `img` would grow past the card instead.
-pub(super) fn still_picture(image: std::sync::Arc<RenderImage>) -> Canvas<()> {
+/// Draws the frosted preview cropped to the card with rounded `corners` so
+/// images never bleed past the card's rounded border radius.
+pub(super) fn still_picture(
+    image: std::sync::Arc<RenderImage>,
+    corners: Corners<Pixels>,
+) -> Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let target = frosted_preview_image_bounds(bounds, image.size(0));
             if let Err(error) =
-                window.paint_image(bounds, target, Corners::default(), image, 0, false)
+                window.paint_image(bounds, target, corners, image, 0, false)
             {
                 tracing::warn!(%error, "the frosted preview was not drawn");
             } else {
@@ -463,10 +465,11 @@ impl MainWindowView {
             lan_error: None,
             presence: presence::Presence::start(window, cx),
             unpair: None,
-            app_launcher_open: false,
+            app_launcher_host_id: None,
             app_launcher_search,
             app_launcher_query: String::new(),
             tile_context_menu: None,
+            tile_menu_focus: cx.focus_handle(),
             audio_volume_slider,
             _subscriptions: vec![
                 ctrl_obs,
@@ -487,9 +490,17 @@ impl MainWindowView {
         if self.pairing.open || self.unpair.is_some() {
             return;
         }
+        let Some(host_id) = self
+            .controller
+            .read(cx)
+            .selected_host()
+            .map(|h| h.host_id.clone())
+        else {
+            return;
+        };
         self.popover = OpenPopover::None;
         self.tile_context_menu = None;
-        self.app_launcher_open = true;
+        self.app_launcher_host_id = Some(host_id);
         self.app_launcher_query.clear();
         self.app_launcher_search.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -499,8 +510,7 @@ impl MainWindowView {
     }
 
     fn close_app_launcher(&mut self, cx: &mut Context<Self>) {
-        if self.app_launcher_open {
-            self.app_launcher_open = false;
+        if self.app_launcher_host_id.take().is_some() {
             cx.notify();
         }
     }
@@ -508,10 +518,12 @@ impl MainWindowView {
     fn open_tile_context_menu(
         &mut self,
         menu: super::remote_apps_panel::AppTileContextMenu,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.popover = OpenPopover::None;
         self.tile_context_menu = Some(menu);
+        window.focus(&self.tile_menu_focus, cx);
         cx.notify();
     }
 
@@ -521,11 +533,46 @@ impl MainWindowView {
         }
     }
 
+    pub(super) fn dismiss_remote_app_overlays_for_host(&mut self, host_id: &str) {
+        if self.app_launcher_host_id.as_deref() == Some(host_id) {
+            self.app_launcher_host_id = None;
+        }
+        if self
+            .tile_context_menu
+            .as_ref()
+            .is_some_and(|menu| menu.host_id == host_id)
+        {
+            self.tile_context_menu = None;
+        }
+    }
+
+    fn reconcile_remote_app_overlays(&mut self, cx: &App) {
+        let ctrl = self.controller.read(cx);
+        let selected_id = ctrl.selected_host().map(|h| h.host_id.as_str());
+        let is_valid = |id: &str| {
+            self.nav == SidebarNav::DeviceDetail
+                && selected_id == Some(id)
+                && ctrl.store_data.hosts.iter().any(|h| h.host_id == id)
+                && self.host_status(id, ctrl) != HostStatus::NotFound
+        };
+        let keep_launcher = self.app_launcher_host_id.as_deref().is_some_and(&is_valid);
+        let keep_menu = self
+            .tile_context_menu
+            .as_ref()
+            .is_some_and(|menu| is_valid(&menu.host_id));
+        if !keep_launcher {
+            self.app_launcher_host_id = None;
+        }
+        if !keep_menu {
+            self.tile_context_menu = None;
+        }
+    }
+
     fn navigate(&mut self, next: SidebarNav, cx: &mut Context<Self>) {
         if self.nav == SidebarNav::LocalHost && next != SidebarNav::LocalHost {
             self.local_host.update(cx, |panel, _| panel.leave_access());
         }
-        self.app_launcher_open = false;
+        self.app_launcher_host_id = None;
         self.tile_context_menu = None;
         self.nav = next;
     }
@@ -1043,7 +1090,20 @@ impl MainWindowView {
                                                 .size_full(),
                                         )
                                     })
-                                    .when_some(preview, |el, (image, _)| el.child(still_picture(image).size_full()))
+                                    .when_some(preview, |el, (image, _)| {
+                                        el.child(
+                                            still_picture(
+                                                image,
+                                                Corners {
+                                                    top_left: px(11.),
+                                                    top_right: px(11.),
+                                                    bottom_left: px(0.),
+                                                    bottom_right: px(0.),
+                                                },
+                                            )
+                                            .size_full(),
+                                        )
+                                    })
                                     // Scrim overlay for CTA and caption contrast
                                     .child(
                                         div()
@@ -2387,7 +2447,7 @@ impl MainWindowView {
     fn select_device(&mut self, host_id: String, cx: &mut Context<Self>) {
         self.navigate(SidebarNav::DeviceDetail, cx);
         self.popover = OpenPopover::None;
-        self.app_launcher_open = false;
+        self.app_launcher_host_id = None;
         self.tile_context_menu = None;
         self.controller.update(cx, |ctrl, cx| {
             ctrl.select_host(host_id);
@@ -2401,7 +2461,7 @@ impl MainWindowView {
             return;
         }
         self.popover = OpenPopover::None;
-        self.app_launcher_open = false;
+        self.app_launcher_host_id = None;
         self.tile_context_menu = None;
         self.unpair = UnpairDialog::new(host_id, &self.controller.read(cx).store_data.hosts);
         cx.notify();
@@ -2411,6 +2471,7 @@ impl MainWindowView {
         let menu = self.tile_context_menu.as_ref()?;
         Some(super::remote_apps_panel::render_tile_context_menu(
             menu,
+            &self.tile_menu_focus,
             window,
             &self.controller,
             cx,
@@ -2419,10 +2480,13 @@ impl MainWindowView {
     }
 
     fn render_app_launcher_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.app_launcher_open {
-            return None;
-        }
-        let host = self.controller.read(cx).selected_host().cloned()?;
+        let expected_host = self.app_launcher_host_id.as_deref()?;
+        let host = self
+            .controller
+            .read(cx)
+            .selected_host()
+            .filter(|h| h.host_id == expected_host)
+            .cloned()?;
         Some(super::remote_apps_panel::render_app_launcher_modal(
             &host,
             &self.controller,
@@ -2459,6 +2523,7 @@ impl MainWindowView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_remote_app_overlays_for_host(&event.host_id);
         UnpairDialog::finish(&mut self.unpair, &event.host_id, event.saved);
         if let Some(dialog) = &mut self.unpair {
             dialog.refresh(&self.controller.read(cx).store_data.hosts);
@@ -2469,6 +2534,7 @@ impl MainWindowView {
 
 impl Render for MainWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reconcile_remote_app_overlays(cx);
         #[cfg(target_os = "linux")]
         if self.access_title != (self.nav == SidebarNav::LocalHost) {
             self.access_title = !self.access_title;
@@ -2526,6 +2592,15 @@ impl Render for MainWindowView {
             .text_size(px(14.0))
             .flex()
             .overflow_hidden()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key.as_str() == "escape"
+                    && (this.tile_context_menu.take().is_some()
+                        || this.app_launcher_host_id.take().is_some())
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(self.render_sidebar(cx))
             .child(content)
             .children(self.render_popovers(cx))

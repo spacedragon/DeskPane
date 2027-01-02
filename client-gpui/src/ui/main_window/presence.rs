@@ -158,6 +158,11 @@ impl Presence {
         self.checked
             .is_none_or(|at| at.elapsed().map_or(true, |elapsed| elapsed >= age))
     }
+
+    #[cfg(test)]
+    pub(super) fn record_for_test(&mut self, host_id: &str, reach: Reach) {
+        self.answers.record(host_id.to_string(), reach);
+    }
 }
 
 impl MainWindowView {
@@ -324,6 +329,9 @@ impl MainWindowView {
                         return;
                     }
                     let shown = view.presence.answers.record(host.clone(), reach);
+                    if shown == Reach::NotFound {
+                        view.dismiss_remote_app_overlays_for_host(&host);
+                    }
                     view.controller.update(cx, |ctrl, cx| {
                         match shown {
                             Reach::Online if reach == Reach::Online => ctrl.host_online(&host, route.clone()),

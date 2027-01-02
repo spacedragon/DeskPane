@@ -221,3 +221,122 @@ fn without_a_picture_the_page_offers_the_terminal_and_files() {
         assert_eq!(probe.0, [Terminal, Files, Terminal, Files, Settings]);
     });
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn remote_app_overlays_close_when_host_goes_offline_or_is_removed() {
+    use super::super::remote_apps_panel::{AppTileContextMenu, TileMenuAction};
+    use super::{AppController, MainWindowView};
+    use crate::{
+        bridge::NativeBridge, model::store::PairedHostRecord,
+        platform::local_host::LocalHostControl, transport::presence::Reach,
+        ui::local_host::LocalHostPanel,
+    };
+    use gpui_kit::AppContext as _;
+    use std::sync::Arc;
+
+    const CHILD: &str = "MAIN_WINDOW_OVERLAY_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("profile")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("ui::main_window::tests::remote_app_overlays_close_when_host_goes_offline_or_is_removed")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .env(crate::platform::PROFILE_VAR, dir.path().join("profile"))
+            .env("HOME", dir.path())
+            .env("DESKPANE_LOOPBACK_ONLY", "1")
+            .env_remove("DESKPANE_PASTEBOARD")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
+    NativeBridge::isolate_test_process();
+
+    let mut app = TestAppContext::single();
+    app.executor().allow_parking();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let pin = deskpane_iroh::SecretKey::generate().public().to_string();
+    let host = PairedHostRecord {
+        host_id: format!("iroh:{pin}"),
+        host_name: "WinHost".into(),
+        address: "127.0.0.1".into(),
+        port: 1,
+        cert_fingerprint: pin,
+        auth_token: "tok".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+    ctrl.update(&mut app, |c, _| {
+        c.pair_now(host.clone());
+        c.select_host(host.host_id.clone());
+    });
+    let local_host = app.new(|cx| LocalHostPanel::new(Arc::new(LocalHostControl::default()), cx));
+    let (view, cx) = app.add_window_view(|window, cx| {
+        MainWindowView::new(ctrl.clone(), local_host, window, cx)
+    });
+    cx.run_until_parked();
+
+    let sample_menu = || AppTileContextMenu {
+        host_id: host.host_id.clone(),
+        position: point(px(100.), px(100.)),
+        action: TileMenuAction::OpenWindow {
+            window_id: "win:1".into(),
+            open_session_id: None,
+            attachable: true,
+            unavailable_message: String::new(),
+        },
+        favorite: None,
+    };
+
+    // 1. Both overlays stay open while host is online and selected.
+    view.update(cx, |v, cx| {
+        v.presence.record_for_test(&host.host_id, Reach::Online);
+        v.app_launcher_host_id = Some(host.host_id.clone());
+        v.tile_context_menu = Some(sample_menu());
+        v.reconcile_remote_app_overlays(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.app_launcher_host_id.is_some());
+        assert!(v.tile_context_menu.is_some());
+    });
+
+    // 2. Host goes offline -> both overlays close automatically.
+    view.update(cx, |v, cx| {
+        v.presence.record_for_test(&host.host_id, Reach::NotFound);
+        v.presence.record_for_test(&host.host_id, Reach::NotFound);
+        v.reconcile_remote_app_overlays(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.app_launcher_host_id.is_none());
+        assert!(v.tile_context_menu.is_none());
+    });
+
+    // 3. Reopen while online, then remove/unpair host -> both overlays close automatically.
+    view.update(cx, |v, cx| {
+        v.presence.record_for_test(&host.host_id, Reach::Online);
+        v.app_launcher_host_id = Some(host.host_id.clone());
+        v.tile_context_menu = Some(sample_menu());
+        v.reconcile_remote_app_overlays(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.app_launcher_host_id.is_some());
+        assert!(v.tile_context_menu.is_some());
+    });
+    ctrl.update(cx, |c, _| {
+        c.store_data.hosts.retain(|h| h.host_id != host.host_id);
+        c.selected_host_id = None;
+    });
+    view.update(cx, |v, cx| {
+        v.reconcile_remote_app_overlays(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.app_launcher_host_id.is_none());
+        assert!(v.tile_context_menu.is_none());
+    });
+}

@@ -298,10 +298,16 @@ pub struct MockRemoteAppState {
     pub synthesize_snapshots: bool,
     /// Optional delay inside `capture_window_snapshot` for concurrency/timeout tests.
     pub snapshot_delay: Option<Duration>,
+    /// Window IDs passed to `capture_window_snapshot` (for asserting stuck windows are skipped).
+    pub snapshot_calls: Vec<String>,
 }
+
+pub type MockSnapshotHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct MockRemoteAppBackend {
     pub state: Mutex<MockRemoteAppState>,
+    /// Optional per-call hook invoked inside `capture_window_snapshot` (outside `state` lock).
+    pub on_snapshot: Mutex<Option<MockSnapshotHook>>,
 }
 
 impl Default for MockRemoteAppBackend {
@@ -378,12 +384,14 @@ impl MockRemoteAppBackend {
             window_snapshots: HashMap::new(),
             synthesize_snapshots: true,
             snapshot_delay: None,
+            snapshot_calls: Vec::new(),
         };
         st.window_ids
             .insert(0x1000, "win:00001000:4100:1".into());
         st.window_app_ids.insert(0x1000, "app:notepad".into());
         Self {
             state: Mutex::new(st),
+            on_snapshot: Mutex::new(None),
         }
     }
 
@@ -645,8 +653,10 @@ impl RemoteAppBackend for MockRemoteAppBackend {
     }
 
     fn capture_window_snapshot(&self, window_id: &str) -> Option<deskpane_protocol::PreviewImage> {
+        let hook = self.on_snapshot.lock().unwrap().clone();
         let (delay, explicit, synthetic) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            st.snapshot_calls.push(window_id.to_string());
             let node = Self::find_by_window_id(&st, window_id)?;
             if !node.is_visible
                 || node.is_minimized
@@ -666,6 +676,9 @@ impl RemoteAppBackend for MockRemoteAppBackend {
             };
             (st.snapshot_delay, explicit, synthetic)
         };
+        if let Some(hook) = hook {
+            hook(window_id);
+        }
         if let Some(d) = delay {
             std::thread::sleep(d);
         }

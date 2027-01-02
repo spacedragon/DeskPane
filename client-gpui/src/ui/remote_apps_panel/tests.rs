@@ -405,7 +405,7 @@ fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
                 &self.0,
                 cx,
                 |_, _, _| {},
-                |_, _, _| {},
+                |_, _, _, _| {},
             ))
         }
     }
@@ -999,7 +999,7 @@ fn hero_strip_hides_on_unsupported_host_and_enforces_star_a11y_and_launcher_inte
                     this.launcher_open = true;
                     cx.notify();
                 },
-                |this, _, cx| {
+                |this, _, _, cx| {
                     this.opened_menus += 1;
                     cx.notify();
                 },
@@ -1337,4 +1337,179 @@ fn launcher_star_toggles_favorite_without_launching_and_favorite_tile_retries_af
     }
     assert_eq!(manager.list_remote_app_sessions().len(), 1);
     manager.disconnect_host_sessions(&record.host_id);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn multi_window_same_app_tiles_distinguish_labels_and_escape_closes_context_menu() {
+    use deskpane_protocol::{RemoteAppEntry, RemoteWindowInfo};
+    use gpui_kit::{AppContext as _, FocusHandle, KeyDownEvent, Keystroke};
+
+    if !isolated_child(
+        "multi_window_same_app_tiles_distinguish_labels_and_escape_closes_context_menu",
+    ) {
+        return;
+    }
+
+    struct OverlayHarness {
+        ctrl: Entity<AppController>,
+        host: PairedHostRecord,
+        menu: Option<AppTileContextMenu>,
+        menu_focus: FocusHandle,
+    }
+
+    impl Render for OverlayHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let strip = render_hero_app_strip(
+                &self.host,
+                &self.ctrl,
+                cx,
+                |_, _, _| {},
+                |this, menu, window, cx| {
+                    this.menu = Some(menu);
+                    window.focus(&this.menu_focus, cx);
+                    cx.notify();
+                },
+            );
+            let menu_el = self.menu.as_ref().map(|menu| {
+                render_tile_context_menu(
+                    menu,
+                    &self.menu_focus,
+                    window,
+                    &self.ctrl,
+                    cx,
+                    |this, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    },
+                )
+            });
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .children(strip)
+                .children(menu_el)
+        }
+    }
+
+    let mut app = TestAppContext::single();
+    app.executor().allow_parking();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let pin = deskpane_iroh::SecretKey::generate().public().to_string();
+    let host = PairedHostRecord {
+        host_id: format!("iroh:{pin}"),
+        host_name: "WinHost".into(),
+        address: "127.0.0.1".into(),
+        port: 1,
+        cert_fingerprint: pin,
+        auth_token: "tok".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+    let manager = ctrl.update(&mut app, |c, _| {
+        c.pair_now(host.clone());
+        c.remote_app_manager.clone()
+    });
+
+    let make_win = |wid: &str, title: &str| RemoteWindowInfo {
+        window_id: wid.into(),
+        hwnd: 1,
+        pid: 100,
+        app_id: Some("app:vscode".into()),
+        app_name: "Visual Studio Code".into(),
+        title: title.into(),
+        x: 0,
+        y: 0,
+        width: 1200,
+        height: 800,
+        dpi_scale: 1.0,
+        minimized: false,
+        elevated: false,
+        protected: false,
+        attachable: true,
+        unavailable_reason: None,
+        composite_rect: None,
+    };
+
+    let req = manager.begin_catalog(&host, "");
+    manager.finish_catalog(
+        &req,
+        &Ok(crate::remote_app::RemoteAppInventory {
+            host_id: host.host_id.clone(),
+            apps: vec![RemoteAppEntry {
+                app_id: "app:vscode".into(),
+                name: "Visual Studio Code".into(),
+                publisher: Some("Microsoft".into()),
+                category: None,
+                launchable: true,
+            }],
+            windows: vec![
+                make_win("win:1", "DeskPane — Visual Studio Code"),
+                make_win("win:2", "settings.json — Visual Studio Code"),
+            ],
+            supports_process_audio: true,
+            supports_app_snapshots: true,
+            refreshed_at: std::time::Instant::now(),
+        }),
+    );
+
+    let (view, cx) = app.add_window_view(|_, cx| OverlayHarness {
+        ctrl: ctrl.clone(),
+        host: host.clone(),
+        menu: None,
+        menu_focus: cx.focus_handle(),
+    });
+    cx.simulate_resize(size(px(640.), px(420.)));
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    assert!(
+        tree.contains(&tr::remote_app_open_tile("DeskPane — Visual Studio Code")),
+        "first multi-window tile must expose distinct window label in aria_label: {tree}"
+    );
+    assert!(
+        tree.contains(&tr::remote_app_open_tile("settings.json — Visual Studio Code")),
+        "second multi-window tile must expose distinct window label in aria_label: {tree}"
+    );
+
+    // Open the context menu, focus it, and press Escape to dismiss.
+    view.update_in(cx, |this, window, cx| {
+        this.menu = Some(AppTileContextMenu {
+            host_id: this.host.host_id.clone(),
+            position: point(px(120.), px(120.)),
+            action: TileMenuAction::OpenWindow {
+                window_id: "win:1".into(),
+                open_session_id: None,
+                attachable: true,
+                unavailable_message: String::new(),
+            },
+            favorite: Some(TileFavoriteTarget {
+                app_id: "app:vscode".into(),
+                name: "Visual Studio Code".into(),
+                is_favorite: false,
+            }),
+        });
+        window.focus(&this.menu_focus, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.menu.is_some()));
+
+    let esc = cx.update(|_, cx| Keystroke::parse_with_os("escape", cx.platform_info().os).unwrap());
+    cx.simulate_event(KeyDownEvent {
+        keystroke: esc,
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |v, _| v.menu.is_none()),
+        "pressing Escape must dismiss the right-click tile context menu"
+    );
 }

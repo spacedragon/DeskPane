@@ -37,6 +37,72 @@ pub(crate) fn remote_app_display_title(window: &RemoteWindowInfo) -> String {
     }
 }
 
+/// Grouping key used to detect when the same application has multiple running
+/// windows on a Host so their tiles display distinguishing window labels.
+pub(crate) fn running_window_app_group_key(win: &RemoteWindowInfo) -> String {
+    if let Some(app_id) = win.app_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        format!("id:{app_id}")
+    } else {
+        format!("name:{}", win.app_name.trim().to_ascii_lowercase())
+    }
+}
+
+/// Concise tile label for a running window.
+/// - Single window of an app: shows `app_name` (falling back to `title`).
+/// - Multiple windows of the same app: surfaces the distinguishing window title
+///   (putting the unique suffix first if `title` starts with `app_name`), or
+///   falls back to `"{app_name} #{index}"` when titles are identical/empty.
+pub(crate) fn running_window_tile_label(
+    win: &RemoteWindowInfo,
+    same_app_count: usize,
+    same_app_index: usize,
+) -> String {
+    let app = win.app_name.trim();
+    let title = win.title.trim();
+    let base = if !app.is_empty() { app } else { title };
+    if same_app_count <= 1 {
+        return base.to_string();
+    }
+    if title.is_empty() || title.eq_ignore_ascii_case(app) {
+        return format!("{base} #{same_app_index}");
+    }
+    if !app.is_empty() {
+        let lower_title = title.to_ascii_lowercase();
+        let lower_app = app.to_ascii_lowercase();
+        for sep in [" - ", " — ", " – ", ": ", " · "] {
+            let prefix = format!("{lower_app}{sep}");
+            if lower_title.starts_with(&prefix) {
+                let suffix = title[app.len() + sep.len()..].trim();
+                if !suffix.is_empty() {
+                    return format!("{suffix} · {app}");
+                }
+            }
+        }
+    }
+    title.to_string()
+}
+
+/// Hover tooltip for a running window tile: always reveals the full window
+/// title alongside the app name (if distinct) and any minimized/restricted state.
+pub(crate) fn running_window_tooltip(win: &RemoteWindowInfo) -> String {
+    let app = win.app_name.trim();
+    let title = win.title.trim();
+    let header = if title.is_empty() {
+        app.to_string()
+    } else if app.is_empty() || title.to_ascii_lowercase().contains(&app.to_ascii_lowercase()) {
+        title.to_string()
+    } else {
+        format!("{title} — {app}")
+    };
+    if let Some(reason) = &win.unavailable_reason {
+        format!("{header} · {}", deskpane_i18n::peer_message(reason))
+    } else if win.minimized {
+        format!("{header} · {}", deskpane_i18n::app_window_minimized())
+    } else {
+        header
+    }
+}
+
 pub use catalog::{fetch_remote_app_inventory, fetch_remote_app_snapshots};
 pub use favorites::{FavoriteApp, RemoteAppFavoritesStore};
 pub use session::{AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle};
@@ -365,6 +431,46 @@ fn catalog_retry_backoff(failures: u32) -> Duration {
     Duration::from_secs((5u64 << shift).min(60))
 }
 
+/// Bounded backoff before retrying a window whose snapshot previously returned
+/// `None` or failed (e.g. transient timeout or locked screen).
+fn snapshot_retry_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(2);
+    Duration::from_secs((15u64 << shift).min(60))
+}
+
+enum CachedWindowSnapshot {
+    Ready(Arc<RenderImage>),
+    Missing {
+        retry_after: Instant,
+        attempts: u32,
+    },
+}
+
+impl CachedWindowSnapshot {
+    fn into_image(self) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Ready(image) => Some(image),
+            Self::Missing { .. } => None,
+        }
+    }
+
+    fn take_image(&mut self) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Ready(_) => {
+                let old = std::mem::replace(
+                    self,
+                    Self::Missing {
+                        retry_after: Instant::now(),
+                        attempts: 0,
+                    },
+                );
+                old.into_image()
+            }
+            Self::Missing { .. } => None,
+        }
+    }
+}
+
 struct CatalogEntry {
     // Each request owns a fresh allocation, even if the same credentials
     // are restored after unpairing. Only the latest request can publish.
@@ -394,10 +500,10 @@ struct ManagerState {
     last_panel_launch: Option<(String, String)>,
     catalog_failures: HashMap<String, u32>,
     catalog_retry_after: HashMap<String, Instant>,
-    /// In-memory per-host window snapshots (`None` means Host reported uncapturable).
-    window_snapshots: HashMap<String, HashMap<String, Option<Arc<RenderImage>>>>,
-    /// Host IDs currently running a background snapshot fetch (at most 1 per host).
-    snapshot_in_flight: HashSet<String>,
+    /// In-memory per-host window snapshots (with retry backoff for transient misses).
+    window_snapshots: HashMap<String, HashMap<String, CachedWindowSnapshot>>,
+    /// Active background snapshot fetch per host, keyed by its owning generation.
+    snapshot_in_flight: HashMap<String, u64>,
     /// Monotonic generation per host so stale snapshot replies after refresh/offline are ignored.
     snapshot_gen: HashMap<String, u64>,
     /// Retired GPUI `RenderImage`s waiting to be dropped from the window image atlas.
@@ -431,7 +537,7 @@ impl RemoteAppManager {
                 catalog_failures: HashMap::new(),
                 catalog_retry_after: HashMap::new(),
                 window_snapshots: HashMap::new(),
-                snapshot_in_flight: HashSet::new(),
+                snapshot_in_flight: HashMap::new(),
                 snapshot_gen: HashMap::new(),
                 retired_images: Vec::new(),
                 favorite_launches: HashMap::new(),
@@ -501,7 +607,7 @@ impl RemoteAppManager {
         for host_id in removed_hosts {
             if let Some(snaps) = st.window_snapshots.remove(&host_id) {
                 st.retired_images
-                    .extend(snaps.into_values().flatten());
+                    .extend(snaps.into_values().filter_map(CachedWindowSnapshot::into_image));
             }
             st.snapshot_in_flight.remove(&host_id);
             st.favorite_launches.remove(&host_id);
@@ -509,12 +615,10 @@ impl RemoteAppManager {
     }
 
     pub(crate) fn window_snapshot(&self, host_id: &str, window_id: &str) -> Option<Arc<RenderImage>> {
-        self.state
-            .lock()
-            .window_snapshots
-            .get(host_id)?
-            .get(window_id)?
-            .clone()
+        match self.state.lock().window_snapshots.get(host_id)?.get(window_id)? {
+            CachedWindowSnapshot::Ready(image) => Some(image.clone()),
+            CachedWindowSnapshot::Missing { .. } => None,
+        }
     }
 
     pub(crate) fn clear_host_snapshots(&self, host_id: &str) -> u64 {
@@ -524,7 +628,8 @@ impl RemoteAppManager {
         let next = *generation;
         st.snapshot_in_flight.remove(host_id);
         if let Some(snaps) = st.window_snapshots.remove(host_id) {
-            st.retired_images.extend(snaps.into_values().flatten());
+            st.retired_images
+                .extend(snaps.into_values().filter_map(CachedWindowSnapshot::into_image));
         }
         next
     }
@@ -534,11 +639,11 @@ impl RemoteAppManager {
         let mut st = self.state.lock();
         let mut retired = Vec::new();
         if let Some(snaps) = st.window_snapshots.get_mut(host_id) {
-            snaps.retain(|wid, img| {
+            snaps.retain(|wid, entry| {
                 if live.contains(wid.as_str()) {
                     true
                 } else {
-                    if let Some(image) = img.take() {
+                    if let Some(image) = entry.take_image() {
                         retired.push(image);
                     }
                     false
@@ -549,15 +654,24 @@ impl RemoteAppManager {
     }
 
     /// Returns up to `REMOTE_APP_MAX_SNAPSHOT_WINDOWS` attachable, non-minimized
-    /// windows that do not yet have a cached snapshot entry, reserving the single
-    /// per-host in-flight fetch slot if any work is needed.
+    /// windows that need a snapshot (never captured yet, or past retry backoff),
+    /// reserving the single per-host in-flight fetch slot for the current generation.
     pub(crate) fn begin_snapshot_fetch(
         &self,
         host_id: &str,
         windows: &[RemoteWindowInfo],
     ) -> Option<(u64, Vec<String>)> {
+        self.begin_snapshot_fetch_at(host_id, windows, Instant::now())
+    }
+
+    pub(crate) fn begin_snapshot_fetch_at(
+        &self,
+        host_id: &str,
+        windows: &[RemoteWindowInfo],
+        now: Instant,
+    ) -> Option<(u64, Vec<String>)> {
         let mut st = self.state.lock();
-        if st.snapshot_in_flight.contains(host_id) {
+        if st.snapshot_in_flight.contains_key(host_id) {
             return None;
         }
         let cached = st.window_snapshots.get(host_id);
@@ -569,16 +683,22 @@ impl RemoteAppManager {
             if !win.attachable || win.minimized || win.protected || win.elevated {
                 continue;
             }
-            if cached.is_some_and(|m| m.contains_key(&win.window_id)) {
-                continue;
+            if let Some(entry) = cached.and_then(|m| m.get(&win.window_id)) {
+                match entry {
+                    CachedWindowSnapshot::Ready(_) => continue,
+                    CachedWindowSnapshot::Missing { retry_after, .. } if now < *retry_after => {
+                        continue;
+                    }
+                    CachedWindowSnapshot::Missing { .. } => {}
+                }
             }
             needed.push(win.window_id.clone());
         }
         if needed.is_empty() {
             return None;
         }
-        st.snapshot_in_flight.insert(host_id.to_string());
         let generation = *st.snapshot_gen.entry(host_id.to_string()).or_insert(0);
+        st.snapshot_in_flight.insert(host_id.to_string(), generation);
         Some((generation, needed))
     }
 
@@ -586,10 +706,26 @@ impl RemoteAppManager {
         &self,
         host_id: &str,
         generation: u64,
+        requested_ids: &[String],
         snapshots: HashMap<String, Option<Arc<RenderImage>>>,
     ) -> bool {
+        self.finish_snapshot_fetch_at(host_id, generation, requested_ids, snapshots, Instant::now())
+    }
+
+    pub(crate) fn finish_snapshot_fetch_at(
+        &self,
+        host_id: &str,
+        generation: u64,
+        requested_ids: &[String],
+        mut snapshots: HashMap<String, Option<Arc<RenderImage>>>,
+        now: Instant,
+    ) -> bool {
         let mut st = self.state.lock();
-        st.snapshot_in_flight.remove(host_id);
+        // Only clear the in-flight marker if it still belongs to THIS generation;
+        // a late reply after `clear_host_snapshots` must never clear a newer fetch.
+        if st.snapshot_in_flight.get(host_id).copied() == Some(generation) {
+            st.snapshot_in_flight.remove(host_id);
+        }
         let current_gen = st.snapshot_gen.get(host_id).copied().unwrap_or(0);
         if current_gen != generation {
             st.retired_images.extend(snapshots.into_values().flatten());
@@ -597,8 +733,44 @@ impl RemoteAppManager {
         }
         let mut retired = Vec::new();
         let entry = st.window_snapshots.entry(host_id.to_string()).or_default();
+        for wid in requested_ids {
+            match snapshots.remove(wid).flatten() {
+                Some(img) => {
+                    if let Some(old) = entry
+                        .insert(wid.clone(), CachedWindowSnapshot::Ready(img))
+                        .and_then(CachedWindowSnapshot::into_image)
+                    {
+                        retired.push(old);
+                    }
+                }
+                None => {
+                    let prev_attempts = match entry.get(wid) {
+                        Some(CachedWindowSnapshot::Missing { attempts, .. }) => *attempts,
+                        _ => 0,
+                    };
+                    let attempts = prev_attempts.saturating_add(1);
+                    let retry_after = now + snapshot_retry_backoff(attempts);
+                    if let Some(old) = entry
+                        .insert(
+                            wid.clone(),
+                            CachedWindowSnapshot::Missing {
+                                retry_after,
+                                attempts,
+                            },
+                        )
+                        .and_then(CachedWindowSnapshot::into_image)
+                    {
+                        retired.push(old);
+                    }
+                }
+            }
+        }
         for (wid, img) in snapshots {
-            if let Some(Some(old)) = entry.insert(wid, img) {
+            if let Some(img) = img
+                && let Some(old) = entry
+                    .insert(wid, CachedWindowSnapshot::Ready(img))
+                    .and_then(CachedWindowSnapshot::into_image)
+            {
                 retired.push(old);
             }
         }
@@ -949,7 +1121,8 @@ impl RemoteAppManager {
             *generation = generation.wrapping_add(1);
             st.snapshot_in_flight.remove(host_id);
             if let Some(snaps) = st.window_snapshots.remove(host_id) {
-                st.retired_images.extend(snaps.into_values().flatten());
+                st.retired_images
+                    .extend(snaps.into_values().filter_map(CachedWindowSnapshot::into_image));
             }
             let ids: Vec<String> = st
                 .sessions
@@ -1343,5 +1516,127 @@ mod tests {
         assert!(manager.begin_favorite_launch("h1", "app:notes", 1));
         manager.finish_favorite_launch("h1", "app:notes", None);
         assert!(!manager.favorite_launch_states("h1").contains_key("app:notes"));
+    }
+
+    #[test]
+    fn missing_window_snapshot_backs_off_then_retries_and_upgrades_to_ready() {
+        let manager = test_manager();
+        let win = window("Editor", "VS Code");
+        let wins = vec![win.clone()];
+        let t0 = Instant::now();
+
+        let (gen0, ids0) = manager.begin_snapshot_fetch_at("h1", &wins, t0).unwrap();
+        assert_eq!(ids0, vec![win.window_id.clone()]);
+        // Transient miss (e.g. locked screen / timeout -> None).
+        assert!(manager.finish_snapshot_fetch_at(
+            "h1",
+            gen0,
+            &ids0,
+            HashMap::from([(win.window_id.clone(), None)]),
+            t0,
+        ));
+        assert!(manager.window_snapshot("h1", &win.window_id).is_none());
+
+        // Before 15s backoff elapses, must NOT retry every poll.
+        assert!(
+            manager
+                .begin_snapshot_fetch_at("h1", &wins, t0 + Duration::from_secs(14))
+                .is_none()
+        );
+        // Once 15s backoff elapses, retries cleanly and upgrades to Ready.
+        let (gen1, ids1) = manager
+            .begin_snapshot_fetch_at("h1", &wins, t0 + Duration::from_secs(15))
+            .unwrap();
+        assert_eq!(ids1, vec![win.window_id.clone()]);
+        let img = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(
+            2, 2,
+        ))]));
+        assert!(manager.finish_snapshot_fetch_at(
+            "h1",
+            gen1,
+            &ids1,
+            HashMap::from([(win.window_id.clone(), Some(img))]),
+            t0 + Duration::from_secs(15),
+        ));
+        assert!(manager.window_snapshot("h1", &win.window_id).is_some());
+        // Ready snapshot is cached and never re-fetched automatically.
+        assert!(
+            manager
+                .begin_snapshot_fetch_at("h1", &wins, t0 + Duration::from_secs(600))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn late_snapshot_reply_does_not_clear_newer_in_flight_generation() {
+        let manager = test_manager();
+        let win = window("Editor", "VS Code");
+        let wins = vec![win.clone()];
+        let t0 = Instant::now();
+
+        let (old_gen, old_ids) = manager.begin_snapshot_fetch_at("h1", &wins, t0).unwrap();
+        let new_gen = manager.clear_host_snapshots("h1");
+        assert_ne!(old_gen, new_gen);
+        let (started_gen, new_ids) = manager.begin_snapshot_fetch_at("h1", &wins, t0).unwrap();
+        assert_eq!(started_gen, new_gen);
+
+        // Late reply from `old_gen` arrives while `new_gen` is still in flight.
+        let stale_img = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(
+            2, 2,
+        ))]));
+        assert!(!manager.finish_snapshot_fetch_at(
+            "h1",
+            old_gen,
+            &old_ids,
+            HashMap::from([(win.window_id.clone(), Some(stale_img))]),
+            t0,
+        ));
+        // `new_gen` MUST still hold the in-flight slot so no duplicate fetch can start.
+        assert!(
+            manager.begin_snapshot_fetch_at("h1", &wins, t0).is_none(),
+            "late reply from old generation must not clear newer in-flight marker"
+        );
+        assert!(manager.window_snapshot("h1", &win.window_id).is_none());
+
+        // Now `new_gen` finishes cleanly and publishes its image.
+        let fresh_img = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(
+            2, 2,
+        ))]));
+        assert!(manager.finish_snapshot_fetch_at(
+            "h1",
+            new_gen,
+            &new_ids,
+            HashMap::from([(win.window_id.clone(), Some(fresh_img))]),
+            t0,
+        ));
+        assert!(manager.window_snapshot("h1", &win.window_id).is_some());
+    }
+
+    #[test]
+    fn running_window_tile_label_and_tooltip_distinguish_multiple_windows() {
+        let single = window("DeskPane — Visual Studio Code", "Visual Studio Code");
+        assert_eq!(running_window_tile_label(&single, 1, 1), "Visual Studio Code");
+        assert_eq!(running_window_tooltip(&single), "DeskPane — Visual Studio Code");
+
+        // Multiple windows with trailing app name keep the unique document prefix first.
+        let w1 = window("DeskPane — Visual Studio Code", "Visual Studio Code");
+        let w2 = window("settings.json — Visual Studio Code", "Visual Studio Code");
+        assert_eq!(
+            running_window_tile_label(&w1, 2, 1),
+            "DeskPane — Visual Studio Code"
+        );
+        assert_eq!(
+            running_window_tile_label(&w2, 2, 2),
+            "settings.json — Visual Studio Code"
+        );
+
+        // Multiple windows with leading app name flip unique suffix first so it won't truncate.
+        let leading = window("Notepad - todo.txt", "Notepad");
+        assert_eq!(running_window_tile_label(&leading, 2, 1), "todo.txt · Notepad");
+
+        // Multiple windows with identical/empty titles get numbered labels.
+        let plain = window("Terminal", "Terminal");
+        assert_eq!(running_window_tile_label(&plain, 2, 1), "Terminal #1");
+        assert_eq!(running_window_tile_label(&plain, 2, 2), "Terminal #2");
     }
 }

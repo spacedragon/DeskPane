@@ -8,6 +8,7 @@
 //! - `+` opens the App Launcher modal with search by name, favorites sorted first,
 //!   right-side star toggles (without triggering launch), and manual refresh.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use deskpane_i18n as tr;
@@ -16,20 +17,23 @@ use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputState},
+    tooltip::Tooltip,
 };
 #[cfg(test)]
 use gpui_kit::App;
 use gpui_kit::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    AnyElement, AppContext as _, Context, Corners, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, PathBuilder, Pixels, Point, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
     prelude::FluentBuilder as _, px, rgb, rgba,
 };
 
 use crate::model::store::PairedHostRecord;
 use crate::remote_app::{
     FavoriteApp, FavoriteLaunchState, PreviewTile, RemoteAppCatalogState, RemoteAppManager,
-    build_preview_tiles, sorted_launcher_apps,
+    build_preview_tiles, running_window_app_group_key, running_window_tile_label,
+    running_window_tooltip, sorted_launcher_apps,
 };
 use crate::ui::controller::{AppController, NoticeLevel};
 use crate::ui::main_window::still_picture;
@@ -38,6 +42,50 @@ use crate::ui::theme::{status_dot, tokens};
 const TILE_WIDTH: f32 = 148.0;
 const TILE_HEIGHT: f32 = 86.0;
 const ADD_TILE_WIDTH: f32 = 96.0;
+
+/// Renders a crisp solid filled golden star when favorited, and a muted outline
+/// Lucide star when not favorited, so favorited state is immediately unmistakable.
+fn star_icon(is_favorite: bool, size_px: f32, unfavorited_color: u32) -> AnyElement {
+    if !is_favorite {
+        return Icon::new(LucideIcon::Star)
+            .size(px(size_px))
+            .text_color(rgb(unfavorited_color))
+            .into_any_element();
+    }
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let bw = f32::from(bounds.size.width);
+            let bh = f32::from(bounds.size.height);
+            let cx = ox + bw * 0.5;
+            let cy = oy + bh * 0.52;
+            let outer_r = bw.min(bh) * 0.46;
+            let inner_r = outer_r * 0.42;
+            let mut builder = PathBuilder::fill();
+            for i in 0..10 {
+                let angle = -std::f32::consts::FRAC_PI_2
+                    + (i as f32) * (std::f32::consts::PI / 5.0);
+                let r = if i % 2 == 0 { outer_r } else { inner_r };
+                let pt = point(px(cx + r * angle.cos()), px(cy + r * angle.sin()));
+                if i == 0 {
+                    builder.move_to(pt);
+                } else {
+                    builder.line_to(pt);
+                }
+            }
+            builder.close();
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, rgb(0xF59E0B));
+            }
+        },
+    )
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink_0()
+    .into_any_element()
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TileMenuAction {
@@ -175,7 +223,7 @@ pub(crate) fn render_hero_app_strip<V: 'static>(
     controller: &Entity<AppController>,
     cx: &mut Context<V>,
     on_open_launcher: fn(&mut V, &mut Window, &mut Context<V>),
-    on_open_menu: fn(&mut V, AppTileContextMenu, &mut Context<V>),
+    on_open_menu: fn(&mut V, AppTileContextMenu, &mut Window, &mut Context<V>),
 ) -> Option<AnyElement> {
     let host_id = host.host_id.clone();
     let catalog_state = schedule_catalog_refresh_if_needed(host, controller, cx);
@@ -211,14 +259,37 @@ pub(crate) fn render_hero_app_strip<V: 'static>(
         &launch_states,
     );
 
+    // Count windows per application so multi-window apps display distinguishing titles.
+    let mut app_window_counts: HashMap<String, usize> = HashMap::new();
+    for tile in &tiles {
+        if let PreviewTile::RunningWindow { window, .. } = tile {
+            *app_window_counts
+                .entry(running_window_app_group_key(window))
+                .or_insert(0) += 1;
+        }
+    }
+    let mut app_window_seen: HashMap<String, usize> = HashMap::new();
+
     let strip_tiles: Vec<AnyElement> = tiles
         .into_iter()
         .enumerate()
         .map(|(idx, tile)| {
+            let (same_app_count, same_app_index) = match &tile {
+                PreviewTile::RunningWindow { window, .. } => {
+                    let key = running_window_app_group_key(window);
+                    let total = app_window_counts.get(&key).copied().unwrap_or(1);
+                    let seen = app_window_seen.entry(key).or_insert(0);
+                    *seen += 1;
+                    (total, *seen)
+                }
+                PreviewTile::FavoriteStopped { .. } => (1, 1),
+            };
             render_preview_tile(
                 idx,
                 &host_id,
                 tile,
+                same_app_count,
+                same_app_index,
                 &manager,
                 controller,
                 cx,
@@ -336,6 +407,7 @@ pub(crate) fn render_hero_app_strip<V: 'static>(
     Some(strip)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tile_star_button<V: 'static>(
     idx: usize,
     group_name: SharedString,
@@ -406,22 +478,21 @@ fn render_tile_star_button<V: 'static>(
                 });
             }
         }))
-        .child(
-            Icon::new(LucideIcon::Star)
-                .size(px(12.0))
-                .text_color(rgb(if is_favorite { 0xF59E0B } else { 0xE4E4E7 })),
-        )
+        .child(star_icon(is_favorite, 12.5, 0xE4E4E7))
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_preview_tile<V: 'static>(
     idx: usize,
     host_id: &str,
     tile: PreviewTile,
+    same_app_count: usize,
+    same_app_index: usize,
     manager: &Arc<RemoteAppManager>,
     controller: &Entity<AppController>,
     cx: &mut Context<V>,
-    on_open_menu: fn(&mut V, AppTileContextMenu, &mut Context<V>),
+    on_open_menu: fn(&mut V, AppTileContextMenu, &mut Window, &mut Context<V>),
 ) -> AnyElement {
     let group_name = SharedString::from(format!("app-tile-{idx}"));
     match tile {
@@ -437,11 +508,9 @@ fn render_preview_tile<V: 'static>(
             } else {
                 manager.window_snapshot(host_id, &window.window_id)
             };
-            let display_name = if !window.app_name.trim().is_empty() {
-                window.app_name.clone()
-            } else {
-                window.title.clone()
-            };
+            let display_name =
+                running_window_tile_label(&window, same_app_count, same_app_index);
+            let tooltip_text = running_window_tooltip(&window);
             let subtitle = running_window_subtitle(&window);
             let aria_label = tr::remote_app_open_tile(&display_name);
 
@@ -528,6 +597,10 @@ fn render_preview_tile<V: 'static>(
                 .role(Role::Button)
                 .aria_label(aria_label)
                 .aria_description(subtitle.clone())
+                .tooltip(move |_, cx| {
+                    let tip = tooltip_text.clone();
+                    cx.new(|_| Tooltip::new(tip)).into()
+                })
                 .tab_index(0)
                 .relative()
                 .flex_none()
@@ -543,7 +616,7 @@ fn render_preview_tile<V: 'static>(
                 .focus_visible(|s| s.border_color(rgb(tokens::CONTROL_TAG_BG)))
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         on_open_menu(
                             view,
@@ -558,6 +631,7 @@ fn render_preview_tile<V: 'static>(
                                 },
                                 favorite: menu_fav.clone(),
                             },
+                            window,
                             cx,
                         );
                     }),
@@ -594,8 +668,16 @@ fn render_preview_tile<V: 'static>(
                     div()
                         .absolute()
                         .inset_0()
-                        .child(still_picture(image).size_full())
-                        .child(div().absolute().inset_0().bg(rgba(0x090B102E)))
+                        .rounded(px(7.0))
+                        .overflow_hidden()
+                        .child(still_picture(image, Corners::all(px(7.0))).size_full())
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(7.0))
+                                .bg(rgba(0x090B102E)),
+                        )
                         .into_any_element()
                 } else {
                     let placeholder_icon = if !window.attachable {
@@ -757,7 +839,7 @@ fn render_preview_tile<V: 'static>(
                 .focus_visible(|s| s.border_color(rgb(tokens::CONTROL_TAG_BG)))
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         on_open_menu(
                             view,
@@ -775,6 +857,7 @@ fn render_preview_tile<V: 'static>(
                                     is_favorite: true,
                                 }),
                             },
+                            window,
                             cx,
                         );
                     }),
@@ -898,6 +981,7 @@ fn render_preview_tile<V: 'static>(
 /// Renders the right-click context menu for an app tile.
 pub(crate) fn render_tile_context_menu<V: 'static>(
     menu: &AppTileContextMenu,
+    focus_handle: &FocusHandle,
     window: &Window,
     controller: &Entity<AppController>,
     cx: &mut Context<V>,
@@ -982,42 +1066,58 @@ pub(crate) fn render_tile_context_menu<V: 'static>(
 
     let fav_item: Option<AnyElement> = favorite.map(|fav| {
         let h = host_id.clone();
-        Button::new("ctx-tile-favorite")
-            .icon(
-                Icon::new(LucideIcon::Star)
-                    .size(px(13.0))
-                    .text_color(rgb(if fav.is_favorite {
-                        0xF59E0B
-                    } else {
-                        tokens::MUTED_FG
-                    })),
-            )
-            .label(if fav.is_favorite {
-                tr::remote_app_favorite_remove()
-            } else {
-                tr::remote_app_favorite_add()
-            })
-            .ghost()
-            .small()
+        let label = if fav.is_favorite {
+            tr::remote_app_favorite_remove()
+        } else {
+            tr::remote_app_favorite_add()
+        };
+        let is_fav = fav.is_favorite;
+        let aid = fav.app_id.clone();
+        let name = fav.name.clone();
+        div()
+            .id("ctx-tile-favorite")
+            .role(Role::Button)
+            .aria_label(label)
+            .tab_index(0)
+            .w_full()
+            .h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(13.0))
+            .text_color(rgb(tokens::FG))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(tokens::LIST_ACTIVE)))
             .on_click(cx.listener(move |view, _, _, cx| {
                 on_close(view, cx);
                 ctrl_fav.update(cx, |ctrl, cx| {
                     ctrl.toggle_remote_app_favorite_named(
                         h.clone(),
-                        fav.app_id.clone(),
-                        fav.name.clone(),
+                        aid.clone(),
+                        name.clone(),
                         cx,
                     );
                 });
             }))
+            .child(star_icon(is_fav, 13.5, tokens::MUTED_FG))
+            .child(label)
             .into_any_element()
     });
 
     div()
         .id("tile-context-backdrop")
+        .track_focus(focus_handle)
         .absolute()
         .inset_0()
         .occlude()
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key.as_str() == "escape" {
+                cx.stop_propagation();
+                on_close(view, cx);
+            }
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |view, _, _, cx| {
@@ -1303,45 +1403,70 @@ pub(crate) fn render_app_launcher_modal<V: 'static>(
                                             }),
                                     ),
                             )
-                            // Rightmost star button: toggles favorite without triggering launch.
-                            .child(
+                            // Rightmost star button: solid golden star when favorited, outline when not;
+                            // toggles favorite without triggering launch.
+                            .child({
+                                let ctrl_fav_key = ctrl_fav.clone();
+                                let h_fav_key = h_fav.clone();
+                                let aid_fav_key = aid_fav.clone();
+                                let app_name_fav_key = app_name_fav.clone();
+                                let tip_text = if is_fav {
+                                    tr::remote_app_favorite_remove()
+                                } else {
+                                    tr::remote_app_favorite_add()
+                                };
                                 div()
+                                    .id(("btn-launcher-star", idx))
+                                    .role(Role::Button)
+                                    .aria_label(star_aria)
+                                    .tab_index(0)
                                     .flex_shrink_0()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(tokens::LIST_ACTIVE)))
+                                    .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| Tooltip::new(tip_text)).into()
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .child(
-                                        Button::new(("btn-launcher-star", idx))
-                                            .accessibility_label(star_aria)
-                                            .icon(
-                                                Icon::new(LucideIcon::Star)
-                                                    .size(px(14.0))
-                                                    .text_color(rgb(if is_fav {
-                                                        0xF59E0B
-                                                    } else {
-                                                        tokens::MUTED_FG
-                                                    })),
-                                            )
-                                            .tooltip(if is_fav {
-                                                tr::remote_app_favorite_remove()
-                                            } else {
-                                                tr::remote_app_favorite_add()
-                                            })
-                                            .ghost()
-                                            .xsmall()
-                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        ctrl_fav.update(cx, |ctrl, cx| {
+                                            ctrl.toggle_remote_app_favorite_named(
+                                                h_fav.clone(),
+                                                aid_fav.clone(),
+                                                app_name_fav.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        move |_, event: &KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
                                                 cx.stop_propagation();
-                                                ctrl_fav.update(cx, |ctrl, cx| {
+                                                ctrl_fav_key.update(cx, |ctrl, cx| {
                                                     ctrl.toggle_remote_app_favorite_named(
-                                                        h_fav.clone(),
-                                                        aid_fav.clone(),
-                                                        app_name_fav.clone(),
+                                                        h_fav_key.clone(),
+                                                        aid_fav_key.clone(),
+                                                        app_name_fav_key.clone(),
                                                         cx,
                                                     );
                                                 });
-                                            })),
-                                    ),
-                            )
+                                            }
+                                        },
+                                    ))
+                                    .child(star_icon(is_fav, 15.0, tokens::MUTED_FG))
+                            })
                     }))
                     .into_any_element()
             }

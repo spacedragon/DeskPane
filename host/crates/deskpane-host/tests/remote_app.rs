@@ -371,6 +371,172 @@ async fn remote_app_snapshots_skip_minimized_protected_elevated_and_enforce_conc
 }
 
 #[tokio::test]
+async fn hung_window_snapshot_keeps_permit_skips_reentry_and_allows_other_windows() {
+    use deskpane_host::remote_app::WindowNode;
+    use deskpane_protocol::{RemoteAppSnapshotRequest, RemoteWindowRect};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let (rt, mock_apps, _) = make_runtime();
+    let make_node = |hwnd: u64, pid: u32, title: &str| WindowNode {
+        hwnd,
+        pid,
+        thread_id: 1,
+        owner_hwnd: 0,
+        root_owner_hwnd: 0,
+        class_name: "TestWin".into(),
+        is_popup: false,
+        is_tool_window: false,
+        is_app_window: true,
+        is_visible: true,
+        is_minimized: false,
+        is_cloaked: false,
+        is_elevated: false,
+        is_protected: false,
+        rect: RemoteWindowRect {
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 500,
+        },
+        title: title.into(),
+        app_name: title.into(),
+        dpi_scale: 1.0,
+    };
+
+    let hung1 = mock_apps.add_window(make_node(0x2100, 5101, "HungOne"), None);
+    let hung2 = mock_apps.add_window(make_node(0x2200, 5102, "HungTwo"), None);
+    let healthy = mock_apps.add_window(make_node(0x2300, 5103, "HealthyApp"), None);
+
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_hook = release.clone();
+    let hung1_match = hung1.clone();
+    let hung2_match = hung2.clone();
+    *mock_apps.on_snapshot.lock().unwrap() = Some(Arc::new(move |wid: &str| {
+        if wid == hung1_match || wid == hung2_match {
+            let (lock, cv) = &*release_hook;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+        }
+    }));
+
+    let mut client = spawn_session(rt.clone());
+    write_message(
+        &mut client,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recv(&mut client).await, MessageBody::Welcome(_)));
+
+    // 1. One hung window times out with `None`, yet the healthy window in the same batch succeeds.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![hung1.clone(), healthy.clone()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    let mut got = std::collections::HashMap::new();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                got.insert(snap.window_id, snap.image);
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(got[&hung1].is_none(), "hung window must time out cleanly");
+    assert!(
+        got[&healthy].is_some(),
+        "healthy window must still get snapshot while one window is hung"
+    );
+    assert!(rt.remote_apps.is_snapshot_window_stuck(&hung1));
+    assert_eq!(rt.remote_apps.snapshot_worker_semaphore().available_permits(), 1);
+
+    // 2. Repeated refresh skips the already-stuck window without spawning another blocking call.
+    mock_apps.state.lock().unwrap().snapshot_calls.clear();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![hung1.clone(), healthy.clone()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    got.clear();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                got.insert(snap.window_id, snap.image);
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(got[&hung1].is_none());
+    assert!(got[&healthy].is_some());
+    assert_eq!(
+        mock_apps.state.lock().unwrap().snapshot_calls,
+        vec![healthy.clone()],
+        "stuck window must not be re-entered while its blocking call is still hung"
+    );
+
+    // 3. A second distinct hung window fills the bounded worker cap (2), preventing a 3rd
+    //    blocking thread from spawning while both permits are occupied.
+    mock_apps.state.lock().unwrap().snapshot_calls.clear();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![hung2.clone(), healthy.clone()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    got.clear();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                got.insert(snap.window_id, snap.image);
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(got[&hung2].is_none());
+    assert!(
+        got[&healthy].is_none(),
+        "once all bounded worker permits are held by stuck captures, no extra thread is spawned"
+    );
+    assert_eq!(rt.remote_apps.snapshot_worker_semaphore().available_permits(), 0);
+    assert_eq!(mock_apps.state.lock().unwrap().snapshot_calls, vec![hung2.clone()]);
+
+    // 4. Unblock the stuck threads -> permits and stuck markers clean up automatically.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while rt.remote_apps.snapshot_worker_semaphore().available_permits() < 2
+        || rt.remote_apps.is_snapshot_window_stuck(&hung1)
+        || rt.remote_apps.is_snapshot_window_stuck(&hung2)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "permits did not clean up");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
 async fn catalog_512_long_entries_fit_within_max_frame_bytes_without_eof() {
     let (rt, mock_apps, _) = make_runtime();
     {

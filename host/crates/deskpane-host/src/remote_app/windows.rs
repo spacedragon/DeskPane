@@ -1696,20 +1696,32 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             return None;
         }
 
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        if unsafe { GetWindowRect(raw_hwnd, &mut rect) } == 0 {
+        // Verify window responsiveness before allocating a DIB or calling
+        // PrintWindow, which can block indefinitely on a hung message loop.
+        if !unsafe { is_window_responsive(raw_hwnd, 150) } {
             return None;
         }
-        let width = rect.right.saturating_sub(rect.left);
-        let height = rect.bottom.saturating_sub(rect.top);
+
+        let (raw_rect, vis_rect) = unsafe { read_window_rects(raw_hwnd)? };
+        let width = raw_rect.right.saturating_sub(raw_rect.left);
+        let height = raw_rect.bottom.saturating_sub(raw_rect.top);
         if !(32..=16384).contains(&width) || !(32..=16384).contains(&height) {
             return None;
         }
+        let raw_bounds = RemoteWindowRect {
+            x: raw_rect.left,
+            y: raw_rect.top,
+            width: width as u32,
+            height: height as u32,
+        };
+        let vis_bounds = RemoteWindowRect {
+            x: vis_rect.left,
+            y: vis_rect.top,
+            width: vis_rect.right.saturating_sub(vis_rect.left).max(0) as u32,
+            height: vis_rect.bottom.saturating_sub(vis_rect.top).max(0) as u32,
+        };
+        let (crop_x, crop_y, crop_w, crop_h) =
+            crate::preview::compute_dwm_crop_region(raw_bounds, vis_bounds);
 
         struct OwnedDc(HDC);
         impl Drop for OwnedDc {
@@ -1783,17 +1795,35 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 return None;
             }
 
+            let stride_words = width as usize;
             let words = std::slice::from_raw_parts(bits.cast::<u32>(), pixel_count);
-            let first = *words.first()?;
-            if !words.iter().any(|x| (x ^ first) & 0x00ff_ffff != 0) {
+            let mut first_word: Option<u32> = None;
+            let mut varies = false;
+            'check_usable: for row in (crop_y as usize)..((crop_y + crop_h) as usize) {
+                let row_start = row * stride_words + crop_x as usize;
+                let row_slice = &words[row_start..row_start + crop_w as usize];
+                for &w in row_slice {
+                    match first_word {
+                        None => first_word = Some(w),
+                        Some(first) if (w ^ first) & 0x00ff_ffff != 0 => {
+                            varies = true;
+                            break 'check_usable;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !varies {
                 return None;
             }
             let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4);
+            let raw_stride = stride_words * 4;
+            let crop_offset = (crop_y as usize) * raw_stride + (crop_x as usize) * 4;
             crate::preview::remote_app_snapshot_from_bgra(
-                width as u32,
-                height as u32,
-                width as usize * 4,
-                bgra,
+                crop_w,
+                crop_h,
+                raw_stride,
+                &bgra[crop_offset..],
             )
         }
     }

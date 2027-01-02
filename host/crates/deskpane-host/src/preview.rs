@@ -8,7 +8,7 @@
 //! clients.
 
 use deskpane_protocol::{
-    DesktopSnapshot, FrostedPreview, PreviewImage, PREVIEW_IMAGE_MAX_HEIGHT,
+    DesktopSnapshot, FrostedPreview, PreviewImage, RemoteWindowRect, PREVIEW_IMAGE_MAX_HEIGHT,
     PREVIEW_IMAGE_MAX_PNG_BYTES, PREVIEW_IMAGE_MAX_WIDTH, PREVIEW_IMAGE_MIN_HEIGHT,
     PREVIEW_IMAGE_MIN_WIDTH, REMOTE_APP_SNAPSHOT_MAX_HEIGHT, REMOTE_APP_SNAPSHOT_MAX_PNG_BYTES,
     REMOTE_APP_SNAPSHOT_MAX_WIDTH,
@@ -125,6 +125,53 @@ pub fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) 
     let th =
         ((f64::from(height) * scale).round() as u32).clamp(PREVIEW_IMAGE_MIN_HEIGHT, max_height);
     (tw, th)
+}
+
+/// Computes the visible sub-rectangle `(crop_x, crop_y, crop_w, crop_h)` inside
+/// a `PrintWindow` DIB (`raw_rect`, from `GetWindowRect`) by trimming invisible
+/// DWM shadow/resize borders (`vis_rect`, from `DWMWA_EXTENDED_FRAME_BOUNDS`).
+///
+/// Guards against DPI coordinate-space mismatches (e.g. logical `GetWindowRect`
+/// vs physical `DWMWA_EXTENDED_FRAME_BOUNDS`): if `vis_rect` falls outside
+/// `raw_rect`, shrinks by more than half, or has implausibly huge insets, this
+/// falls back safely to the uncropped `(0, 0, raw_rect.width, raw_rect.height)`.
+pub fn compute_dwm_crop_region(
+    raw_rect: RemoteWindowRect,
+    vis_rect: RemoteWindowRect,
+) -> (u32, u32, u32, u32) {
+    let fallback = (0, 0, raw_rect.width, raw_rect.height);
+    if raw_rect.width < PREVIEW_IMAGE_MIN_WIDTH || raw_rect.height < PREVIEW_IMAGE_MIN_HEIGHT {
+        return fallback;
+    }
+    if vis_rect.width < PREVIEW_IMAGE_MIN_WIDTH || vis_rect.height < PREVIEW_IMAGE_MIN_HEIGHT {
+        return fallback;
+    }
+    if vis_rect.x < raw_rect.x
+        || vis_rect.y < raw_rect.y
+        || vis_rect.right() > raw_rect.right()
+        || vis_rect.bottom() > raw_rect.bottom()
+    {
+        return fallback;
+    }
+    let inset_left = (vis_rect.x - raw_rect.x) as u32;
+    let inset_top = (vis_rect.y - raw_rect.y) as u32;
+    let inset_right = (raw_rect.right() - vis_rect.right()) as u32;
+    let inset_bottom = (raw_rect.bottom() - vis_rect.bottom()) as u32;
+    // DWM invisible shadow/resize borders are thin even at 300% DPI (~<= 48px).
+    // Larger gaps indicate mismatched DPI coordinate spaces; do not mis-crop.
+    let max_x_inset = (raw_rect.width / 6).min(64);
+    let max_y_inset = (raw_rect.height / 6).min(64);
+    if inset_left > max_x_inset
+        || inset_right > max_x_inset
+        || inset_top > max_y_inset
+        || inset_bottom > max_y_inset
+    {
+        return fallback;
+    }
+    if vis_rect.width * 2 < raw_rect.width || vis_rect.height * 2 < raw_rect.height {
+        return fallback;
+    }
+    (inset_left, inset_top, vis_rect.width, vis_rect.height)
 }
 
 fn downsample_bgra_to_rgb(
@@ -322,5 +369,41 @@ mod tests {
         )
         .unwrap();
         assert!(img.decode_png_bytes().unwrap().len() <= REMOTE_APP_SNAPSHOT_MAX_PNG_BYTES);
+    }
+
+    #[test]
+    fn dwm_crop_trims_shadow_borders_and_guards_against_dpi_mismatch() {
+        let raw = RemoteWindowRect {
+            x: 100,
+            y: 100,
+            width: 814,
+            height: 607,
+        };
+        // Typical Windows 11 7px left/right/bottom invisible resize shadow border.
+        let vis = RemoteWindowRect {
+            x: 107,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(compute_dwm_crop_region(raw, vis), (7, 0, 800, 600));
+
+        // DPI mismatch: physical DWM rect larger/outside logical GetWindowRect -> safe fallback.
+        let dpi_outside = RemoteWindowRect {
+            x: 150,
+            y: 150,
+            width: 1200,
+            height: 900,
+        };
+        assert_eq!(compute_dwm_crop_region(raw, dpi_outside), (0, 0, 814, 607));
+
+        // DPI mismatch: logical vis_rect shrunk by 2x inside physical raw_rect -> safe fallback.
+        let dpi_shrunk = RemoteWindowRect {
+            x: 200,
+            y: 200,
+            width: 400,
+            height: 300,
+        };
+        assert_eq!(compute_dwm_crop_region(raw, dpi_shrunk), (0, 0, 814, 607));
     }
 }

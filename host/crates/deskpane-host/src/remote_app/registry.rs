@@ -159,6 +159,12 @@ impl Default for Inner {
     }
 }
 
+/// Maximum number of concurrent hung/in-flight blocking snapshot threads allowed
+/// on the Host. Each blocking task owns one permit until it actually returns,
+/// so a single hung window never blocks other windows and repeated refreshes can
+/// never accumulate unbounded threads or bitmaps.
+pub const REMOTE_APP_MAX_SNAPSHOT_WORKERS: usize = 2;
+
 #[derive(Clone)]
 pub struct RemoteAppRegistry {
     // An OS pointer callback can synchronously initiate a takeover. Never
@@ -167,6 +173,11 @@ pub struct RemoteAppRegistry {
     inner: Arc<Mutex<Inner>>,
     /// Bounds concurrent remote-app static window snapshot batches to 1 at a time.
     snapshot_slot: Arc<tokio::sync::Semaphore>,
+    /// Permits owned by individual blocking window-capture tasks so hung calls
+    /// stay strictly bounded without starving healthy windows.
+    snapshot_workers: Arc<tokio::sync::Semaphore>,
+    /// Windows whose blocking capture call timed out and has not returned yet.
+    stuck_snapshot_windows: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Default for RemoteAppRegistry {
@@ -175,7 +186,26 @@ impl Default for RemoteAppRegistry {
             handoff_mu: Arc::new(parking_lot::ReentrantMutex::new(())),
             inner: Arc::new(Mutex::new(Inner::default())),
             snapshot_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            snapshot_workers: Arc::new(tokio::sync::Semaphore::new(
+                REMOTE_APP_MAX_SNAPSHOT_WORKERS,
+            )),
+            stuck_snapshot_windows: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+}
+
+/// Moved into each blocking window-capture task so both the worker permit and
+/// any stuck-window marker are automatically released only when the OS call
+/// actually returns.
+pub struct SnapshotWorkerGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    stuck_windows: Arc<Mutex<HashSet<String>>>,
+    window_id: String,
+}
+
+impl Drop for SnapshotWorkerGuard {
+    fn drop(&mut self) {
+        self.stuck_windows.lock().unwrap().remove(&self.window_id);
     }
 }
 
@@ -218,6 +248,33 @@ impl RemoteAppRegistry {
 
     pub fn snapshot_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
         self.snapshot_slot.clone()
+    }
+
+    pub fn snapshot_worker_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        self.snapshot_workers.clone()
+    }
+
+    pub fn is_snapshot_window_stuck(&self, window_id: &str) -> bool {
+        self.stuck_snapshot_windows
+            .lock()
+            .unwrap()
+            .contains(window_id)
+    }
+
+    pub fn mark_snapshot_window_stuck(&self, window_id: String) {
+        self.stuck_snapshot_windows.lock().unwrap().insert(window_id);
+    }
+
+    pub fn make_snapshot_worker_guard(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        window_id: String,
+    ) -> SnapshotWorkerGuard {
+        SnapshotWorkerGuard {
+            _permit: permit,
+            stuck_windows: self.stuck_snapshot_windows.clone(),
+            window_id,
+        }
     }
 
     fn publish_grants(inner: &mut Inner) {
