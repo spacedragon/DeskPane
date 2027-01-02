@@ -775,6 +775,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                         issued_insets: plan.used_insets,
                         deferred_apply: !responsive,
                         retries_left: 3,
+                        stable_polls_left: 2,
                     },
                 );
                 seq
@@ -856,6 +857,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                                     issued_insets: plan.used_insets,
                                     deferred_apply: false,
                                     retries_left: 2,
+                                    stable_polls_left: 2,
                                 },
                             );
                             g.mark_resize_completed(&wid, seq);
@@ -872,8 +874,25 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                                     issued_insets: plan.used_insets,
                                     deferred_apply: true,
                                     retries_left: 2,
+                                    stable_polls_left: 2,
                                 },
                             );
+                        }
+                    } else {
+                        // Failed initial bounds read: keep deferred_apply true for bounded retry
+                        // instead of stalling on a completion that cannot arrive.
+                        let mut g = geom.lock().unwrap();
+                        if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
+                            || g.current_resize_seq(&wid) != seq
+                        {
+                            return;
+                        }
+                        if let Some(entry) = g
+                            .pending_size_corrections
+                            .get_mut(&wid)
+                            .filter(|e| e.request_seq == seq)
+                        {
+                            entry.deferred_apply = true;
                         }
                     }
                 },
@@ -1034,7 +1053,32 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             }
             (pending, current_seq, completed_seq)
         };
-        let (raw_rect, vis_rect) = unsafe { read_window_rects(raw_hwnd)? };
+        let Some((raw_rect, vis_rect)) = (unsafe { read_window_rects(raw_hwnd) }) else {
+            // Bounded retry on transient read failures; retire on exhaustion so idle
+            // polls never stay stuck forever.
+            let exhausted = {
+                let mut g = self.geometry.lock().unwrap();
+                if let Some(entry) = g
+                    .pending_size_corrections
+                    .get_mut(window_id)
+                    .filter(|e| e.request_seq == current_seq)
+                {
+                    if entry.retries_left == 0 {
+                        g.cancel_resize_state(window_id);
+                        true
+                    } else {
+                        entry.retries_left -= 1;
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if exhausted {
+                self.geometry_runner.cancel_resize(window_id);
+            }
+            return None;
+        };
         let observed_outer = (raw_rect.right - raw_rect.left, raw_rect.bottom - raw_rect.top);
         let observed_vis = (
             (vis_rect.right - vis_rect.left).max(0) as u32,
@@ -1055,11 +1099,23 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             observed_outer.1 - (vis_rect.bottom - vis_rect.top),
         );
         if !pending.needs_correction(current_seq, completed_seq, cur_insets, observed_vis) {
-            if pending.retries_left == 0 {
+            let retire = if pending.retries_left == 0 || pending.stable_polls_left == 0 {
+                true
+            } else {
+                let mut g = self.geometry.lock().unwrap();
+                if let Some(entry) = g
+                    .pending_size_corrections
+                    .get_mut(window_id)
+                    .filter(|e| e.request_seq == current_seq)
                 {
-                    let mut g = self.geometry.lock().unwrap();
-                    g.cancel_resize_state(window_id);
+                    entry.stable_polls_left = entry.stable_polls_left.saturating_sub(1);
+                    entry.stable_polls_left == 0
+                } else {
+                    false
                 }
+            };
+            if retire {
+                self.geometry.lock().unwrap().cancel_resize_state(window_id);
                 self.geometry_runner.cancel_resize(window_id);
             }
             return None;
@@ -1100,6 +1156,19 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     return;
                 }
                 let Some((fresh_raw, fresh_vis)) = read_window_rects(target) else {
+                    let mut g = geom.lock().unwrap();
+                    if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
+                        || g.current_resize_seq(&wid) != current_seq
+                    {
+                        return;
+                    }
+                    if let Some(entry) = g
+                        .pending_size_corrections
+                        .get_mut(&wid)
+                        .filter(|e| e.request_seq == current_seq)
+                    {
+                        entry.deferred_apply = true;
+                    }
                     return;
                 };
                 let (src_dpi, dst_dpi, fresh_wa) = query_resize_monitor_info(target, None);
@@ -1148,6 +1217,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                             issued_insets: plan.used_insets,
                             deferred_apply: false,
                             retries_left: next_retries,
+                            stable_polls_left: 2,
                         },
                     );
                     g.mark_resize_completed(&wid, current_seq);
@@ -1221,7 +1291,9 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                         return;
                     }
                     if ok == 0 {
-                        g.pending_moves.remove_seq(&wid, seq);
+                        // Preserve latest destination for bounded retry instead of dropping it;
+                        // a newer move supersedes this entry via `deferred_moves.remove`.
+                        g.deferred_moves.insert(wid.clone(), (seq, x, y, 2));
                     } else {
                         g.mark_move_completed(&wid, seq);
                     }
@@ -2289,6 +2361,7 @@ mod tests {
             issued_insets: grow.used_insets,
             deferred_apply: false,
             retries_left: 2,
+            stable_polls_left: 2,
         };
         assert!(!corr_grow.can_retire(4, (816, 608), (800, 600)));
         assert!(!corr_grow.can_retire(5, (816, 608), (800, 600)));
@@ -2307,6 +2380,7 @@ mod tests {
             issued_insets: shrink.used_insets,
             deferred_apply: false,
             retries_left: 2,
+            stable_polls_left: 2,
         };
         assert!(!corr_shrink.can_retire(6, (832, 616), (800, 600)));
         assert!(corr_shrink.needs_correction(7, 7, (16, 0, 32, 16), (784, 592)));

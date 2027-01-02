@@ -299,6 +299,9 @@ pub struct PendingSizeCorrection {
     /// still needs its first successful write once the window recovers.
     pub deferred_apply: bool,
     pub retries_left: u8,
+    /// Bounded observation polls allowed after a successful write before a
+    /// stable size mismatch (e.g. app min/max limit or local user resize) retires.
+    pub stable_polls_left: u8,
 }
 
 impl PendingSizeCorrection {

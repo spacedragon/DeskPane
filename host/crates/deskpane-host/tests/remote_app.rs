@@ -6252,6 +6252,7 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
         issued_insets: grow_plan.used_insets,
         deferred_apply: false,
         retries_left: 2,
+        stable_polls_left: 2,
     };
     // Only move (seq 1) completed while visible size is already 800x600: cannot retire!
     assert!(!grow_corr.can_retire(1, (816, 608), (800, 600)));
@@ -6279,6 +6280,7 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
         issued_insets: shrink_plan.used_insets,
         deferred_apply: false,
         retries_left: 2,
+        stable_polls_left: 2,
     };
     // Only move (seq 3) completed while visible size is already 800x600: cannot retire!
     assert!(!shrink_corr.can_retire(3, (832, 616), (800, 600)));
@@ -6489,6 +6491,7 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
         issued_insets: (10, 0, 20, 10),
         deferred_apply: true,
         retries_left: 3,
+        stable_polls_left: 2,
     };
     assert!(!deferred.can_retire(9, (980, 650), (960, 640)));
     assert!(deferred.needs_correction(9, 8, (10, 0, 20, 10), (960, 640)));
@@ -6828,6 +6831,7 @@ fn deferred_resize_preserves_original_size_across_display_limits_and_retry_exhau
         issued_insets: (8, 0, 16, 8),
         deferred_apply: true,
         retries_left: 2,
+        stable_polls_left: 2,
     };
     let on_large = compute_compensated_resize_rect(ResizeContext {
         raw: BoundsRect { left: 1400, top: 100, right: 2696, bottom: 828 },
