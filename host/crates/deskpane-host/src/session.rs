@@ -4219,6 +4219,7 @@ async fn handle_control_session<S>(
                                                 video.set_pcm(active.pcm);
                                             }
                                             slot_guard.track(active.completion());
+                                            slot_guard.last_audio_instance = active.generation;
                                             slot_guard.active_audio = Some(active);
                                         }
                                         Err(reason) => {
@@ -4347,8 +4348,13 @@ async fn handle_control_session<S>(
                     }
                     slot_guard.last_audio_instance = status.generation;
                 }
+                // With no active stream, only the most recent start's
+                // own terminal error may still be reported (for example
+                // a registration failure racing the assignment); errors
+                // from any earlier start stay filtered.
                 let forward = current
-                    || (slot_guard.active_audio.is_none() && !replayed && status.state == AudioStreamState::Error)
+                    || (slot_guard.active_audio.is_none() && status.state == AudioStreamState::Error
+                        && status.generation == slot_guard.last_audio_instance)
                     || (status.state == AudioStreamState::Stopped && replayed);
                 if forward {
                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(status)));

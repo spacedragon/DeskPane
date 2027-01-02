@@ -481,6 +481,7 @@ int dp_audio_exclusion_available(void);
     atomic_uint desiredFps;
     uint32_t confirmedFps;
     uint64_t configGeneration;
+    uint64_t appliedGeneration;
     BOOL started;
     BOOL audioConfigured;
     BOOL audioReadyAnnounced;
@@ -645,6 +646,7 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
             if (audioGeneration != 0 && audioGeneration != strong->audioGeneration) {
                 return;
             }
+            strong->appliedGeneration = generation;
             atomic_store(&strong->fps, fps);
             if (strong->encoder != NULL) {
                 int32_t rate = (int32_t)fps;
@@ -805,6 +807,7 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
     // confirms this value only if no newer update was submitted.
     uint32_t initialFps = atomic_load(&self->desiredFps);
     uint64_t buildGeneration = self->configGeneration;
+    self->appliedGeneration = buildGeneration;
     SCStreamConfiguration *config = [self streamConfigurationForRate:initialFps];
     BOOL audio = NO;
     if (@available(macOS 13.0, *)) {
@@ -833,7 +836,10 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
                 // with, once, but only if no newer update was submitted
                 // while starting: a rejected or unconfirmed request
                 // must never overwrite a successful newer value.
-                if (buildGeneration == strong->configGeneration
+                // Confirm the built rate unless a newer update has
+                // already succeeded and confirmed its own value; a
+                // newer update that merely failed must not suppress it.
+                if (strong->appliedGeneration == buildGeneration
                     && initialFps != 0 && initialFps != strong->confirmedFps) {
                     strong->confirmedFps = initialFps;
                     atomic_store(&strong->fps, initialFps);
