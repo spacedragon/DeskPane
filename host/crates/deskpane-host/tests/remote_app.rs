@@ -6624,7 +6624,7 @@ async fn geometry_cancellation_tracks_real_registry_handoff_desktop_disconnect_a
     // 4. Desktop takeover by mac-b cancels mac-a's pending geometry via revoke hook.
     let _desk_rx = rt
         .remote_apps
-        .register_desktop("desk-b".into(), "mac-b".into());
+        .register_desktop("desk-b", "mac-b");
     assert!(rt.remote_apps.desktop_takeover("desk-b", "mac-b").is_some());
     assert_eq!(counting.cancel_calls.load(Ordering::Acquire), 1);
     assert_eq!(*counting.cancelled_windows.lock().unwrap(), vec![wid1.to_string()]);
