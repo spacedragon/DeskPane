@@ -2810,10 +2810,11 @@ impl AppController {
                 }
                 // The Host chose another display, such as the virtual one or
                 // the main display after it was removed: stream that one.
-                // Replacing the capture ends its audio, so the previous
-                // request is stale even if it still looks active.
+                // Stop the previous stream explicitly: a capture
+                // replacement does not end a relay audio stream, and
+                // a failed reopen must not leave it running.
                 if moved && self.video_router.network_video_active {
-                    self.video_router.network_audio_active = false;
+                    self.stop_network_audio_stream();
                     self.start_active_network_video_stream(restart_audio_after_display_change(
                         self.host_supports_audio_stream,
                         self.profile(Surface::Session).audio.muted,
@@ -4738,9 +4739,10 @@ impl AppController {
                     display_id: display_id.clone(),
                 })));
             if self.video_router.network_video_active {
-                // Replacing the capture ends its audio, so the previous
-                // request is stale even though it still looks active.
-                self.video_router.network_audio_active = false;
+                // Stop the previous stream explicitly: a capture
+                // replacement does not end a relay audio stream, and
+                // a failed reopen must not leave it running.
+                self.stop_network_audio_stream();
                 self.start_active_network_video_stream(restart_audio_after_display_change(
                     self.host_supports_audio_stream,
                     self.profile(Surface::Session).audio.muted,

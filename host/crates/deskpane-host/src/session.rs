@@ -192,12 +192,6 @@ fn continuity_broken(held_desktop: Option<u64>, current_desktop: Option<u64>) ->
 /// input until the first presented frame or the fixed grace
 /// deadline, whichever comes first; an ordinary stall on a
 /// presented stream expires on the lease.
-/// A confirmed frame (input accepted under a valid permit) ends
-/// any restart grace from the previous generation.
-fn confirm_presentation(grace_since: &mut Option<Instant>) {
-    *grace_since = None;
-}
-
 /// What the rejected-input path does with a release event for a
 /// non-independent session. The release is forwarded only for
 /// input this session holds on the confirmed desktop; a held
@@ -238,21 +232,22 @@ fn non_independent_tick_expired(
     current_desktop: Option<u64>,
     has_presented: bool,
     permits: bool,
-    grace_since: &mut Option<Instant>,
+    restart_started: Option<Instant>,
     now: Instant,
 ) -> bool {
     if continuity_broken(held_desktop, current_desktop) {
         return true;
     }
     if has_presented {
-        *grace_since = None;
         return !permits;
     }
-    if held_desktop.is_none() {
-        return false;
+    // Unconfirmed restart: the deadline is anchored at the restart
+    // transition in the video gate, not at the first tick, and is
+    // not extended by further unacknowledged restarts.
+    match (held_desktop, restart_started) {
+        (Some(_), Some(since)) => now.saturating_duration_since(since) > Duration::from_secs(2),
+        _ => false,
     }
-    let since = *grace_since.get_or_insert(now);
-    now.saturating_duration_since(since) > Duration::from_secs(2)
 }
 
 fn hold_releases(
@@ -371,32 +366,34 @@ fn restart_grace_keeps_then_expires_and_failed_release_retries() {
     };
     press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
     press(&mut held, deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
-    let mut grace = None;
     let t0 = Instant::now();
     // Started, no frame presented yet: ticks keep both held.
     for dt in [0u64, 500, 1000] {
-        assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, t0 + Duration::from_millis(dt)));
+        assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(dt)));
     }
     assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
     assert_eq!(held.pressed_buttons(), &[MouseButton::Left]);
     // No acknowledgement: the fixed deadline expires both.
-    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, t0 + Duration::from_millis(2100)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(2100)));
     assert_eq!(held.release_all(&desktop), 2);
     assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
     // Presented frame ends the grace; ordinary stall expires.
-    let mut grace = None;
-    assert!(!non_independent_tick_expired(Some(7), Some(7), true, true, &mut grace, t0));
-    assert!(non_independent_tick_expired(Some(7), Some(7), true, false, &mut grace, t0 + Duration::from_millis(1500)));
-    // Second restart after a confirmed frame gets its own fixed
-    // deadline: acceptance clears the anchor, so a tick past the
-    // first deadline but inside the second still keeps input.
-    let mut grace = Some(t0);
-    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, t0 + Duration::from_millis(1500)));
-    confirm_presentation(&mut grace); // accepted input on the confirmed frame
+    assert!(!non_independent_tick_expired(Some(7), Some(7), true, true, Some(t0), t0));
+    assert!(non_independent_tick_expired(Some(7), Some(7), true, false, None, t0 + Duration::from_millis(1500)));
+    // Second restart after a valid acknowledgement (which clears
+    // the gate anchor) gets its own fixed deadline, even with no
+    // tick between the acknowledgement and the second restart.
     let second_start = t0 + Duration::from_millis(1600);
-    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, second_start));
-    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, second_start + Duration::from_millis(1000)));
-    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, second_start + Duration::from_millis(2100)));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), second_start));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), second_start + Duration::from_millis(1000)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), second_start + Duration::from_millis(2100)));
+    // An unacknowledged second restart keeps the first deadline.
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(2100)));
+    // Deadline boundaries: just before and exactly at the fixed
+    // deadline keep; just after expires.
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(1999)));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(2000)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(2001)));
     // Failed physical release stays held, then retries successfully.
     press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
     desktop.reject_key_up(true);
@@ -2723,9 +2720,6 @@ async fn handle_control_session<S>(
         /// which case its queued terminal error must not be forwarded
         /// as a second notification.
         last_audio_stopped: bool,
-        /// When an unconfirmed same-desktop restart gap began, so
-        /// held input is kept only for a bounded grace period.
-        restart_grace_since: Option<Instant>,
     }
     impl SessionSlotGuard {
         fn begin_cleanup(&self) {
@@ -2811,11 +2805,6 @@ async fn handle_control_session<S>(
             }
             self.input_epoch = epoch;
             self.held_desktop = desktop;
-            // Accepted input means the video permits check passed,
-            // so a frame has been presented: any restart grace from
-            // the previous generation ends here, and the next restart
-            // starts its own fixed deadline.
-            confirm_presentation(&mut self.restart_grace_since);
         }
 
         /// Releases everything this session holds down, on every device.
@@ -2855,7 +2844,6 @@ async fn handle_control_session<S>(
         held: shared_held,
         input_epoch: None,
         held_desktop: None,
-        restart_grace_since: None,
         gamepad: None,
         active_video: None,
         active_audio: None,
@@ -5212,7 +5200,7 @@ async fn handle_control_session<S>(
                             video.current_desktop(),
                             video.has_presented(),
                             video.permits(Some(health.epoch), independent),
-                            &mut slot_guard.restart_grace_since,
+                            video.restart_started(),
                             Instant::now(),
                         );
                     }

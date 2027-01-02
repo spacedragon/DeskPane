@@ -375,6 +375,10 @@ struct Gate {
     ticket: u32,
     sent: std::collections::VecDeque<u16>,
     presented: Option<(u16, Instant)>,
+    /// When the current unacknowledged media restart began. Kept
+    /// across further unacknowledged restarts and cleared only by
+    /// a valid presentation acknowledgement.
+    restart_started: Option<Instant>,
     preview_presented: bool,
     preview_generation: u64,
     scene_frames: crate::scene::Frames,
@@ -447,6 +451,7 @@ impl Gate {
             ticket: 0,
             sent: Default::default(),
             presented: None,
+            restart_started: None,
             preview_presented: false,
             preview_generation: 0,
             scene_frames: Default::default(),
@@ -1248,6 +1253,7 @@ impl Gate {
         self.due.retain(|&(seq, _)| after(seq, ack.seq));
         self.rate.presented(ack.seq);
         self.presented = Some((ack.seq, Instant::now()));
+        self.restart_started = None;
         self.preview_presented = true;
         self.key_arrived(ack.seq);
     }
@@ -2015,6 +2021,7 @@ impl VideoSink {
                 // desktop and its token so held input survives the gap.
                 g.invalidate();
                 g.format = None;
+                g.restart_started.get_or_insert_with(Instant::now);
                 let mut update = status(stream_id, VideoStreamState::Starting, Some(reason));
                 update.media_restart = true;
                 update.encoder_diagnostics = g.last_diagnostics.clone();
@@ -2998,6 +3005,11 @@ impl ActiveVideoStream {
         lock_gate(&self.gate, "has_presented").presented.is_some()
     }
 
+    /// When the current unacknowledged media restart began, if any.
+    pub(crate) fn restart_started(&self) -> Option<Instant> {
+        lock_gate(&self.gate, "restart_started").restart_started
+    }
+
     pub(crate) fn permit(&self, epoch: Option<u32>, independent: bool) -> Permit {
         Permit {
             gate: self.gate.clone(),
@@ -3351,6 +3363,25 @@ mod tests {
             assert!(burst_queue_bytes(60, pace, reserve) < bytes);
             assert!(burst_queue_bytes(60, 1_000_000_000, reserve) > bytes);
         }
+    }
+
+    #[test]
+    fn restart_anchor_keeps_first_deadline_until_a_valid_ack() {
+        let mut g = Gate::new(60);
+        let t0 = Instant::now();
+        g.restart_started = Some(t0);
+        // A further unacknowledged restart does not renew it.
+        g.restart_started.get_or_insert_with(Instant::now);
+        assert_eq!(g.restart_started, Some(t0));
+        // An acknowledgement for the wrong epoch is invalid.
+        g.epoch = 42;
+        g.sent.push_back(7);
+        g.ack(VideoPresented { epoch: 41, seq: 7 });
+        assert_eq!(g.restart_started, Some(t0));
+        // A valid acknowledgement clears the anchor.
+        g.ack(VideoPresented { epoch: 42, seq: 7 });
+        assert_eq!(g.restart_started, None);
+        assert!(g.presented.is_some());
     }
 
     #[test]
