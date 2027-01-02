@@ -4340,12 +4340,19 @@ async fn handle_control_session<S>(
                     );
                 }
                 let health = video.health(independent);
-                // A media-only restart keeps the same desktop and token
-                // only while health still confirms one. A lost token or a
-                // desktop mismatch releases held input immediately, even
-                // during a restart.
-                if health.input_epoch.is_none()
-                    || (!status.media_restart && !independent && status.state != VideoStreamState::Running)
+                // Independent sessions carry an input token: held input
+                // survives only while health confirms the same token it
+                // was accepted with. A lost or changed token releases
+                // immediately, even during a media restart. Non-independent
+                // sessions have no token in health, so there a normal
+                // Running keeps held input and only a non-restart state
+                // change releases it.
+                let token_changed = independent
+                    && slot_guard.input_epoch.is_some()
+                    && health.input_epoch != slot_guard.input_epoch;
+                if token_changed
+                    || (independent && health.input_epoch.is_none())
+                    || (!independent && !status.media_restart && status.state != VideoStreamState::Running)
                 {
                     slot_guard.release_input();
                 }
