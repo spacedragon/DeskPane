@@ -155,6 +155,156 @@ impl DesktopSession {
     }
 }
 
+/// Whether a video status update must release held input. Independent
+/// sessions release on a lost or changed input token. Non-independent
+/// sessions have no token in health, so a media restart releases only
+/// when the current desktop differs from the one held input was
+/// accepted on; a normal Running never releases.
+fn release_input_on_status(
+    independent: bool,
+    media_restart: bool,
+    state: VideoStreamState,
+    health_input_epoch: Option<u32>,
+    held_epoch: Option<u32>,
+    held_desktop: Option<u64>,
+    current_desktop: Option<u64>,
+) -> bool {
+    if independent {
+        health_input_epoch.is_none() || (held_epoch.is_some() && health_input_epoch != held_epoch)
+    } else if !media_restart {
+        state != VideoStreamState::Running
+    } else {
+        held_desktop.is_some() && held_desktop != current_desktop
+    }
+}
+
+/// For non-independent sessions, whether held input's desktop
+/// continuity is broken: a recorded desktop that no longer matches
+/// the gate's current binding. Unknown bindings keep held input only
+/// when nothing was ever recorded (nothing held).
+fn continuity_broken(held_desktop: Option<u64>, current_desktop: Option<u64>) -> bool {
+    held_desktop.is_some() && held_desktop != current_desktop
+}
+
+/// Periodic held-input expiry for non-independent sessions.
+/// Returns whether held input should be released, maintaining the
+/// restart-grace anchor: a same-desktop restart gap keeps held
+/// input until the first presented frame or the fixed grace
+/// deadline, whichever comes first; an ordinary stall on a
+/// presented stream expires on the lease.
+/// What the rejected-input path does with a release event for a
+/// non-independent session. The release is forwarded only for
+/// input this session holds on the confirmed desktop; a held
+/// release after a desktop switch takes the controlled release.
+/// A failed forward retries through the held tracker's cleanup.
+fn rejected_release(
+    held: &std::sync::Mutex<InputStateTracker>,
+    desktop: &dyn crate::desktop::DesktopBackend,
+    event: &deskpane_protocol::InputEvent,
+    held_desktop: Option<u64>,
+    current_desktop: Option<u64>,
+) -> bool {
+    let is_held = {
+        let held = held.lock().unwrap();
+        match event {
+            deskpane_protocol::InputEvent::Key { key, .. } => held.pressed_keys().contains(key),
+            deskpane_protocol::InputEvent::MouseButton { button, .. } => held.pressed_buttons().contains(button),
+            _ => false,
+        }
+    };
+    if !is_held {
+        return false;
+    }
+    if continuity_broken(held_desktop, current_desktop) {
+        return true;
+    }
+    let displays = desktop.list_displays().unwrap_or_default();
+    let mut held = held.lock().unwrap();
+    let failed = held.apply_event(event, displays.first(), &displays, desktop).is_err();
+    if failed || held.release_pending() {
+        held.release_all(desktop);
+    }
+    false
+}
+
+pub(crate) fn non_independent_tick_expired(
+    held_desktop: Option<u64>,
+    current_desktop: Option<u64>,
+    has_presented: bool,
+    permits: bool,
+    restart_started: Option<Instant>,
+    grace_lapsed: bool,
+    now: Instant,
+) -> bool {
+    if continuity_broken(held_desktop, current_desktop) || grace_lapsed {
+        return true;
+    }
+    if has_presented {
+        return !permits;
+    }
+    // Unconfirmed restart: the deadline is anchored at the restart
+    // transition in the video gate, not at the first tick, and is
+    // not extended by further unacknowledged restarts.
+    match (held_desktop, restart_started) {
+        (Some(_), Some(since)) => now.saturating_duration_since(since) > Duration::from_secs(2),
+        // No restart anchor: the presented lease has simply expired,
+        // so held input expires at once rather than waiting for a
+        // restart that may never be announced.
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// Clear the gate's latched grace expiry only once every held input
+/// has actually been released. A failed release leaves the latch (and
+/// its deadline) in place so the next tick or input retries it.
+fn clear_grace_when_held_released(
+    video: &crate::video_stream::ActiveVideoStream,
+    held: &std::sync::Mutex<crate::input_state::InputStateTracker>,
+) {
+    if !held.lock().unwrap().has_held_inputs() {
+        video.clear_grace();
+    }
+}
+
+fn hold_releases(
+    independent: bool,
+    epoch: Option<u32>,
+    desktop: Option<u64>,
+    held_epoch: Option<u32>,
+    held_desktop: Option<u64>,
+) -> bool {
+    if independent {
+        held_epoch != epoch || held_desktop != desktop
+    } else {
+        held_desktop.is_some() && held_desktop != desktop
+    }
+}
+
+#[test]
+fn hold_and_status_decision_cover_restart_replays() {
+    // Non-independent: first acceptance records desktop 7 (nothing held
+    // yet, so no release; hold records unconditionally).
+    assert!(!hold_releases(false, Some(5), Some(7), None, None));
+    // Same-desktop media restart, first input on the new epoch: no release.
+    assert!(!hold_releases(false, Some(6), Some(7), Some(5), Some(7)));
+    // Status path keeps held input on the same desktop.
+    assert!(!release_input_on_status(false, true, VideoStreamState::Starting, None, Some(5), Some(7), Some(7)));
+    // Desktop switch releases at the status, before any tick.
+    assert!(release_input_on_status(false, true, VideoStreamState::Starting, None, Some(5), Some(7), Some(8)));
+    // First input on the new desktop rebinds.
+    assert!(hold_releases(false, Some(6), Some(8), Some(5), Some(7)));
+    // Independent: a token change releases on acceptance.
+    assert!(hold_releases(true, Some(96), Some(7), Some(93), Some(7)));
+    assert!(!hold_releases(true, Some(93), Some(7), Some(93), Some(7)));
+    // Continuity (tick / rejected-event path): same desktop is
+    // continuous across ticks with no new frame; a switch breaks it;
+    // nothing recorded is not broken.
+    assert!(!continuity_broken(Some(7), Some(7)));
+    assert!(continuity_broken(Some(7), Some(8)));
+    assert!(!continuity_broken(None, Some(8)));
+}
+
 #[test]
 fn delayed_control_restarts_only_the_notice_clock() {
     let start = Instant::now();
@@ -179,6 +329,307 @@ fn delayed_control_restarts_only_the_notice_clock() {
     session.control(true, again);
     assert_eq!(session.controlled_since, Some(again));
     assert_eq!(session.acquisition, 2);
+}
+
+#[test]
+fn release_input_on_status_keeps_only_confirmed_same_desktop_input() {
+    use VideoStreamState::{Running, SecureDesktopProtected, Starting};
+    // (independent, restart, state, health token, held epoch, held desktop, current desktop, release?)
+    type Case = (bool, bool, VideoStreamState, Option<u32>, Option<u32>, Option<u64>, Option<u64>, bool);
+    let cases: &[Case] = &[
+        // Independent, same token on a media restart: keep.
+        (true, true, Starting, Some(93), Some(93), Some(7), Some(7), false),
+        // Independent, token changed: release immediately.
+        (true, true, Starting, Some(96), Some(93), Some(7), Some(7), true),
+        // Independent, token lost: release immediately.
+        (true, true, Starting, None, Some(93), Some(7), Some(7), true),
+        // Independent, normal Running with the same token: keep.
+        (true, false, Running, Some(93), Some(93), Some(7), Some(7), false),
+        // Independent, protection: release.
+        (true, false, SecureDesktopProtected, None, Some(93), Some(7), Some(7), true),
+        // Non-independent, normal Running: keep despite empty token.
+        (false, false, Running, None, Some(5), Some(7), Some(7), false),
+        // Non-independent, media restart on the same desktop: keep.
+        (false, true, Starting, None, Some(5), Some(7), Some(7), false),
+        // Non-independent, media restart after a desktop switch: release.
+        (false, true, Starting, None, Some(5), Some(7), Some(8), true),
+        // Non-independent, non-restart state change: release.
+        (false, false, Starting, None, Some(5), Some(7), Some(7), true),
+    ];
+    for (independent, restart, state, token, held, held_desktop, current, expected) in cases {
+        assert_eq!(
+            release_input_on_status(*independent, *restart, *state, *token, *held, *held_desktop, *current),
+            *expected,
+            "{independent} {restart} {state:?} {token:?} {held:?} {held_desktop:?} {current:?}"
+        );
+    }
+}
+
+/// Session-decision replay over a real held tracker: a restart
+/// gap keeps both a held key and a held button through ticks
+/// until the first presented frame or the fixed grace deadline;
+/// a failed physical release stays held and succeeds on retry.
+#[test]
+fn restart_grace_keeps_then_expires_and_failed_release_retries() {
+    use crate::desktop::mock::MockDesktopBackend;
+    use deskpane_protocol::{KeyCode, MouseButton};
+    use std::time::{Duration, Instant};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let mut held = InputStateTracker::default();
+    let press = |held: &mut InputStateTracker, event: deskpane_protocol::InputEvent| {
+        held.apply_event(&event, displays.first(), &displays, &desktop).unwrap();
+    };
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    press(&mut held, deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+    let t0 = Instant::now();
+    // Started, no frame presented yet: ticks keep both held.
+    for dt in [0u64, 500, 1000] {
+        assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(dt)));
+    }
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    assert_eq!(held.pressed_buttons(), &[MouseButton::Left]);
+    // No acknowledgement: the fixed deadline expires both.
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(2100)));
+    assert_eq!(held.release_all(&desktop), 2);
+    assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+    // Presented frame ends the grace; ordinary stall expires.
+    assert!(!non_independent_tick_expired(Some(7), Some(7), true, true, Some(t0), false, t0));
+    assert!(non_independent_tick_expired(Some(7), Some(7), true, false, None, false, t0 + Duration::from_millis(1500)));
+    // Second restart after a valid acknowledgement (which clears
+    // the gate anchor) gets its own fixed deadline, even with no
+    // tick between the acknowledgement and the second restart.
+    let second_start = t0 + Duration::from_millis(1600);
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), false, second_start));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), false, second_start + Duration::from_millis(1000)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), false, second_start + Duration::from_millis(2100)));
+    // An unacknowledged second restart keeps the first deadline.
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(2100)));
+    // Deadline boundaries: just before and exactly at the fixed
+    // deadline keep; just after expires.
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(1999)));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(2000)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(2001)));
+    // Failed physical release stays held, then retries successfully.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    desktop.reject_key_up(true);
+    assert!(held.apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false }, displays.first(), &displays, &desktop).is_err());
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    desktop.reject_key_up(false);
+    assert_eq!(held.release_all(&desktop), 1);
+    assert!(held.pressed_keys().is_empty());
+}
+
+/// A presentation acknowledged after the grace deadline (the gate
+/// latches `grace_lapsed` and blocks input) expires both a held key
+/// and a held button on the production tick decision, even though
+/// the late frame is presented and the raw lease permits input. A
+/// concurrent restart does not renew the deadline, and a failed
+/// release is retried until both inputs are actually up.
+#[test]
+fn late_ack_after_grace_expires_key_and_button_and_failed_release_retries() {
+    use crate::desktop::mock::MockDesktopBackend;
+    use deskpane_protocol::{KeyCode, MouseButton};
+    use std::time::{Duration, Instant};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let mut held = InputStateTracker::default();
+    let press = |held: &mut InputStateTracker, event: deskpane_protocol::InputEvent| {
+        held.apply_event(&event, displays.first(), &displays, &desktop).unwrap();
+    };
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    press(&mut held, deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+    let t0 = Instant::now();
+    // Before the deadline, a presented frame with input permitted
+    // keeps both holds.
+    assert!(!non_independent_tick_expired(Some(7), Some(7), true, true, Some(t0), false, t0 + Duration::from_millis(1000)));
+    // A concurrent restart keeps the first deadline.
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(1000)));
+    // Past the deadline the late acknowledgement latches expiry:
+    // presented and permitted no longer save the holds.
+    assert!(non_independent_tick_expired(Some(7), Some(7), true, true, Some(t0), true, t0 + Duration::from_millis(2100)));
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    assert_eq!(held.pressed_buttons(), &[MouseButton::Left]);
+    // The first release attempt fails for both devices; the holds
+    // stay tracked so the next tick retries them.
+    desktop.reject_key_up(true);
+    desktop.reject_button_up(true);
+    assert_eq!(held.release_all(&desktop), 0);
+    assert!(held.release_pending());
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    assert_eq!(held.pressed_buttons(), &[MouseButton::Left]);
+    desktop.reject_key_up(false);
+    desktop.reject_button_up(false);
+    assert_eq!(held.release_all(&desktop), 2);
+    assert!(!held.release_pending());
+    assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+}
+
+/// After a media interruption that independent input survives, the
+/// held key and button still release normally through the held
+/// tracker, and a rejected first release of one device retries
+/// without dropping the other hold.
+#[test]
+fn recovered_independent_holds_release_normally_and_retry_failed_release() {
+    use crate::desktop::mock::MockDesktopBackend;
+    use deskpane_protocol::{KeyCode, MouseButton};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let mut held = InputStateTracker::default();
+    held.apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false }, displays.first(), &displays, &desktop).unwrap();
+    held.apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true }, displays.first(), &displays, &desktop).unwrap();
+    // Normal releases of both devices succeed immediately.
+    held.apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false }, displays.first(), &displays, &desktop).unwrap();
+    held.apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: false }, displays.first(), &displays, &desktop).unwrap();
+    assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+    // A rejected first button release leaves only the button held;
+    // the retry releases it.
+    held.apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false }, displays.first(), &displays, &desktop).unwrap();
+    held.apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true }, displays.first(), &displays, &desktop).unwrap();
+    desktop.reject_next_button_up();
+    assert_eq!(held.release_all(&desktop), 1);
+    assert_eq!(held.pressed_keys(), &[] as &[KeyCode]);
+    assert_eq!(held.pressed_buttons(), &[MouseButton::Left]);
+    assert_eq!(held.release_all(&desktop), 1);
+    assert!(!held.release_pending());
+    assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+}
+
+/// The production rejected-release branch, key case: the first
+/// W up is rejected and the branch retries through cleanup,
+/// succeeding without any new input and releasing only W.
+#[test]
+fn rejected_key_release_failure_retries_without_new_input() {
+    use crate::desktop::mock::{MockDesktopBackend, RecordedInput};
+    use deskpane_protocol::KeyCode;
+    use std::sync::{Arc, Mutex};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let held = Arc::new(Mutex::new(InputStateTracker::default()));
+    held.lock().unwrap().apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false }, displays.first(), &displays, &desktop).unwrap();
+    desktop.reject_next_key_up();
+    assert!(!rejected_release(&held, &desktop, &deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false }, Some(7), Some(7)));
+    assert!(held.lock().unwrap().pressed_keys().is_empty());
+    let ups = desktop.recorded_inputs().iter().filter(|i| matches!(i, RecordedInput::Key { key: KeyCode::KeyW, pressed: false, .. })).count();
+    assert_eq!(ups, 1, "exactly one successful W up after the retry");
+}
+
+/// The production rejected-release branch, mouse case: the
+/// first left-button up is rejected and the branch retries
+/// through cleanup, succeeding without any new input.
+#[test]
+fn rejected_button_release_failure_retries_without_new_input() {
+    use crate::desktop::mock::{MockDesktopBackend, RecordedInput};
+    use deskpane_protocol::MouseButton;
+    use std::sync::{Arc, Mutex};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let held = Arc::new(Mutex::new(InputStateTracker::default()));
+    held.lock().unwrap().apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true }, displays.first(), &displays, &desktop).unwrap();
+    desktop.reject_next_button_up();
+    assert!(!rejected_release(&held, &desktop, &deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: false }, Some(7), Some(7)));
+    assert!(held.lock().unwrap().pressed_buttons().is_empty());
+    let ups = desktop.recorded_inputs().iter().filter(|i| matches!(i, RecordedInput::MouseButton { button: MouseButton::Left, pressed: false })).count();
+    assert_eq!(ups, 1, "exactly one successful left up after the retry");
+}
+
+/// Continuous release failure keeps the input pending for the
+/// timed retry path; once the desktop accepts, one retry clears
+/// it and further retries inject nothing. Key and button alike.
+#[test]
+fn continuous_release_failure_stays_pending_until_a_retry_succeeds() {
+    use crate::desktop::mock::{MockDesktopBackend, RecordedInput};
+    use deskpane_protocol::{KeyCode, MouseButton};
+    use std::sync::{Arc, Mutex};
+
+    for kind in ["key", "button"] {
+        let desktop = MockDesktopBackend::default();
+        let displays = desktop.list_displays().unwrap();
+        let held = Arc::new(Mutex::new(InputStateTracker::default()));
+        match kind {
+            "key" => {
+                held.lock().unwrap().apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false }, displays.first(), &displays, &desktop).unwrap();
+                desktop.reject_key_up(true);
+            }
+            _ => {
+                held.lock().unwrap().apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true }, displays.first(), &displays, &desktop).unwrap();
+                desktop.reject_button_up(true);
+            }
+        }
+        let up = match kind {
+            "key" => deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false },
+            _ => deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: false },
+        };
+        // Two consecutive failed forwards: still held, still pending.
+        for _ in 0..2 {
+            assert!(!rejected_release(&held, &desktop, &up, Some(7), Some(7)));
+            assert!(!held.lock().unwrap().pressed_keys().is_empty() || !held.lock().unwrap().pressed_buttons().is_empty());
+        }
+        // Desktop accepts again: the timed retry clears it once.
+        if kind == "key" { desktop.reject_key_up(false); } else { desktop.reject_button_up(false); }
+        let mut held = held.lock().unwrap();
+        if held.release_pending() { assert_eq!(held.release_all(&desktop), 1); }
+        assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+        let before = desktop.recorded_inputs().len();
+        assert_eq!(held.release_all(&desktop), 0);
+        assert_eq!(desktop.recorded_inputs().len(), before);
+        let ups = desktop.recorded_inputs().iter().filter(|i| matches!(i, RecordedInput::Key { key: KeyCode::KeyW, pressed: false, .. } | RecordedInput::MouseButton { button: MouseButton::Left, pressed: false })).count();
+        assert_eq!(ups, 1);
+    }
+}
+
+/// Production-path replay over a real held tracker: releases of
+/// already-held input are forwarded while the lease is expired
+/// (restart gap or ordinary Running expiry), presses stay gated,
+/// and a desktop switch still releases immediately.
+#[test]
+fn rejected_releases_are_forwarded_while_presses_stay_gated() {
+    use crate::desktop::mock::MockDesktopBackend;
+    use deskpane_protocol::{KeyCode, MouseButton};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let mut held = InputStateTracker::default();
+    let press = |held: &mut InputStateTracker, event: deskpane_protocol::InputEvent| {
+        held.apply_event(&event, displays.first(), &displays, &desktop).unwrap();
+    };
+    // ACK on desktop 7: W and left button accepted.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    press(&mut held, deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    // MediaRestart, still Capture(7): both releases arrive while
+    // permits is false (old and new epoch alike). They must land.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false });
+    press(&mut held, deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: false });
+    assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+    // Ordinary Running lease expiry: same forwarding.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false });
+    assert!(held.pressed_keys().is_empty());
+    // Desktop switch: continuity broken, release immediately.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    assert!(continuity_broken(Some(7), Some(8)));
+    assert_eq!(held.release_all(&desktop), 1);
+    assert!(held.pressed_keys().is_empty());
+    // Releasing an empty tracker injects nothing: a duplicate up
+    // after cleanup reaches the desktop zero times.
+    let before = desktop.recorded_inputs().len();
+    assert_eq!(held.release_all(&desktop), 0);
+    assert_eq!(desktop.recorded_inputs().len(), before);
+    // A failed release stays pending and succeeds on retry once
+    // the desktop accepts it again.
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    desktop.reject_key_up(true);
+    assert!(held.apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false }, displays.first(), &displays, &desktop).is_err());
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    desktop.reject_key_up(false);
+    assert_eq!(held.release_all(&desktop), 1);
+    assert!(!held.release_pending());
 }
 
 #[cfg(test)]
@@ -813,6 +1264,17 @@ impl HostRuntime {
             let _ = codes.host.pairing_changed(crate::short_id::key(&c.client_id), true);
         }
         let simulated_desktop = desktop.simulated();
+        #[cfg(target_os = "macos")]
+        let (video_stream_provider, audio_stream_provider) = if simulated_desktop {
+            (None, None)
+        } else {
+            (default_video_stream_provider(), default_audio_stream_provider())
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (video_stream_provider, audio_stream_provider) = (
+            default_video_stream_provider(),
+            default_audio_stream_provider(),
+        );
         Self {
             store,
             state: Mutex::new(state),
@@ -837,13 +1299,13 @@ impl HostRuntime {
             service_gate: None,
             service_clipboard: None,
             addresses: tokio::sync::watch::channel(HostAddresses::default()).0,
-            video_stream_provider: default_video_stream_provider(),
+            video_stream_provider,
             office_chroma_444_override: None,
             #[cfg(windows)]
             scene_source: Some(crate::scene::source),
             #[cfg(not(windows))]
             scene_source: None,
-            audio_stream_provider: default_audio_stream_provider(),
+            audio_stream_provider,
             virtual_display: None,
             display_poll_interval: Duration::from_secs(2),
             gamepad_source: crate::gamepad::source(),
@@ -2337,10 +2799,21 @@ async fn handle_control_session<S>(
         held: Arc<std::sync::Mutex<InputStateTracker>>,
         /// The video input token that everything held was accepted with.
         input_epoch: Option<u32>,
+        /// The desktop everything held was accepted on, for non-independent
+        /// sessions whose health carries no token.
+        held_desktop: Option<u64>,
         /// This session's own claim, if it may use the gamepad.
         gamepad: Option<crate::gamepad::Claim>,
         active_video: Option<ActiveVideoStream>,
         active_audio: Option<ActiveAudioStream>,
+        /// Most recent audio start instance whose terminal status was
+        /// handled, so a replayed or delayed terminal status from it
+        /// is not forwarded or acted on twice.
+        last_audio_instance: u64,
+        /// Whether that instance was ended by an explicit stop, in
+        /// which case its queued terminal error must not be forwarded
+        /// as a second notification.
+        last_audio_stopped: bool,
     }
     impl SessionSlotGuard {
         fn begin_cleanup(&self) {
@@ -2416,16 +2889,23 @@ async fn handle_control_session<S>(
             { self.runtime.codes().tracked = self.senders.len(); }
         }
 
-        /// Accepts a token. Nothing held under an earlier one carries over.
-        fn hold(&mut self, epoch: Option<u32>) {
-            if self.input_epoch != epoch {
+        /// Accepts input. Independent sessions rebind on a token or
+        /// desktop change; non-independent sessions rebind on a desktop
+        /// change only, so a same-desktop media restart (new epoch)
+        /// does not release keys held across it.
+        fn hold(&mut self, epoch: Option<u32>, desktop: Option<u64>, independent: bool) {
+            if hold_releases(independent, epoch, desktop, self.input_epoch, self.held_desktop) {
                 self.release_input();
-                self.input_epoch = epoch;
             }
+            self.input_epoch = epoch;
+            self.held_desktop = desktop;
         }
 
         /// Releases everything this session holds down, on every device.
-        fn release_input(&mut self) -> usize {
+        /// Takes `&self`: it only touches the shared held tracker and
+        /// the gamepad claim, so it can run while the video stream
+        /// borrowed from the slot is still being consulted.
+        fn release_input(&self) -> usize {
             if let Some(claim) = self.gamepad {
                 self.runtime.gamepad.lock().unwrap().update(claim, None);
             }
@@ -2436,7 +2916,11 @@ async fn handle_control_session<S>(
             self.release_input();
             self.input_epoch = None;
             if let Some(video) = self.active_video.take() { video.stop(); }
-            if let Some(audio) = self.active_audio.take() { audio.stop(); }
+            if let Some(audio) = self.active_audio.take() {
+                self.last_audio_instance = audio.generation;
+                self.last_audio_stopped = true;
+                audio.stop();
+            }
         }
 
         /// The same for a changed display. Input sent for the old one is void.
@@ -2456,9 +2940,12 @@ async fn handle_control_session<S>(
         desktop: runtime.desktop.clone(),
         held: shared_held,
         input_epoch: None,
+        held_desktop: None,
         gamepad: None,
         active_video: None,
         active_audio: None,
+        last_audio_instance: 0,
+        last_audio_stopped: false,
     };
 
     let providers = (
@@ -2518,6 +3005,9 @@ async fn handle_control_session<S>(
         runtime.codes().host.guest(crate::short_id::key(&hello.client_id)).is_none_or(|g| g.audio)
     });
     let desktop = slot_guard.desktop.clone();
+    #[cfg(target_os = "macos")]
+    let (video_provider, audio_provider) =
+        crate::macos::session_media(desktop.as_ref(), video_provider, audio_provider);
     let mut displays = desktop.list_displays().unwrap_or_default();
     let mut selected_display_id =
         resolve_selected_display_id(&displays, preferred_display_id.as_deref());
@@ -2526,6 +3016,7 @@ async fn handle_control_session<S>(
     let session_id = Uuid::new_v4().to_string();
     let bridge = runtime.service_clipboard.as_ref();
     let supports_desktop_input = desktop.desktop_control_supported();
+    let mac_desktop = desktop.macos_capability().is_some();
     let supports_clipboard = access == Access::App && desktop.clipboard_supported()
         && (runtime.service_gate.is_none()
             || (hello.capabilities.clipboard_text && bridge.is_some()));
@@ -2536,12 +3027,21 @@ async fn handle_control_session<S>(
             && hello.capabilities.video_visibility));
     let supports_video_stream = iroh_conn.is_some() && video_provider.is_some();
     let supports_audio_stream = iroh_conn.is_some() && audio_provider.is_some();
-    let supports_hevc_recovery = hello.capabilities.hevc_recovery;
+    // HEVC reference recovery is advertised only when the video backend
+    // actually services it. An H.264-only backend (macOS VideoToolbox)
+    // keeps ordinary keyframe requests, never a recovery controller.
+    let backend_hevc_recovery = video_provider
+        .as_ref()
+        .is_some_and(|provider| provider.supports_hevc_recovery());
+    let backend_max_fps = video_provider
+        .as_ref()
+        .map_or(deskpane_media_win::pipeline::MAX_FPS, |provider| provider.max_fps());
+    let supports_hevc_recovery = hello.capabilities.hevc_recovery && backend_hevc_recovery;
     #[cfg(target_os = "linux")]
     let supports_hevc_recovery = supports_hevc_recovery && linux_share.is_none();
     let visibility = hello.capabilities.video_visibility && supports_video_stream;
     let independent = visibility && hello.capabilities.desktop_input && supports_desktop_input;
-    let video_policy = hello.capabilities.video_policy && independent && supports_hevc_recovery;
+    let video_policy = hello.capabilities.video_policy && independent && (supports_hevc_recovery || mac_desktop);
     // Portal H.264 has its own sampling control, including view-only sessions.
     // It never advertises HEVC reference recovery.
     #[cfg(target_os = "linux")]
@@ -2674,11 +3174,12 @@ async fn handle_control_session<S>(
         pcm_s16le: pcm,
         video_policy,
         video_max_mbps: video_policy.then_some(deskpane_protocol::VideoPolicy::MAX),
-        video_max_fps: video_policy.then_some(deskpane_media_win::pipeline::MAX_FPS as u16),
+        video_max_fps: video_policy.then_some(backend_max_fps as u16),
         video_start_mbps: video_policy && supports_hevc_recovery,
         adaptive_encoding,
         adaptive_encoding_steps,
         keyboard: hello.capabilities.keyboard && supports_desktop_input,
+        macos_keyboard: mac_desktop && hello.capabilities.keyboard && supports_desktop_input,
         mouse_absolute: hello.capabilities.mouse_absolute && supports_desktop_input,
         mouse_relative: false,
         clipboard_text: hello.capabilities.clipboard_text && supports_clipboard
@@ -3609,7 +4110,10 @@ async fn handle_control_session<S>(
                                     && !control_paused_for_display_change
                                     && paired(&mut st, &hello).is_some_and(|c| c.gamepad_enabled);
                                 let permit = permit.filter(|_| allowed);
-                                if permit.is_some() { slot_guard.hold(report.video_epoch); }
+                                if permit.is_some() {
+                                    let desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
+                                    slot_guard.hold(report.video_epoch, desktop, true);
+                                }
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
                                 });
@@ -3673,7 +4177,7 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::InputEvent(ev) => {
-                                if direct != rtc.is_some() || (access != Access::App && !network_selected) { continue; }
+                                if direct != rtc.is_some() || ((access != Access::App || mac_desktop) && !network_selected) { continue; }
                                 let frame_gen = maybe_frame_gen.unwrap_or(desktop_control_gen);
                                 if desktop_control_rx.has_changed().unwrap_or(false) {
                                     let (holder, next_gen) =
@@ -3745,11 +4249,47 @@ async fn handle_control_session<S>(
                                     ev.video_epoch.is_none()
                                 };
                                 if !accepted {
-                                    if !independent { slot_guard.release_input(); }
+                                    if !independent {
+                                        if let Some(video) = slot_guard.active_video.as_ref() {
+                                            if video.grace_lapsed() {
+                                                // A presentation arrived after the
+                                                // grace deadline: release the expired
+                                                // holds before any new input is
+                                                // admitted, and keep the latch if
+                                                // a release still fails.
+                                                slot_guard.release_input();
+                                                clear_grace_when_held_released(video, &slot_guard.held);
+                                            }
+                                        }
+                                    }
+                                    if !independent {
+                                        // A release of an already-held
+                                        // key or button must not be
+                                        // swallowed by a restart gap or
+                                        // an expired lease: forward it
+                                        // through the held tracker.
+                                        // Presses and moves stay gated.
+                                        if matches!(ev.event, deskpane_protocol::InputEvent::Key { pressed: false, .. } | deskpane_protocol::InputEvent::MouseButton { pressed: false, .. }) {
+                                            let current_desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
+                                            if rejected_release(&slot_guard.held, desktop.as_ref(), &ev.event, slot_guard.held_desktop, current_desktop) {
+                                                slot_guard.release_input();
+                                            }
+                                        } else if slot_guard.active_video.as_ref().is_some_and(|video|
+                                            continuity_broken(slot_guard.held_desktop, video.current_desktop()))
+                                        {
+                                            slot_guard.release_input();
+                                        }
+                                    }
                                     continue;
                                 }
                                 if host_control_enabled && client_control_active && !control_paused_for_display_change {
-                                    if independent { slot_guard.hold(ev.video_epoch); }
+                                    // Record the desktop for both session
+                                    // kinds: non-independent sessions rely
+                                    // on it to tell a same-desktop restart
+                                    // from a switch. Acceptance above is
+                                    // unchanged.
+                                    let held_desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
+                                    slot_guard.hold(ev.video_epoch, held_desktop, independent);
                                     // Input must never pass as watching.
                                     if !control_confirmed {
                                         control_confirmed = true;
@@ -3961,6 +4501,7 @@ async fn handle_control_session<S>(
                                 if matches!(req.target, CaptureTarget::Window { .. }) {
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
@@ -3998,6 +4539,7 @@ async fn handle_control_session<S>(
                                     }
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Starting,
@@ -4064,6 +4606,7 @@ async fn handle_control_session<S>(
                                             );
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                                    media_restart: false,
                                                     window_epoch: None,
                                                     stream_id: req.stream_id,
                                                     state: VideoStreamState::Error,
@@ -4091,6 +4634,7 @@ async fn handle_control_session<S>(
                                     };
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
@@ -4131,6 +4675,7 @@ async fn handle_control_session<S>(
                                 }
                                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                     VideoStreamStatus {
+                                        media_restart: false,
                                         window_epoch: None,
                                         stream_id: stop.stream_id,
                                         state: VideoStreamState::Stopped,
@@ -4186,6 +4731,7 @@ async fn handle_control_session<S>(
                                 if !matches!(req.capture_mode, AudioCaptureMode::SystemAll) {
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
+                                            generation: 0,
                                             first_seq: None,
                                             stream_id: req.stream_id,
                                             state: AudioStreamState::Unsupported,
@@ -4204,10 +4750,13 @@ async fn handle_control_session<S>(
                                     (iroh_conn.as_ref(), audio_provider.as_deref())
                                 {
                                     if let Some(prev) = slot_guard.active_audio.take() {
+                                        slot_guard.last_audio_instance = prev.generation;
+                                        slot_guard.last_audio_stopped = true;
                                         prev.stop();
                                     }
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
+                                            generation: 0,
                                             first_seq: None,
                                             stream_id: req.stream_id,
                                             state: AudioStreamState::Starting,
@@ -4235,6 +4784,8 @@ async fn handle_control_session<S>(
                                                 video.set_pcm(active.pcm);
                                             }
                                             slot_guard.track(active.completion());
+                                            slot_guard.last_audio_instance = active.generation;
+                                            slot_guard.last_audio_stopped = false;
                                             slot_guard.active_audio = Some(active);
                                         }
                                         Err(reason) => {
@@ -4247,6 +4798,7 @@ async fn handle_control_session<S>(
                                             );
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                    generation: 0,
                                                     first_seq: None,
                                                     stream_id: req.stream_id,
                                                     state: AudioStreamState::Error,
@@ -4271,6 +4823,7 @@ async fn handle_control_session<S>(
                                     };
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
+                                            generation: 0,
                                             first_seq: None,
                                             stream_id: req.stream_id,
                                             state: AudioStreamState::Unsupported,
@@ -4288,6 +4841,8 @@ async fn handle_control_session<S>(
                             MessageBody::StopAudioStream(stop) => {
                                 if let Some(active) = slot_guard.active_audio.take() {
                                     if active.stream_id == stop.stream_id {
+                                        slot_guard.last_audio_instance = active.generation;
+                                        slot_guard.last_audio_stopped = true;
                                         active.stop();
                                         if let Some(video) = &slot_guard.active_video {
                                             video.set_pcm(false);
@@ -4298,6 +4853,7 @@ async fn handle_control_session<S>(
                                 }
                                 outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                     AudioStreamStatus {
+                                        generation: 0,
                                         first_seq: None,
                                         stream_id: stop.stream_id,
                                         state: AudioStreamState::Stopped,
@@ -4333,7 +4889,15 @@ async fn handle_control_session<S>(
                     );
                 }
                 let health = video.health(independent);
-                if (independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running) {
+                if release_input_on_status(
+                    independent,
+                    status.media_restart,
+                    status.state,
+                    health.input_epoch,
+                    slot_guard.input_epoch,
+                    slot_guard.held_desktop,
+                    video.current_desktop(),
+                ) {
                     slot_guard.release_input();
                 }
                 if visibility {
@@ -4342,7 +4906,35 @@ async fn handle_control_session<S>(
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
             Some(status) = audio_status_rx.recv() => {
-                if slot_guard.active_audio.as_ref().is_some_and(|a| a.stream_id == status.stream_id) {
+                // Generations are bound at start, so only this start's
+                // own statuses may act on the active stream. Delayed
+                // statuses from a previous start on the same stream ID
+                // are neither forwarded nor able to tear it down; a
+                // replay of the last handled instance is filtered too.
+                let current = slot_guard.active_audio.as_ref()
+                    .is_some_and(|a| a.stream_id == status.stream_id && a.generation == status.generation);
+                if current && matches!(status.state, AudioStreamState::Error | AudioStreamState::Stopped) {
+                    if let Some(active) = slot_guard.active_audio.take() {
+                        active.stop();
+                    }
+                    if let Some(video) = &slot_guard.active_video {
+                        video.set_pcm(false);
+                    }
+                    slot_guard.last_audio_instance = status.generation;
+                    slot_guard.last_audio_stopped = true;
+                }
+                // With no active stream, only the most recent start's
+                // own terminal error may still be reported (for example
+                // a registration failure racing the assignment); errors
+                // from any earlier start stay filtered.
+                let forward = current
+                    || (slot_guard.active_audio.is_none() && status.state == AudioStreamState::Error
+                        && !slot_guard.last_audio_stopped
+                        && status.generation == slot_guard.last_audio_instance);
+                if forward && !current && status.state == AudioStreamState::Error {
+                    slot_guard.last_audio_stopped = true;
+                }
+                if forward {
                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(status)));
                 }
             }
@@ -4746,17 +5338,40 @@ async fn handle_control_session<S>(
                         held.release_all(desktop.as_ref());
                     }
                 }
-                let mut expired = false;
                 if let Some(video) = &slot_guard.active_video {
                     let health = video.health(independent);
-                    let token = if independent { slot_guard.input_epoch.or(health.input_epoch) } else { Some(health.epoch) };
-                    expired = !video.permits(token, independent);
+                    let (current_desktop, has_presented, permits, restart_started, grace_lapsed) =
+                        video.tick_state(independent, slot_guard.input_epoch);
+                    let expired = if independent {
+                        !permits
+                    } else {
+                        // A same-desktop media restart changes the gate
+                        // epoch and can stale the lease; continuity is
+                        // the desktop binding, not the lease, while the
+                        // restart is still unconfirmed. Once a format
+                        // is established again, an expired lease is an
+                        // ordinary expiry and held input is cleaned up.
+                        // An unconfirmed restart keeps held input only
+                        // for a bounded grace period, never indefinitely.
+                        non_independent_tick_expired(
+                            slot_guard.held_desktop,
+                            current_desktop,
+                            has_presented,
+                            permits,
+                            restart_started,
+                            grace_lapsed,
+                            Instant::now(),
+                        )
+                    };
                     if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health)))); }
                     if independent && supports_hevc_recovery {
                         if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}
                     }
+                    if expired {
+                        slot_guard.release_input();
+                        clear_grace_when_held_released(video, &slot_guard.held);
+                    }
                 }
-                if expired { slot_guard.release_input(); }
             }
         }
     }

@@ -288,6 +288,8 @@ impl Language {
             "deskpane:encoder_config_invalid" => self.encoder_config_invalid(),
             "deskpane:encoder_backend_failed" => self.encoder_backend_failed(),
             // These two diagnostic strings came from the previous protocol implementation.
+            "deskpane:macos_screen_recording" => self.macos_screen_recording_missing(),
+            "deskpane:macos_accessibility" => self.macos_accessibility_missing(),
             "video streaming requires an iroh QUIC connection" => self.network_video_required(),
             "audio streaming requires an iroh QUIC connection" => self.network_audio_required(),
             // Sent as English text, see `plain_diagnostic`.

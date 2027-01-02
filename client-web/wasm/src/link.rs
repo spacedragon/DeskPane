@@ -389,9 +389,7 @@ impl Session {
         if self.shared.closed.get() {
             return Ok(());
         }
-        let body: MessageBody = serde_json::from_str(body).map_err(|_| refused("invalid_message"))?;
-        let msg = WireMessage::v1(body);
-        msg.validate().map_err(|_| refused("invalid_message"))?;
+        let msg = parse_outbound(body).map_err(refused)?;
         if !self.shared.outbox.borrow_mut().push(msg) {
             self.shared.stop();
         }
@@ -541,5 +539,168 @@ async fn sound(conn: &Connection, audio: &Function) {
         if header.kind == MediaKind::OpusAudio && header.valid_audio(data.len()) {
             let _ = audio.call3(&JsValue::NULL, &header.stream_id.into(), &header.frame_seq.into(), &Uint8Array::from(data).into());
         }
+    }
+}
+
+fn parse_outbound(body: &str) -> Result<WireMessage, &'static str> {
+    let body: MessageBody = serde_json::from_str(body).map_err(|_| "invalid_message")?;
+    let msg = WireMessage::v1(body);
+    msg.validate().map_err(|_| "invalid_message")?;
+    Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    #[test]
+    fn outbound_serializer_rejects_u16_overflow_and_accepts_valid_audio_controls() {
+        let invalid = r#"{"type":"stop_audio_stream","payload":{"stream_id":65536}}"#;
+        assert_eq!(parse_outbound(invalid).unwrap_err(), "invalid_message");
+
+        for json in [
+            r#"{"type":"start_audio_stream","payload":{"stream_id":65535}}"#,
+            r#"{"type":"stop_audio_stream","payload":{"stream_id":65535}}"#,
+            r#"{"type":"start_audio_stream","payload":{"stream_id":1}}"#,
+        ] {
+            let msg = parse_outbound(json).expect("valid audio control message");
+            assert!(!encode_frame(&msg).expect("encodes frame").is_empty());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_early_mute_and_failed_startup_serialize_valid_wire_messages() {
+        let desktop_js = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../web/js/desktop.js")
+            .canonicalize()
+            .expect("desktop.js exists");
+        let script = r#"
+import { pathToFileURL } from 'node:url';
+const { Desktop } = await import(pathToFileURL(process.argv[1]).href);
+
+function runScenario(fn) {
+  const sent = [];
+  let host;
+  const link = {
+    route: 'relay',
+    welcome: {
+      displays: [{ id: 'a', name: 'a', x: 0, y: 0, width: 1920, height: 1080, dpi_scale: 1, is_primary: true }],
+      selected_display: null,
+      control_enabled: true,
+      capabilities: { video_stream: true, video_policy: true, audio_stream: true },
+    },
+    send: (type, payload) => sent.push(JSON.stringify({ type, payload })),
+    listen: (on) => { host = on; },
+    rtt: () => 5,
+    close: () => {},
+  };
+  const desktop = new Desktop(link, {
+    picture: { accept() {}, stop() {}, lost() {} },
+    input: { active: false, epoch: null, allow() {} },
+    sound: { format: { codec: 'opus' }, accept() {}, reset() {}, resetStream() {} },
+    listening: true,
+    codecs: ['h264'],
+    control: true,
+    policy: { game: false },
+    on: { change() {}, ended() {} },
+    now: () => 0,
+  });
+  desktop.start();
+  fn(desktop, host);
+  desktop.stop();
+  return sent;
+}
+
+const scenarios = [
+  // 1. Mute before first Running, then unmute and receive Running twice.
+  runScenario((desktop, host) => {
+    desktop.listening = false;
+    if (desktop.listening !== false) throw new Error('local mute did not take effect');
+    desktop.listening = true;
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+  }),
+  // 2. Video startup failure followed by mute, then unmute and Running.
+  runScenario((desktop, host) => {
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'error', reason: 'boom' } });
+    desktop.listening = false;
+    if (desktop.listening !== false) throw new Error('local mute did not take effect after video error');
+    desktop.listening = true;
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+  }),
+  // 3. Audio startup failure followed by mute, then unmute while Running and late stale status.
+  runScenario((desktop, host) => {
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+    host.message({ type: 'audio_stream_status', payload: { stream_id: 65535, state: 'error', reason: 'failed' } });
+    desktop.listening = false;
+    desktop.listening = true;
+    host.message({ type: 'audio_stream_status', payload: { stream_id: 65535, state: 'stopped' } });
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+    desktop.listening = false;
+  }),
+  // 4. Failed display switch stops the old relay stream before clearing its ID; mute stays silent.
+  runScenario((desktop, host) => {
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+    host.message({ type: 'display_state', payload: { displays: [{ id: 'b', name: 'b', x: 0, y: 0, width: 1920, height: 1080, dpi_scale: 1, is_primary: true }], selected_display_id: 'b' } });
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'error', reason: 'failed' } });
+    desktop.listening = false;
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+  }),
+  // 5. Hide stops the old relay stream; delayed resume with mute sends no stop and starts nothing.
+  runScenario((desktop, host) => {
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+    desktop.visible = false;
+    desktop.visible = true;
+    desktop.listening = false;
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+  }),
+];
+console.log(JSON.stringify(scenarios));
+"#;
+        let output = Command::new("node")
+            .args(["--input-type=module", "-e", script])
+            .arg(&desktop_js)
+            .output()
+            .expect("node runs desktop.js scenario");
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let scenarios: Vec<Vec<String>> =
+            serde_json::from_slice(&output.stdout).expect("valid JSON scenario output");
+        assert_eq!(scenarios.len(), 5);
+
+        let parse_audio = |messages: &[String]| -> Vec<(bool, u16)> {
+            let mut audio = Vec::new();
+            for raw in messages {
+                let msg = parse_outbound(raw).unwrap_or_else(|e| panic!("rejected {raw}: {e}"));
+                assert!(!encode_frame(&msg).expect("encodes frame").is_empty());
+                match msg.body {
+                    MessageBody::StartAudioStream(req) => audio.push((true, req.stream_id)),
+                    MessageBody::StopAudioStream(req) => audio.push((false, req.stream_id)),
+                    _ => {}
+                }
+            }
+            audio
+        };
+
+        // Scenario 1: no invalid stop; exactly one start on Running.
+        assert_eq!(parse_audio(&scenarios[0]), vec![(true, 65535)]);
+        // Scenario 2: no stop after video error; exactly one start on Running.
+        assert_eq!(parse_audio(&scenarios[1]), vec![(true, 65535)]);
+        // Scenario 3: start 65535 -> failed -> mute sends no stop -> unmute starts 65534 ->
+        // late 65535 stopped ignored -> duplicate Running starts nothing -> mute stops 65534.
+        assert_eq!(
+            parse_audio(&scenarios[2]),
+            vec![(true, 65535), (true, 65534), (false, 65534)]
+        );
+        // Scenario 4: display switch stops 65535 immediately; mute after failed switch sends no extra stop; Running while muted starts nothing.
+        assert_eq!(parse_audio(&scenarios[3]), vec![(true, 65535), (false, 65535)]);
+        // Scenario 5: hide stops 65535 immediately; mute during delayed resume sends no extra stop; Running while muted starts nothing.
+        assert_eq!(parse_audio(&scenarios[4]), vec![(true, 65535), (false, 65535)]);
     }
 }

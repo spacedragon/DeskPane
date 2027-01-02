@@ -128,9 +128,10 @@ export class Input {
   key(name, pressed, repeat = false) {
     if (!this.active) return false;
     if (this.mac && COMMAND.test(name)) {
-      this.#command = pressed;
+      this.#command = pressed && !this.macosHost;
       // macOS reports no release for keys let go while Command was held.
       if (!pressed) for (const key of [...this.#keys]) if (!MODIFIER.test(key)) this.#key(key, false);
+      if (this.macosHost && (pressed || this.#keys.has(name))) this.#key(name, pressed, repeat);
       if (!pressed && this.#synthetic) {
         this.#synthetic = false;
         this.#key('control_left', false);

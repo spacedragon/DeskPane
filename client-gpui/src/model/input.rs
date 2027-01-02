@@ -960,6 +960,17 @@ mod display_pause_tests {
     }
 
     #[test]
+    fn mac_host_receives_command_and_control_as_distinct_keys() {
+        let mut input = InputSessionController { forward_meta: true, ..active() };
+        for modifier in [KeyCode::MetaLeft, KeyCode::ControlLeft] {
+            assert_eq!(keys(&input.handle_key(modifier, true, false).0), [(modifier, true)]);
+            assert_eq!(keys(&input.handle_key(KeyCode::KeyC, true, false).0), [(KeyCode::KeyC, true)]);
+            assert_eq!(keys(&input.handle_key(KeyCode::KeyC, false, false).0), [(KeyCode::KeyC, false)]);
+            assert_eq!(keys(&input.handle_key(modifier, false, false).0), [(modifier, false)]);
+        }
+    }
+
+    #[test]
     fn a_withheld_paste_sends_neither_press_nor_release() {
         for (forward_meta, modifier, sent, paste) in [
             (false, KeyCode::MetaLeft, KeyCode::ControlLeft, KeyCode::KeyV),

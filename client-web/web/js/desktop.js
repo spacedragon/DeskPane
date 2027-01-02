@@ -18,6 +18,14 @@ export class Desktop {
   #lastPing = 0;
   #heard;
   #health = null;
+  #invalidated = false;
+  #pendingRecoveryFrame = null;
+  #recoveryHealth = null;
+  #blockedEpoch = null;
+  #awaitingRecoveryKey = false;
+  #recoveryAsked = false;
+  #recoveredAt = 0;
+  #audioRestartPending = false;
   #shown = null;
   #acked = null;
   #ackedAt = 0;
@@ -29,7 +37,8 @@ export class Desktop {
   #stopsPending = 0;
   #streaming = null;
   #listening;
-  #audioStream = AUDIO_STREAM + 1;
+  #audioStream = AUDIO_STREAM;
+  #requestedAudioStream = null;
   #ended = false;
   #lan = null;
   fallback = null;
@@ -56,6 +65,9 @@ export class Desktop {
     this.display = welcome.selected_display?.id ?? null;
     this.hostControl = welcome.control_enabled;
     this.capabilities = welcome.capabilities;
+    this.#input.macosHost = !!this.capabilities.macos_keyboard;
+    // A new connection binds a fresh epoch history to the shared picture.
+    this.#picture.resetHistory?.();
     /** What the Host last said about its picture and sound. */
     this.video = null;
     this.audio = null;
@@ -70,7 +82,7 @@ export class Desktop {
       video: (frame) => this.#frame(frame),
       gap: (epoch) => this.#streaming && this.#picture.lost(epoch, 'frame_lost'),
       // Packets of a stream that was stopped can still be on their way.
-      audio: (stream, seq, data) => stream === this.#audioStream && this.#sound?.accept(seq, data),
+      audio: (stream, seq, data) => stream === this.#requestedAudioStream && this.#sound?.accept(seq, data),
       closed: (reason) => {
         if (reason === 'revoked') this.#error = { code: 'unauthorized', message: 'deskpane:revoked' };
         if (reason === 'taken_over') this.#error = { code: 'session_busy', message: 'taken_over' };
@@ -94,11 +106,18 @@ export class Desktop {
 
   #startMedia() {
     this.#watch();
-    if (this.#listening) this.#startSound();
+    if (this.#listening) {
+      // The replacement capture may not be ready yet; start sound once
+      // the stream reports running instead of racing its startup.
+      this.#audioRestartPending = true;
+      this.#startSound();
+    }
   }
 
   #relay(reason) {
     if (!this.#lan || this.#ended) return;
+    this.#stopSound();
+    this.video = null;
     this.#lan.close();
     // Clear the local key state without sending a second release over iroh.
     this.#input.allow(null, 'signal_lost');
@@ -177,7 +196,7 @@ export class Desktop {
   #gate(reason) {
     const epoch = this.#confirmed();
     const before = this.#input.epoch;
-    if (epoch !== null && !this.#ready) {
+    if (epoch !== null && (!this.#ready || before !== epoch)) {
       this.#ready = true;
       this.#announce(true);
     }
@@ -232,7 +251,9 @@ export class Desktop {
     if (visible) {
       // Timers and packets stood still too. Give the Host a moment to answer.
       this.#heard = Math.max(this.#heard, this.#now() - 3000);
-      this.#watch();
+      // The Host ends audio with the video it stopped while hidden, so
+      // rebuild both media paths, not just the picture.
+      this.#startMedia();
     } else {
       this.#input.allow(null, 'window_blur');
       this.#relay('hidden');
@@ -241,6 +262,8 @@ export class Desktop {
       // foreground return can race both the last health and the last key.
       this.#health = null;
       this.#stopsPending++;
+      this.#stopSound();
+      this.video = null;
       this.#send('stop_stream', { stream_id: 0 });
       this.#streaming = null;
       this.#picture.stop();
@@ -266,16 +289,64 @@ export class Desktop {
     if (this.#streaming !== null) this.#send('request_idr', { stream_id: 0, reason, ...(epoch && { epoch }) });
   }
 
+  // A key frame may recover a cleared picture only when it matches the
+  // health report that announced the Host's return: same epoch and a
+  // sequence at least as new as that health's latest. An old key frame
+  // racing the recovery has a smaller sequence, and an epoch alone
+  // cannot tell it apart because the Host reuses epochs after a Blank.
+  #isRecoveryFrame(frame) {
+    const health = this.#recoveryHealth;
+    if (!health || !frame.key || frame.epoch !== health.epoch) return false;
+    if (health.latest != null) return frame.seq >= health.latest;
+    return this.#blockedEpoch === null || frame.epoch > this.#blockedEpoch;
+  }
+
   #frame(frame) {
     this.#heard = this.#now();
+    if (this.#invalidated) {
+      if (this.#isRecoveryFrame(frame)) {
+        this.#invalidated = false;
+        this.#recoveryHealth = null;
+        this.#awaitingRecoveryKey = false;
+        if (this.#streaming !== null) {
+          frame.turn = this.#turn;
+          this.#picture.accept(frame, this.#health?.epoch);
+        }
+      } else if (frame.key) {
+        // Hold only the newest key frame until a health report can say
+        // whether it belongs to the recovered stream. Dropping it
+        // instead would ask for another key that may again beat health.
+        this.#pendingRecoveryFrame = frame;
+      }
+      return;
+    }
     if (this.#streaming !== null) {
       frame.turn = this.#turn;
       this.#picture.accept(frame, this.#health?.epoch);
     }
   }
 
+  /** The picture is gone: clear it at once, drop the input token, and wait
+   *  for a health report showing the Host is back before any frame can be
+   *  shown or controlled again. */
+  #invalidate(reason) {
+    this.#invalidated = true;
+    this.#pendingRecoveryFrame = null;
+    this.#recoveryHealth = null;
+    this.#blockedEpoch = this.#health?.epoch ?? null;
+    this.#awaitingRecoveryKey = false;
+    this.#recoveryAsked = false;
+    this.#shown = this.#acked = null;
+    this.#ready = false;
+    this.#input.allow(null, reason);
+    this.#picture.stop({ clear: true });
+    this.#on.change();
+  }
+
   /** Called once the canvas holds the frame. */
   shown({ epoch, seq, key, turn = this.#turn }) {
+    if (this.#invalidated) return;
+    if (key) this.#awaitingRecoveryKey = false;
     const first = this.#shown === null;
     const urgent = key || this.#acked?.epoch !== epoch || this.#acked.turn !== turn;
     this.#shown = { epoch, seq, turn };
@@ -311,21 +382,70 @@ export class Desktop {
       case 'video_health':
         if (this.#stopsPending) return;
         this.#health = payload;
+        // The Host may be back when a health report after the clear
+        // carries an input token, when the page only watches, or when
+        // the Host never negotiated desktop input at all (for example
+        // Screen Recording without Accessibility): such a Host never
+        // issues a token, and waiting for one would black the picture
+        // forever. Recovery is read-only in that case; no input is
+        // granted without a token either way.
+        if (this.#invalidated && (!this.#wanted || payload.input_epoch != null || !this.capabilities.desktop_input)) {
+          // Only the first recovery health starts the wait clock. The
+          // Host's regular health heartbeat must not postpone the
+          // repair request forever.
+          if (this.#recoveryHealth === null) this.#recoveredAt = this.#now();
+          else if (payload.epoch !== this.#recoveryHealth.epoch || payload.latest !== this.#recoveryHealth.latest) {
+            this.#recoveryAsked = false;
+          }
+          this.#recoveryHealth = payload;
+          if (!this.#recoveryAsked) this.#awaitingRecoveryKey = true;
+          // A key frame may already be waiting for this report.
+          const pending = this.#pendingRecoveryFrame;
+          this.#pendingRecoveryFrame = null;
+          if (pending && this.#isRecoveryFrame(pending)) {
+            this.#invalidated = false;
+            this.#recoveryHealth = null;
+            this.#awaitingRecoveryKey = false;
+            if (this.#streaming !== null) {
+              pending.turn = this.#turn;
+              this.#picture.accept(pending, this.#health?.epoch);
+            }
+          }
+        }
         if (this.#picture.refreshPending) this.#picture.confirmRefresh(payload.epoch);
         return this.#gate();
       case 'video_stream_status':
         if (payload.stream_id !== 0) return;
-        if (this.#lan && ['unsupported', 'error'].includes(payload.state)) return this.#relay('codec');
+        if (this.#lan && ['unsupported', 'error', 'secure_desktop_protected'].includes(payload.state)) {
+          this.video = payload;
+          this.#invalidate('video_unavailable');
+          return this.#relay('codec');
+        }
         if (this.#stopsPending && payload.state === 'stopped' && payload.reason === 'stopped_by_client') {
           this.#stopsPending--;
         }
         // An answer to an earlier request can arrive after a new one.
         if (payload.state === 'stopped' && this.#streaming !== null) return;
         this.video = payload;
-        return this.#on.change();
+        if (payload.state === 'running') this.#startSound();
+        if (['secure_desktop_protected', 'error', 'unsupported'].includes(payload.state)) {
+          this.#audioRestartPending = true;
+        }
+        if (['secure_desktop_protected', 'error'].includes(payload.state)) {
+          this.#invalidate(payload.state);
+        } else {
+          this.#on.change();
+        }
+        return;
       case 'audio_stream_status':
-        if (payload.stream_id !== this.#audioStream) return;
+        if (payload.stream_id !== this.#requestedAudioStream) return;
         this.audio = payload;
+        // A terminal state ends this request: a later mute must not stop
+        // a stream that already failed or stopped, and the next running
+        // video may request a fresh one. Stale IDs never reach here.
+        if (['error', 'unsupported', 'stopped'].includes(payload.state)) {
+          this.#requestedAudioStream = null;
+        }
         return this.#on.change();
       case 'control_state':
         if (payload.reason === 'display_changed' && !payload.active) {
@@ -345,6 +465,12 @@ export class Desktop {
         this.display = payload.selected_display_id ?? this.display;
         // The same display can come back with another size or place.
         if (this.#lan) return this.#relay('display');
+        // Stop any outstanding relay audio stream before discarding its ID
+        // (Windows and non-macOS hosts keep audio running independently of
+        // video), then restart once the new capture reports running.
+        this.#stopSound();
+        this.#audioRestartPending = true;
+        this.video = null;
         if (this.target) this.#watch();
         else this.#streaming = null;
         this.#gate('display_changed');
@@ -382,6 +508,11 @@ export class Desktop {
       if (now - this.#resumedAt >= 4000) return this.#relay('stalled');
       this.#picture.ask(this.#health.epoch, 'awaiting_picture');
     }
+    if (this.#awaitingRecoveryKey && this.#pendingRecoveryFrame === null && this.#health?.epoch != null && now - this.#recoveredAt >= 400) {
+      this.#awaitingRecoveryKey = false;
+      this.#recoveryAsked = true;
+      this.#picture.ask?.(this.#health.epoch, 'awaiting_picture');
+    }
     if (!this.#shown) return;
     const pending = this.#shown !== this.#acked;
     const still = this.#health?.latest === this.#shown.seq && this.#health.epoch === this.#shown.epoch;
@@ -397,16 +528,38 @@ export class Desktop {
   }
 
   #startSound() {
-    if (this.#audible) this.#send('start_audio_stream', { stream_id: --this.#audioStream });
+    if (!this.#audible || !this.#listening || this.#requestedAudioStream !== null || !this.#visible) return;
+    if (this.#audioRestartPending && this.video?.state !== 'running') return;
+    this.#audioRestartPending = false;
+    const stream_id = this.#audioStream;
+    this.#audioStream = stream_id > 1 ? stream_id - 1 : AUDIO_STREAM;
+    this.#requestedAudioStream = stream_id;
+    this.audio = null;
+    // The new stream restarts its sequence; the callback above already
+    // filters packets from the previous stream ID.
+    this.#sound?.resetStream?.();
+    this.#send('start_audio_stream', { stream_id });
+  }
+
+  #stopSound() {
+    if (this.#requestedAudioStream === null) return;
+    // Only an outstanding request has a valid u16 ID to stop.
+    const stream_id = this.#requestedAudioStream;
+    this.#requestedAudioStream = null;
+    this.#send('stop_audio_stream', { stream_id });
   }
 
   /** The Host captures and sends its sound only while someone wants to hear it. */
+  get listening() {
+    return this.#listening;
+  }
+
   set listening(listening) {
     if (listening === this.#listening) return;
     this.#listening = listening;
     if (this.#lan && !this.#lan.active) return;
     if (listening) this.#startSound();
-    else if (this.#audible) this.#send('stop_audio_stream', { stream_id: this.#audioStream });
+    else this.#stopSound();
   }
 
   /** Whether the Host sends sound: `off` if it does not share any, `failed` or `on`. */

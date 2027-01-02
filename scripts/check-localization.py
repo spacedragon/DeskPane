@@ -72,7 +72,7 @@ def check_catalog():
             raise SystemExit(f"{key}: inconsistent placeholders")
     for locale in ("en", "zh-Hans", "zh-Hant"):
         path = ROOT / f"assets/localizations/{locale}.lproj/InfoPlist.strings"
-        for key in ("Camera", "Microphone", "LocalNetwork"):
+        for key in ("Camera", "Microphone", "LocalNetwork", "ScreenCapture"):
             if f'"NS{key}UsageDescription"' not in path.read_text():
                 raise SystemExit(f"{locale}: missing {key} prompt")
     print(f"Checked {len(entries)} messages in all three languages")

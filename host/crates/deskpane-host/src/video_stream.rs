@@ -64,6 +64,18 @@ pub trait VideoStreamProducerHandle: Send + Sync {
 /// pipeline on a dedicated windowless `COINIT_MULTITHREADED` thread. Tests on any OS can install
 /// a synthetic provider to verify end-to-end `iroh` QUIC Uni-Stream delivery and IDR recovery.
 pub trait VideoStreamProvider: Send + Sync {
+    /// Whether this backend services HEVC reference recovery. Hosts that
+    /// only encode H.264 must say no, so negotiation never routes a
+    /// keyframe request to a recovery controller nobody consumes.
+    fn supports_hevc_recovery(&self) -> bool {
+        true
+    }
+
+    /// Highest capture rate this backend can sample at.
+    fn max_fps(&self) -> u32 {
+        MAX_FPS
+    }
+
     fn start_stream(
         &self,
         config: StreamPipelineConfig,
@@ -149,7 +161,11 @@ pub fn default_video_stream_provider() -> Option<Arc<dyn VideoStreamProvider>> {
     {
         Some(Arc::new(WindowsVideoStreamProvider))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(crate::macos::video_provider())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }
@@ -174,6 +190,11 @@ const MAX_DELTA: u64 = 1024 * 1024;
 /// period. Above 60 fps every time allowance keeps its 60 fps value.
 fn slack(period: Duration) -> Duration {
     period.max(Duration::from_micros(16_666))
+}
+
+/// The rate a stream starts at: the request's cap, tightened by a policy cap.
+fn initial_max_fps(requested: u32, policy: &deskpane_protocol::VideoPolicy) -> u32 {
+    policy.max_fps.map_or(requested, |cap| requested.min(u32::from(cap)))
 }
 
 fn frame_period(fps: u32) -> Duration {
@@ -386,6 +407,14 @@ struct Gate {
     ticket: u32,
     sent: std::collections::VecDeque<u16>,
     presented: Option<(u16, Instant)>,
+    /// When the current unacknowledged media restart began. Kept
+    /// across further unacknowledged restarts and cleared only by
+    /// a valid presentation acknowledgement.
+    restart_started: Option<Instant>,
+    /// Set when a valid acknowledgement arrives after the grace
+    /// deadline has passed. The pending release must not be
+    /// erased by that late confirmation.
+    grace_lapsed: bool,
     presented_index: Option<usize>,
     preview_presented: bool,
     preview_generation: u64,
@@ -459,6 +488,8 @@ impl Gate {
             ticket: 0,
             sent: Default::default(),
             presented: None,
+            restart_started: None,
+            grace_lapsed: false,
             presented_index: None,
             preview_presented: false,
             preview_generation: 0,
@@ -1187,6 +1218,12 @@ impl Gate {
     fn invalidate(&mut self) {
         self.pause_preview();
         self.resume();
+        // Presented frames are retired here, but no restart grace is
+        // anchored: ordinary invalidations (delivery expiry, peer
+        // stop, broken chains) keep the normal lease expiry. Only an
+        // explicit same-desktop restart anchors `restart_started` at
+        // its call site, and only a valid presentation acknowledgement
+        // clears it.
         self.key = None;
         self.written = None;
         self.lost = None;
@@ -1251,6 +1288,17 @@ impl Gate {
     }
 
     fn accepts_input(&self, epoch: Option<u32>, independent: bool) -> bool {
+        // A presentation acknowledged after the grace deadline must not
+        // reopen non-independent input until the session has released
+        // the holds that deadline expired. The latch is set and cleared
+        // only under this lock, so a fresh `presented` alone never
+        // re-admits input. Independent input is bound to the desktop
+        // token, not the media generation, so a media interruption
+        // alone does not expire it; a desktop switch or token loss
+        // still does.
+        if !independent && self.grace_lapsed {
+            return false;
+        }
         if independent {
             self.confirmed && epoch.is_some() && epoch == self.input_epoch
         } else {
@@ -1291,6 +1339,20 @@ impl Gate {
         self.due.retain(|&(seq, _)| after(seq, ack.seq));
         self.rate.presented(ack.seq);
         self.presented = Some((ack.seq, Instant::now()));
+        if self.grace_lapsed {
+            // Already latched by an earlier late acknowledgement. Keep
+            // the latch (and the original deadline) until the session
+            // releases the expired holds; a second acknowledgement must
+            // not erase the obligation.
+        } else if let Some(since) = self.restart_started {
+            if since.elapsed() >= Duration::from_secs(2) {
+                // The deadline passed before this acknowledgement;
+                // latch it so the pending release survives.
+                self.grace_lapsed = true;
+            } else {
+                self.restart_started = None;
+            }
+        }
         self.preview_presented = true;
         self.key_arrived(ack.seq);
     }
@@ -1595,6 +1657,7 @@ fn should_log_window_unavailable(reason: &str, now: std::time::Instant) -> bool 
 
 fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> VideoStreamStatus {
     VideoStreamStatus {
+        media_restart: false,
         window_epoch: None,
         stream_id,
         state,
@@ -1686,7 +1749,6 @@ impl VideoSink {
         };
         let mut g = lock_gate(&self.gate, site);
         let win_notify = g.window_status_tx.clone();
-        let boundary = matches!(event, StreamPipelineEvent::SecureDesktopProtected { .. });
         let (update, win_gen) = match event {
             StreamPipelineEvent::CursorMode(mode) => {
                 g.report_cursor_mode(mode);
@@ -1743,6 +1805,7 @@ impl VideoSink {
                 let chroma = g.chroma;
                 let chroma_reason = g.effective_chroma_reason();
                 g.format = Some(VideoStreamStatus {
+                    media_restart: false,
                     window_epoch: None,
                     stream_id,
                     state: VideoStreamState::Running,
@@ -1819,7 +1882,11 @@ impl VideoSink {
                 if acquire.missing_texture {
                     // Retire dependent frames and outstanding repairs without
                     // changing the input binding on this confirmed desktop.
+                    // This is an unconfirmed gap like a media restart:
+                    // anchor the bounded grace period so held input is
+                    // not kept indefinitely without a restart notice.
                     g.invalidate();
+                    g.restart_started.get_or_insert_with(Instant::now);
                 }
                 g.follow_fps(acquire.fps);
                 // Windows reports admission decisions with its capture cadence.
@@ -2055,9 +2122,8 @@ impl VideoSink {
                     }
                 }
             }
-            StreamPipelineEvent::SecureDesktopProtected { stream_id, reason }
-            | StreamPipelineEvent::MediaRestart { stream_id, reason } => {
-                if boundary && g.desktop_id.is_some() {
+            StreamPipelineEvent::SecureDesktopProtected { stream_id, reason } => {
+                if g.desktop_id.is_some() {
                     g.bind(None);
                 } else {
                     g.invalidate();
@@ -2068,6 +2134,19 @@ impl VideoSink {
                     VideoStreamState::SecureDesktopProtected,
                     Some(reason),
                 );
+                update.encoder_diagnostics = g.last_diagnostics.clone();
+                let wg = g.window_generation;
+                drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
+                (update, wg)
+            }
+            StreamPipelineEvent::MediaRestart { stream_id, reason } => {
+                // Same desktop, new media generation: keep the input
+                // desktop and its token so held input survives the gap.
+                g.invalidate();
+                g.format = None;
+                g.restart_started.get_or_insert_with(Instant::now);
+                let mut update = status(stream_id, VideoStreamState::Starting, Some(reason));
+                update.media_restart = true;
                 update.encoder_diagnostics = g.last_diagnostics.clone();
                 let wg = g.window_generation;
                 drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
@@ -2395,6 +2474,9 @@ impl ActiveVideoStream {
         let stream_id = req.stream_id;
         let control = recovery.then(|| Arc::new(RecoveryControl::default()));
         let initial_policy = req.policy.unwrap_or_default();
+        // The policy cap applies from the first frame, not only after a
+        // later policy change; the producer reports what it can reach.
+        let max_fps = initial_max_fps(max_fps, &initial_policy);
         let pipeline_cfg = StreamPipelineConfig {
             window_capture: None,
             recovery: control.clone(),
@@ -3041,6 +3123,46 @@ impl ActiveVideoStream {
         self.permit(epoch, independent).valid()
     }
 
+    pub(crate) fn current_desktop(&self) -> Option<u64> {
+        lock_gate(&self.gate, "current_desktop").desktop_id
+    }
+
+    /// One consistent snapshot for the session's periodic held-input
+    /// decision: (current desktop, presented since last invalidation,
+    /// input permitted, restart anchor, grace lapsed). The media
+    /// generation used for the permission check is read inside this
+    /// lock, never taken from an earlier health snapshot, so a
+    /// concurrent restart cannot pair a stale generation with fresh
+    /// presentation state. For independent sessions the caller passes
+    /// its own recorded input token; the gate compares it with the
+    /// token bound at this instant, which is what makes a desktop
+    /// switch expire held input.
+    pub(crate) fn tick_state(&self, independent: bool, session_token: Option<u32>) -> (Option<u64>, bool, bool, Option<Instant>, bool) {
+        let g = lock_gate(&self.gate, "tick_state");
+        let permits = if independent {
+            g.accepts_input(session_token, true)
+        } else {
+            g.accepts_input(Some(g.epoch), false)
+        };
+        (g.desktop_id, g.presented.is_some(), permits, g.restart_started, g.grace_lapsed)
+    }
+
+    /// Whether a grace deadline has lapsed and the pending release of
+    /// expired holds has not yet been cleared.
+    pub(crate) fn grace_lapsed(&self) -> bool {
+        lock_gate(&self.gate, "grace_lapsed").grace_lapsed
+    }
+
+    /// Clear a latched grace expiry after the session has released
+    /// the held input, so the next restart gets a fresh deadline.
+    /// Callers must only do this once no held input remains; clearing
+    /// while a release is still pending would drop the retry.
+    pub(crate) fn clear_grace(&self) {
+        let mut g = lock_gate(&self.gate, "clear_grace");
+        g.restart_started = None;
+        g.grace_lapsed = false;
+    }
+
     pub(crate) fn permit(&self, epoch: Option<u32>, independent: bool) -> Permit {
         Permit {
             gate: self.gate.clone(),
@@ -3161,6 +3283,88 @@ impl ActiveVideoStream {
 impl Drop for ActiveVideoStream {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct ControlProbe {
+    sink: VideoSink,
+    gate: Arc<Mutex<Gate>>,
+    // Dropping either receiver closes the channel, and `push` then returns
+    // before it updates the gate.
+    _frames: mpsc::Receiver<Queued>,
+    _status: mpsc::UnboundedReceiver<(u32, VideoStreamStatus)>,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl ControlProbe {
+    pub(crate) fn new() -> Self {
+        let (frames, frames_rx) = mpsc::channel(16);
+        let (status, status_rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        Self {
+            sink: VideoSink {
+                frames,
+                status,
+                token: 1,
+                gate: gate.clone(),
+                release: None,
+            },
+            gate,
+            _frames: frames_rx,
+            _status: status_rx,
+        }
+    }
+
+    pub(crate) fn sink(&self) -> VideoSink {
+        VideoSink {
+            frames: self.sink.frames.clone(),
+            status: self.sink.status.clone(),
+            token: self.sink.token,
+            gate: self.gate.clone(),
+            release: None,
+        }
+    }
+
+    pub(crate) fn input_epoch(&self) -> Option<u32> {
+        self.gate.lock().unwrap().input_epoch
+    }
+
+    pub(crate) fn drain_status(&mut self) -> Vec<(u32, VideoStreamStatus)> {
+        let mut drained = Vec::new();
+        while let Ok(item) = self._status.try_recv() {
+            drained.push(item);
+        }
+        drained
+    }
+
+    pub(crate) fn accepts(&self, epoch: Option<u32>) -> bool {
+        self.gate.lock().unwrap().accepts_input(epoch, true)
+    }
+
+    pub(crate) fn media_epoch(&self) -> u32 {
+        self.gate.lock().unwrap().epoch
+    }
+
+    pub(crate) fn seq(&self) -> u16 {
+        self.gate.lock().unwrap().seq
+    }
+
+    pub(crate) fn confirm_latest(&self) {
+        let mut gate = self.gate.lock().unwrap();
+        let seq = gate.seq;
+        if seq == 0 {
+            return;
+        }
+        gate.sent.push_back(seq);
+        let ack = VideoPresented { epoch: gate.epoch, seq };
+        gate.ack(ack);
+    }
+
+    pub(crate) fn ack(&self, epoch: u32, seq: u16) {
+        let mut gate = self.gate.lock().unwrap();
+        gate.sent.push_back(seq);
+        gate.ack(VideoPresented { epoch, seq });
     }
 }
 
@@ -3337,6 +3541,160 @@ mod tests {
             assert!(burst_queue_bytes(60, pace, reserve) < bytes);
             assert!(burst_queue_bytes(60, 1_000_000_000, reserve) > bytes);
         }
+    }
+
+    #[test]
+    fn ordinary_delivery_fault_expires_immediately_without_restart_grace() {
+        use crate::session::non_independent_tick_expired;
+        for fault in ["expired", "peer_stopped"] {
+            let mut g = Gate::new(60);
+            g.recovery = None;
+            g.desktop_id = Some(7);
+            g.presented = Some((1, Instant::now()));
+            g.sent.push_back(0x8001);
+            let epoch = g.epoch;
+            let t0 = Instant::now();
+            // Ordinary delivery faults carry no restart notice, so
+            // they must not earn the restart grace: presentation is
+            // retired and the normal lease expires held input at
+            // once. The decision is derived from the gate itself.
+            match fault {
+                "expired" => g.delivery(DeliveryEvent::Expired {
+                    epoch, seq: 0x8001, bytes: 144_708, is_idr: true, elapsed_ms: 650,
+                }),
+                _ => g.delivery(DeliveryEvent::PeerStopped {
+                    epoch, seq: 0x8001, bytes: 144_708, is_idr: true, code: 0, elapsed_ms: 650,
+                }),
+            }
+            assert!(g.presented.is_none(), "{fault}");
+            assert_eq!(g.restart_started, None, "{fault}");
+            assert!(!g.grace_lapsed, "{fault}");
+            assert!(non_independent_tick_expired(
+                Some(7), g.desktop_id, g.presented.is_some(),
+                g.permits(Some(epoch)), g.restart_started, g.grace_lapsed, t0,
+            ), "{fault}");
+        }
+    }
+
+    #[test]
+    fn explicit_restart_grace_expires_held_input_and_a_late_ack_cannot_resurrect_it() {
+        use crate::session::non_independent_tick_expired;
+        let mut g = Gate::new(60);
+        g.recovery = None;
+        g.desktop_id = Some(7);
+        g.presented = Some((1, Instant::now()));
+        g.sent.push_back(0x8001);
+        let epoch = g.epoch;
+        let t0 = Instant::now();
+        // An explicit same-desktop restart anchors the grace, as the
+        // MediaRestart handler does.
+        g.presented = None;
+        g.restart_started = Some(t0);
+        assert!(!non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.permits(Some(epoch)), g.restart_started, g.grace_lapsed, t0 + Duration::from_millis(1000)));
+        assert!(non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.permits(Some(epoch)), g.restart_started, g.grace_lapsed, t0 + Duration::from_millis(2100)));
+        // A valid acknowledgement arriving after the deadline latches
+        // the lapse under the gate lock: presentation is fresh and
+        // the raw lease would permit input, but the latch still
+        // expires the holds and blocks new input.
+        let late_anchor = Instant::now().checked_sub(Duration::from_millis(2100)).unwrap_or_else(Instant::now);
+        g.restart_started = Some(late_anchor);
+        g.epoch = epoch + 1;
+        g.sent.push_back(2);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 2 });
+        assert!(g.grace_lapsed);
+        assert!(g.presented.is_some());
+        assert!(g.permits(Some(g.epoch)));
+        assert!(!g.accepts_input(Some(g.epoch), false));
+        assert!(non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.accepts_input(Some(g.epoch), false), g.restart_started, g.grace_lapsed, t0 + Duration::from_millis(2200)));
+        // A second late acknowledgement and a concurrent restart keep
+        // the first deadline and the latch.
+        g.sent.push_back(3);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 3 });
+        assert!(g.grace_lapsed);
+        g.invalidate();
+        assert!(g.grace_lapsed);
+        assert_eq!(g.restart_started, Some(late_anchor));
+        assert!(!g.accepts_input(Some(g.epoch), false));
+        assert!(non_independent_tick_expired(Some(7), g.desktop_id, g.presented.is_some(), g.accepts_input(Some(g.epoch), false), g.restart_started, g.grace_lapsed, t0 + Duration::from_millis(2300)));
+        // Before the deadline, by contrast, a valid acknowledgement
+        // clears the anchor and admits input again.
+        let mut fresh = Gate::new(60);
+        fresh.desktop_id = Some(7);
+        fresh.restart_started = Some(Instant::now());
+        fresh.sent.push_back(9);
+        let fresh_epoch = fresh.epoch;
+        fresh.ack(VideoPresented { epoch: fresh_epoch, seq: 9 });
+        assert_eq!(fresh.restart_started, None);
+        assert!(!fresh.grace_lapsed);
+        assert!(fresh.accepts_input(Some(fresh_epoch), false));
+    }
+
+    #[test]
+    fn independent_input_survives_a_late_ack_after_media_grace() {
+        let mut g = Gate::new(60);
+        g.bind(Some(7));
+        let first = g.input_epoch;
+        g.sent.push_back(1);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 1 });
+        assert!(g.accepts_input(first, true));
+        // A media restart whose acknowledgement arrives after the
+        // grace deadline latches the lapse for non-independent
+        // input, but the desktop token is unchanged, so independent
+        // input keeps its holds and is still admitted.
+        let late_anchor = Instant::now().checked_sub(Duration::from_millis(2100)).unwrap_or_else(Instant::now);
+        g.restart_started = Some(late_anchor);
+        g.sent.push_back(2);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 2 });
+        assert!(g.grace_lapsed);
+        assert!(g.accepts_input(first, true));
+        assert!(!g.accepts_input(Some(g.epoch), false));
+        // A concurrent restart keeps the first deadline and the
+        // independent admission.
+        g.invalidate();
+        assert!(g.grace_lapsed);
+        assert_eq!(g.restart_started, Some(late_anchor));
+        assert!(g.accepts_input(first, true));
+        // A desktop switch retires the token and blocks the old one.
+        g.bind(Some(8));
+        assert!(!g.accepts_input(first, true));
+        assert!(!g.accepts_input(g.input_epoch, true));
+        g.sent.push_back(3);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 3 });
+        let second = g.input_epoch;
+        assert!(g.accepts_input(second, true));
+        // Revoking input needs a new token and a new presentation.
+        g.retire_input();
+        assert!(!g.accepts_input(second, true));
+        assert!(!g.accepts_input(g.input_epoch, true));
+    }
+
+    #[test]
+    fn restart_anchor_keeps_first_deadline_until_a_valid_ack() {
+        let mut g = Gate::new(60);
+        let t0 = Instant::now();
+        g.restart_started = Some(t0);
+        // A further unacknowledged restart does not renew it.
+        g.restart_started.get_or_insert_with(Instant::now);
+        assert_eq!(g.restart_started, Some(t0));
+        // An acknowledgement for the wrong epoch is invalid.
+        g.epoch = 42;
+        g.sent.push_back(7);
+        g.ack(VideoPresented { epoch: 41, seq: 7 });
+        assert_eq!(g.restart_started, Some(t0));
+        // A valid acknowledgement clears the anchor.
+        g.ack(VideoPresented { epoch: 42, seq: 7 });
+        assert_eq!(g.restart_started, None);
+        assert!(g.presented.is_some());
+    }
+
+    #[test]
+    fn invalidate_clears_presented_so_a_restart_gap_is_not_running() {
+        let mut g = Gate::new(60);
+        g.presented = Some((1, Instant::now()));
+        g.format = Some(status(0, VideoStreamState::Running, None));
+        assert!(g.presented.is_some() && g.format.is_some());
+        g.invalidate();
+        assert!(g.presented.is_none());
     }
 
     #[test]
@@ -4195,6 +4553,15 @@ mod tests {
         let late = |ms| Instant::now() - Duration::from_millis(ms);
         assert!(!g.queue_pressure(late(30), frame_period(240), true));
         assert!(g.queue_pressure(late(35), frame_period(240), true));
+    }
+
+    #[test]
+    fn initial_rate_follows_the_policy_cap_from_the_first_frame() {
+        use deskpane_protocol::VideoPolicy;
+        assert_eq!(initial_max_fps(60, &VideoPolicy::default()), 60);
+        assert_eq!(initial_max_fps(60, &VideoPolicy { max_fps: Some(15), ..Default::default() }), 15);
+        assert_eq!(initial_max_fps(30, &VideoPolicy { max_fps: Some(60), ..Default::default() }), 30);
+        assert_eq!(initial_max_fps(60, &VideoPolicy { max_fps: Some(240), ..Default::default() }), 60);
     }
 
     #[test]

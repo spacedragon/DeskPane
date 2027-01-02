@@ -1,3 +1,4 @@
 "NSCameraUsageDescription" = "DeskPane 需要访问采集卡以显示远程屏幕。";
 "NSMicrophoneUsageDescription" = "DeskPane 需要访问采集卡的音频输入以播放远程声音。";
 "NSLocalNetworkUsageDescription" = "DeskPane 需要发现附近的主机并连接已配对设备。";
+"NSScreenCaptureUsageDescription" = "DeskPane 在开启本机被控时，与已配对的设备共享这台 Mac 的屏幕。";

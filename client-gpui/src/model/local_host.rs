@@ -152,6 +152,11 @@ pub enum Route {
 
 /// The only place that decides how a local request reaches the Host.
 pub fn route(owner: HostOwner, request: &Request) -> Route {
+    if matches!(request, Request::OpenPrivacy { .. })
+        && !matches!(owner, HostOwner::Application(true))
+    {
+        return Route::Refuse;
+    }
     match owner {
         HostOwner::Application(true) => Route::Direct,
         HostOwner::Service(true) if request.channel() != Channel::Admin => Route::Direct,
@@ -419,6 +424,12 @@ mod tests {
         for request in &reductions {
             assert_eq!(route(HostOwner::Service(true), request), Route::Direct);
         }
+        let privacy = Request::OpenPrivacy {
+            pane: deskpane_host::local::PrivacyPane::ScreenRecording,
+        };
+        assert_eq!(route(HostOwner::Application(true), &privacy), Route::Direct);
+        assert_eq!(route(HostOwner::Service(true), &privacy), Route::Refuse);
+        assert_eq!(privacy.channel(), Channel::Operator);
         for owner in [
             HostOwner::Unsupported,
             HostOwner::Service(false),
@@ -428,6 +439,7 @@ mod tests {
                 .iter()
                 .chain(&reductions)
                 .chain(std::iter::once(&Request::SetUpSharing {}))
+                .chain(std::iter::once(&privacy))
             {
                 assert_eq!(route(owner, request), Route::Refuse);
             }

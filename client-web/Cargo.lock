@@ -946,6 +946,7 @@ name = "deskpane-host"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "clap",
  "deskpane-code",
  "deskpane-host-core",

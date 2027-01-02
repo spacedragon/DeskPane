@@ -38,6 +38,7 @@ export class Picture {
   #asked = 0;
   refreshPending = false;
   #repairKey = null;
+  #epochWatermark = null;
   #inside = new Map();
   #count = 0;
   #errors = [];
@@ -58,6 +59,14 @@ export class Picture {
     return this.#inside.size;
   }
 
+  /** Bind to a new connection: forget the previous connection's epoch
+   *  history so a valid lower epoch from a restarted Host is not
+   *  discarded, and drop its decoder so late output cannot draw. */
+  resetHistory() {
+    this.#epochWatermark = null;
+    this.#drop();
+  }
+
   get waiting() {
     return this.#waiting;
   }
@@ -71,6 +80,15 @@ export class Picture {
   accept(frame, healthEpoch) {
     const codec = CODECS[frame.codec];
     if (!codec) return this.on.failed('unknown');
+    // A newer epoch already decoded: an older frame racing it must not
+    // redraw the current picture. The watermark survives decoder resets
+    // (including protective clears), but a frame behind by at least half
+    // of the 24-bit epoch range starts a new cycle, as after a Host
+    // restart, and resets it instead of being dropped.
+    if (frame.epoch != null && this.#epochWatermark !== null) {
+      if (frame.epoch < this.#epochWatermark && this.#epochWatermark - frame.epoch < 0x80_0000) return;
+    }
+    if (frame.epoch != null) this.#epochWatermark = frame.epoch;
     this.stats.bytes += frame.data.length;
     if (this.#waiting && !frame.key) return this.ask(frame.epoch, 'waiting_for_key');
     if (frame.key) {

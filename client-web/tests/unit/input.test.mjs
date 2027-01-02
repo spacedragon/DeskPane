@@ -75,6 +75,20 @@ test('Command shortcuts of a Mac arrive as Control and never stick', () => {
   assert.deepEqual(log(), [], 'a shortcut of the Mac itself is not typed');
 });
 
+test('Mac Host receives Command and Control separately even when macOS omits a key up', () => {
+  const { input, log } = start({ mac: true });
+  input.macosHost = true;
+  input.key('meta_left', true);
+  input.key('key_c', true);
+  input.key('meta_left', false);
+  input.key('control_left', true);
+  input.key('key_c', true);
+  input.key('key_c', false);
+  input.key('control_left', false);
+  assert.deepEqual(log(), ['+meta_left', '+key_c', '-key_c', '-meta_left',
+    '+control_left', '+key_c', '-key_c', '-control_left']);
+});
+
 test('other systems forward their Windows key', () => {
   const { input, log } = start();
   input.key('meta_left', true);

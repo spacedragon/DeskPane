@@ -114,6 +114,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>DeskPane accesses the audio input of your connected USB HDMI capture card to play remote computer audio in sync with the video stream.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>DeskPane discovers Windows Hosts and connects to paired devices for keyboard, mouse and clipboard control.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>DeskPane shares this Mac's screen with a paired device while Remote access is on.</string>
   <key>NSBonjourServices</key>
   <array><string>_deskpane._udp</string><string>_deskpane-v2._udp</string></array>
   <key>NSHighResolutionCapable</key>

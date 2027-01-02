@@ -386,6 +386,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
             reason: "packet_loss".into(),
         })),
         WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+            media_restart: false,
             window_epoch: None,
             stream_id: 0,
             state: VideoStreamState::SecureDesktopProtected,
@@ -428,6 +429,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
     assert!(!reencoded.contains("encoder_diagnostics"));
 
     let diag_msg = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        media_restart: false,
         window_epoch: None,
         stream_id: 0,
         state: VideoStreamState::Running,
@@ -517,6 +519,7 @@ fn audio_streaming_protocol_and_datagram_header_roundtrip() {
     assert_eq!(alias_mode, AudioCaptureMode::SystemAll);
 
     let status = WireMessage::v1(MessageBody::AudioStreamStatus(AudioStreamStatus {
+        generation: 0,
         first_seq: Some(0),
         stream_id: BROADCAST_STREAM_ID,
         state: AudioStreamState::Running,
@@ -964,6 +967,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
     assert_eq!(decode_frame(&encode_frame(&policy).unwrap()).unwrap(), policy);
 
     let status_444 = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        media_restart: false,
         window_epoch: None,
         stream_id: 0,
         state: VideoStreamState::Running,
@@ -984,6 +988,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
     );
 
     let status_fallback = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        media_restart: false,
         window_epoch: None,
         stream_id: 0,
         state: VideoStreamState::Running,

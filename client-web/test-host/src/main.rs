@@ -242,6 +242,7 @@ impl AudioStreamProvider for Scene {
                 frame_duration_ms: 5,
                 bitrate_bps: 128_000,
                 device_name: "Synthetic tone".into(),
+                generation: 0,
             };
             stage.sounding.store(true, SeqCst);
             let mut open = events.send(started).await.is_ok();

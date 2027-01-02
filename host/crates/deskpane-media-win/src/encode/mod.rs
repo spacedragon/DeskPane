@@ -58,6 +58,8 @@ pub enum EncoderTier {
     Vaapi,
     #[cfg(target_os = "linux")]
     OpenH264,
+    #[cfg(target_os = "macos")]
+    VideoToolbox,
 }
 
 impl EncoderTier {
@@ -74,6 +76,8 @@ impl EncoderTier {
             Self::Vaapi => "VA-API",
             #[cfg(target_os = "linux")]
             Self::OpenH264 => "OpenH264",
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox => "VideoToolbox",
         }
     }
 }

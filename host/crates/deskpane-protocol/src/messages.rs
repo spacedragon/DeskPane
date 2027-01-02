@@ -373,6 +373,9 @@ pub struct Capabilities {
     #[serde(default, skip_serializing_if = "is_false")]
     pub host_update_commit: bool,
     pub keyboard: bool,
+    /// The Host uses Command and Control as distinct Mac modifiers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub macos_keyboard: bool,
     pub mouse_absolute: bool,
     pub mouse_relative: bool,
     pub clipboard_text: bool,
@@ -477,6 +480,7 @@ impl Default for Capabilities {
             host_update: None,
             host_update_commit: false,
             keyboard: true,
+            macos_keyboard: false,
             mouse_absolute: true,
             mouse_relative: false,
             clipboard_text: true,
@@ -1060,6 +1064,11 @@ pub struct VideoStreamStatus {
     pub chroma_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_diagnostics: Option<VideoEncoderDiagnostics>,
+    /// In-process flag: this Starting status is a media-only restart
+    /// of the same desktop, so input stays bound. Never sent on the
+    /// wire, keeping the state encoding compatible with old peers.
+    #[serde(skip)]
+    pub media_restart: bool,
     /// Effective cursor mode of the running stream. Absent from older
     /// Hosts and non-running states. A Host that could not suppress its
     /// cursor reports `RemoteOnly` here even when `LocalSynced` was
@@ -1231,6 +1240,10 @@ pub struct AudioStreamStatus {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Registration generation for in-process teardown matching only;
+    /// never sent on the wire.
+    #[serde(skip)]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

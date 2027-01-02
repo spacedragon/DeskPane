@@ -13,6 +13,25 @@ use tokio::sync::broadcast;
 use crate::clipboard_image::{ClipboardImage, EncodedImage};
 use text_samples::TextSamples;
 
+/// What a macOS desktop can do with the grants it has now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacosCapability {
+    pub capture: bool,
+    pub input: bool,
+    pub audio: bool,
+    pub guidance: Option<&'static str>,
+    pub screen_recording: bool,
+    pub accessibility: bool,
+}
+
+/// Screen Recording, Accessibility, and whether system audio can be shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacosAccessFlags {
+    pub screen_recording: bool,
+    pub accessibility: bool,
+    pub system_audio: bool,
+}
+
 /// Platform abstraction for Windows desktop operations (displays, input injection, clipboard).
 pub trait DesktopBackend: Send + Sync {
     fn simulated(&self) -> bool {
@@ -112,6 +131,19 @@ pub trait DesktopBackend: Send + Sync {
     ) -> Result<(), String> {
         Err("image clipboard unsupported on this desktop backend".into())
     }
+
+    /// A short diagnostic id when remote input is off, for the local page.
+    fn permission_notice(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn macos_capability(&self) -> Option<MacosCapability> {
+        None
+    }
+
+    fn macos_access_flags(&self) -> Option<MacosAccessFlags> {
+        None
+    }
 }
 
 pub fn create_default_backend(use_mock: bool) -> std::sync::Arc<dyn DesktopBackend> {
@@ -127,7 +159,11 @@ pub fn create_default_backend(use_mock: bool) -> std::sync::Arc<dyn DesktopBacke
     {
         std::sync::Arc::new(unsupported::UnsupportedDesktopBackend::new("Linux"))
     }
-    #[cfg(all(not(windows), not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::MacosDesktop::system()
+    }
+    #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
     {
         tracing::warn!("Non-Windows platform detected; using simulated desktop backend");
         std::sync::Arc::new(mock::MockDesktopBackend::default())

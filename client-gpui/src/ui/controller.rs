@@ -194,6 +194,21 @@ enum DesktopAfterUnpair {
     Keep,
 }
 
+/// A display change replaces the Host's capture, which ends its audio.
+/// The previous request must be discarded and a fresh one started
+/// whenever the Host supports audio and the user has not muted it,
+/// regardless of whether the old request still looks active.
+fn restart_audio_after_display_change(host_supports_audio_stream: bool, muted: bool) -> bool {
+    host_supports_audio_stream && !muted
+}
+
+/// Every network-audio start funnels through here: a muted or
+/// suspended session never starts a stream, whatever the caller
+/// asked for.
+fn start_audio_allowed(host_supports_audio_stream: bool, muted: bool, suspended: bool) -> bool {
+    host_supports_audio_stream && !muted && !suspended
+}
+
 fn desktop_after_unpair(
     removed: &str,
     selected: bool,
@@ -2200,6 +2215,15 @@ impl AppController {
                     .send(WireMessage::v1(MessageBody::StopStream(StopStream {
                         stream_id: 0,
                     })));
+                // Audio has its own lifetime on the Host, so stop it
+                // explicitly before clearing the active flag; a later
+                // flag-gated stop would be skipped. Drop the client-side
+                // state too, so resume starts a fresh stream instead of
+                // believing the old one is still active.
+                self.stop_network_audio_stream();
+                self.video_router.network_audio_active = false;
+                self.requested_audio = None;
+                self.actual_audio = None;
             }
             Some(VideoAction::Start) => self.resume_visible_video(),
             None => {}
@@ -2213,6 +2237,7 @@ impl AppController {
         self.pause_video(None);
         self.stream.clear_source();
         self.network_video_status_note = None;
+        self.stream.pending_audio = self.host_supports_audio_stream;
         self.request_network_video();
     }
 
@@ -2658,6 +2683,7 @@ impl AppController {
                     self.release_hint_until = None;
                 }
                 self.host_control_enabled = self.desktop_access.input_enabled(welcome.control_enabled);
+                self.input_controller.forward_meta = !cfg!(target_os = "macos") || welcome.capabilities.macos_keyboard;
                 self.host_control_paused = false;
                 self.stream.legacy = !welcome.capabilities.video_visibility;
                 self.stream.desktop_input = welcome.capabilities.desktop_input;
@@ -2835,9 +2861,15 @@ impl AppController {
                 }
                 // The Host chose another display, such as the virtual one or
                 // the main display after it was removed: stream that one.
+                // Stop the previous stream explicitly: a capture
+                // replacement does not end a relay audio stream, and
+                // a failed reopen must not leave it running.
                 if moved && self.video_router.network_video_active {
-                    let start_audio = self.host_supports_audio_stream && !self.video_router.network_audio_active;
-                    self.start_active_network_video_stream(start_audio);
+                    self.stop_network_audio_stream();
+                    self.start_active_network_video_stream(restart_audio_after_display_change(
+                        self.host_supports_audio_stream,
+                        self.profile(Surface::Session).audio.muted,
+                    ));
                 }
             }
             HostClientEvent::HostUpdateStatus(session, status) => {
@@ -3190,6 +3222,7 @@ impl AppController {
                     self.audio_snapshot = self.bridge.audio_snapshot();
                 }
                 AudioStreamState::Unsupported => {
+                    self.video_router.network_audio_active = false;
                     self.actual_audio = None;
                     let reason = status
                         .reason
@@ -3199,6 +3232,8 @@ impl AppController {
                     self.push_session_toast(NoticeLevel::Warning, reason);
                 }
                 AudioStreamState::Error => {
+                    self.video_router.network_audio_active = false;
+                    self.requested_audio = None;
                     self.actual_audio = None;
                     let reason = status
                         .reason
@@ -4319,7 +4354,10 @@ impl AppController {
     }
 
     fn start_network_audio_stream(&mut self) {
-        if !self.lifecycle.host_link.is_connected() || !self.host_supports_audio_stream {
+        if !self.lifecycle.host_link.is_connected()
+            || self.stream.visibility.suspended()
+            || !start_audio_allowed(self.host_supports_audio_stream, self.profile(Surface::Session).audio.muted, self.stream.visibility.suspended())
+        {
             return;
         }
         let mut req = StartAudioStream::default_low_latency();
@@ -4807,9 +4845,14 @@ impl AppController {
                     display_id: display_id.clone(),
                 })));
             if self.video_router.network_video_active {
-                let start_audio =
-                    self.host_supports_audio_stream && !self.video_router.network_audio_active;
-                self.start_active_network_video_stream(start_audio);
+                // Stop the previous stream explicitly: a capture
+                // replacement does not end a relay audio stream, and
+                // a failed reopen must not leave it running.
+                self.stop_network_audio_stream();
+                self.start_active_network_video_stream(restart_audio_after_display_change(
+                    self.host_supports_audio_stream,
+                    self.profile(Surface::Session).audio.muted,
+                ));
             }
         }
         if self.set_visit_display(host_id, &display_id) {
@@ -5318,7 +5361,43 @@ impl AppController {
     // MARK: - Audio Actions
 
     pub fn toggle_audio_mute(&mut self) {
-        self.edit_profile(Surface::Session, |p| p.audio.muted = !p.audio.muted);
+        let muted = !self.profile(Surface::Session).audio.muted;
+        self.set_audio_muted(muted, Surface::Session);
+    }
+
+    /// Set the mute preference on one surface and keep this session's
+    /// audio stream in step: muting stops it, unmuting starts it once
+    /// when video is active. Both mute entry points go through here.
+    /// The stream is touched only when the surface edits the current
+    /// session's device; muting a device that is not playing must
+    /// never stop or start the active session's audio.
+    pub fn set_audio_muted(&mut self, muted: bool, surface: Surface) {
+        let current = self.profile_id(surface) == self.media_host_id.as_deref()
+            && self.media_host_id.is_some();
+        self.edit_profile(surface, |p| p.audio.muted = muted);
+        if !current {
+            return;
+        }
+        if muted {
+            self.stop_network_audio_stream();
+        } else if self.video_router.network_video_active && !self.video_router.network_audio_active {
+            self.start_network_audio_stream();
+        }
+    }
+
+    fn stop_network_audio_stream(&mut self) {
+        if !self.video_router.network_audio_active {
+            return;
+        }
+        self.video_router.network_audio_active = false;
+        self.requested_audio = None;
+        self.actual_audio = None;
+        if self.lifecycle.host_link.is_connected() {
+            self.host_client.send(WireMessage::v1(MessageBody::StopAudioStream(
+                StopAudioStream { stream_id: self.audio_stream_id },
+            )));
+        }
+        self.bridge.stop_network_audio();
     }
 
     pub fn retry_audio_permission(&mut self) {
@@ -5574,9 +5653,28 @@ fn mcp_desktop_session_snapshot(
 #[cfg(test)]
 mod tests {
     use super::{
-        DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, retained_window_session_ids,
-        should_auto_select_network_video, should_notify_ui,
+        DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, restart_audio_after_display_change,
+        retained_window_session_ids, should_auto_select_network_video, should_notify_ui,
+        start_audio_allowed,
     };
+
+    #[test]
+    fn display_change_restarts_audio_from_preference_not_stale_active_state() {
+        // A stale network_audio_active=true after an audio Error must
+        // not suppress the restart; host support and the mute
+        // preference gate it.
+        assert!(restart_audio_after_display_change(true, false));
+        assert!(!restart_audio_after_display_change(false, false));
+        assert!(!restart_audio_after_display_change(true, true));
+    }
+
+    #[test]
+    fn muted_sessions_never_start_network_audio() {
+        assert!(start_audio_allowed(true, false, false));
+        assert!(!start_audio_allowed(true, true, false));
+        assert!(!start_audio_allowed(false, false, false));
+        assert!(!start_audio_allowed(true, false, true));
+    }
     use crate::model::state::VideoSourcePreference;
 
     // A Pong can precede the disk commit. Subscribe before checking the

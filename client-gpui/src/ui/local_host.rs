@@ -15,7 +15,7 @@ use deskpane_host::display_driver::{Detection, Outcome, PINNED, fetch::Step};
 use parking_lot::Mutex;
 
 mod access;
-use deskpane_host::local::{OfferId, Use, Device, DisconnectTarget, Request, SharingSetup, Snapshot, SystemSharing};
+use deskpane_host::local::{Device, DisconnectTarget, MacosAccess, OfferId, PrivacyPane, Request, SharingSetup, Snapshot, SystemSharing, Use};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
@@ -36,7 +36,7 @@ const POLL: Duration = Duration::from_millis(500);
 /// The system already tells the local user: Windows through the notice of the
 /// active tray, Linux through the indicator of its desktop portal. The banner
 /// stays, but no page or focus changes under their hands.
-const QUIET: bool = cfg!(any(windows, target_os = "linux"));
+const QUIET: bool = cfg!(any(windows, target_os = "linux", target_os = "macos"));
 
 /// Work that leaves the UI thread. UAC prompts can keep it waiting.
 #[derive(Clone)]
@@ -54,6 +54,16 @@ enum Action {
     InstallDisplayDriver,
     ReuseDisplayDriver,
     RepairDisplayDriver,
+}
+
+fn macos_permission_message(access: MacosAccess) -> &'static str {
+    if !access.screen_recording {
+        tr::macos_screen_recording_missing()
+    } else if !access.accessibility {
+        tr::macos_accessibility_missing()
+    } else {
+        tr::macos_permissions_both_ok()
+    }
 }
 
 fn sharing_action(setup: SharingSetup, retry_revoke: bool) -> (&'static str, fn(String) -> Request) {
@@ -545,10 +555,10 @@ impl LocalHostPanel {
             }
             #[cfg(target_os = "linux")]
             HostOwner::Application(_) => tr::linux_host_detail(),
-            #[cfg(not(target_os = "linux"))]
-            HostOwner::Application(_) => {
-                tr::foreground_detail()
-            }
+            #[cfg(target_os = "macos")]
+            HostOwner::Application(_) => tr::macos_host_detail(),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            HostOwner::Application(_) => tr::foreground_detail(),
         };
         let running = self.status.snapshot.is_some();
         let error = self.error.clone().or_else(|| self.status.state_error.clone());
@@ -628,6 +638,9 @@ impl LocalHostPanel {
                                 .as_ref()
                                 .map(|sharing| self.render_system_sharing(&s, sharing, cx)),
                         )
+                        .when_some(s.macos_access, |page, access| {
+                            page.child(self.render_macos_access(access, cx))
+                        })
                         .when(s.access.is_none(), |page| page
                             .children(self.render_session(&s, cx)))
                     })
@@ -908,6 +921,52 @@ impl LocalHostPanel {
                         })))
                 })
             }))
+    }
+
+    fn render_macos_access(&self, access: MacosAccess, cx: &mut Context<Self>) -> Div {
+        let mut card = card(tr::macos_permissions_title()).child(muted(macos_permission_message(access)));
+        if access.screen_recording {
+            card = card.child(muted(if access.system_audio {
+                tr::macos_audio_ready()
+            } else {
+                tr::macos_audio_unavailable()
+            }));
+        }
+        if !access.screen_recording {
+            card = card.child(self.privacy_button(
+                "open-screen-recording",
+                tr::macos_open_screen_recording(),
+                |_| Request::OpenPrivacy { pane: PrivacyPane::ScreenRecording },
+                cx,
+            ));
+        }
+        if !access.accessibility {
+            card = card.child(self.privacy_button(
+                "open-accessibility",
+                tr::macos_open_accessibility(),
+                |_| Request::OpenPrivacy { pane: PrivacyPane::Accessibility },
+                cx,
+            ));
+        }
+        card
+    }
+
+    fn privacy_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        make: fn(String) -> Request,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div().child(
+            Button::new(id)
+                .label(label)
+                .small()
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run(Action::plain(make), cx)
+                })),
+        )
     }
 
     /// `None` with a service of an earlier version.
@@ -1605,6 +1664,19 @@ mod tests {
     use gpui_kit::{
         Context, IntoElement, Modifiers, MouseButton, Render, TestAppContext, Window, point, px,
     };
+
+    #[test]
+    fn macos_permission_guidance_prioritizes_screen_recording() {
+        for (screen_recording, accessibility, message) in [
+            (false, false, super::tr::macos_screen_recording_missing()),
+            (false, true, super::tr::macos_screen_recording_missing()),
+            (true, false, super::tr::macos_accessibility_missing()),
+            (true, true, super::tr::macos_permissions_both_ok()),
+        ] {
+            let access = super::MacosAccess { screen_recording, accessibility, system_audio: false };
+            assert_eq!(super::macos_permission_message(access), message);
+        }
+    }
 
     #[test]
     fn retrying_a_revocation_only_requests_revocation() {

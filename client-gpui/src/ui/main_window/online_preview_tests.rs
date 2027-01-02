@@ -655,6 +655,7 @@ fn legacy(page: &mut Page, host: &mut Host) {
         assert!(!Arc::ptr_eq(&old, &c.home_preview().unwrap().0));
         for state in [VideoStreamState::SecureDesktopProtected, VideoStreamState::Running] {
             let status = VideoStreamStatus {
+                media_restart: false,
                 window_epoch: None,
                 stream_id: 0,
                 state,

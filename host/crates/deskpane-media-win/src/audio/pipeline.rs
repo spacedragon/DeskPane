@@ -17,11 +17,15 @@ pub enum AudioPipelineEvent {
         frame_duration_ms: u16,
         bitrate_bps: u32,
         device_name: String,
+        /// Registration generation; zero for providers without one.
+        generation: u64,
     },
     Frame(EncodedAudioFrame),
     Error {
         stream_id: u16,
         message: String,
+        /// Registration generation; zero for providers without one.
+        generation: u64,
     },
     Stopped {
         stream_id: u16,
@@ -106,7 +110,7 @@ where
                     result.map_err(|e| e.to_string())
                 });
             if let Err(message) = result {
-                on_event(AudioPipelineEvent::Error { stream_id, message });
+                on_event(AudioPipelineEvent::Error { stream_id, message, generation: 0 });
             }
             on_event(AudioPipelineEvent::Stopped { stream_id });
         })
@@ -180,6 +184,7 @@ fn follow_endpoint<B: super::AudioCaptureBackend>(
             frame_duration_ms: config.frame_duration_ms,
             bitrate_bps: config.bitrate_bps,
             device_name: backend.device_name().to_owned(),
+            generation: 0,
         }) {
             return Ok(());
         }

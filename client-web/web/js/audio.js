@@ -134,6 +134,16 @@ export class Sound {
     if (!this.#muted) this.#node?.port.postMessage(planes, planes.map((plane) => plane.buffer));
   }
 
+  /** A new relay stream restarts its sequence; drop the old decoder state and buffered audio, keeping any WebRTC track. */
+  resetStream() {
+    if (this.#decoder?.state === 'configured') this.#decoder.close();
+    this.#decoder = null;
+    this.#last = null;
+    this.#time = 0;
+    this.#errors = 0;
+    this.#node?.port.postMessage(null);
+  }
+
   /** Between two connections. The permission to play stays. */
   reset() {
     this.track(null);

@@ -226,6 +226,7 @@ fn reconcile_audio_eligibility(
             emitted_unsupported = true;
             outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                 AudioStreamStatus {
+                    generation: 0,
                     first_seq: None,
                     stream_id,
                     state: AudioStreamState::Unsupported,
@@ -1339,6 +1340,7 @@ pub async fn handle_remote_app_session<S>(
                                     resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
@@ -1383,6 +1385,7 @@ pub async fn handle_remote_app_session<S>(
                                             tracing::warn!(stream_id, %err, "single-window video start failed");
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                                    media_restart: false,
                                                     window_epoch: None,
                                                     stream_id,
                                                     state: VideoStreamState::Error,
@@ -1407,6 +1410,7 @@ pub async fn handle_remote_app_session<S>(
                                     resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id,
                                             state: VideoStreamState::Unsupported,
@@ -1434,6 +1438,7 @@ pub async fn handle_remote_app_session<S>(
                                 *captured_composite_rect.lock().unwrap() = None;
                                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                     VideoStreamStatus {
+                                        media_restart: false,
                                         window_epoch: None,
                                         stream_id,
                                         state: VideoStreamState::Stopped,
@@ -1566,6 +1571,7 @@ pub async fn handle_remote_app_session<S>(
                                         });
                                         outbound.push(WireMessage::v1(
                                             MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                generation: 0,
                                                 first_seq: None,
                                                 stream_id,
                                                 state: AudioStreamState::Starting,
@@ -1596,6 +1602,7 @@ pub async fn handle_remote_app_session<S>(
                                                 outbound.push(WireMessage::v1(
                                                     MessageBody::AudioStreamStatus(
                                                         AudioStreamStatus {
+                                                            generation: 0,
                                                             first_seq: None,
                                                             stream_id,
                                                             state: AudioStreamState::Unsupported,
@@ -1618,6 +1625,7 @@ pub async fn handle_remote_app_session<S>(
                                         if !emitted_unsupported || req.stream_id != stream_id {
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                    generation: 0,
                                                     first_seq: None,
                                                     stream_id: req.stream_id,
                                                     state: AudioStreamState::Unsupported,
@@ -1641,6 +1649,7 @@ pub async fn handle_remote_app_session<S>(
                                         }
                                         outbound.push(WireMessage::v1(
                                             MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                generation: 0,
                                                 first_seq: None,
                                                 stream_id: req.stream_id,
                                                 state: AudioStreamState::Unsupported,
@@ -1665,6 +1674,7 @@ pub async fn handle_remote_app_session<S>(
                                 active_audio_token = None;
                                 outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                     AudioStreamStatus {
+                                        generation: 0,
                                         first_seq: None,
                                         stream_id,
                                         state: AudioStreamState::Stopped,

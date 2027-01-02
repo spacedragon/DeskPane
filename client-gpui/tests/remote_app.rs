@@ -987,6 +987,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
                     frame_duration_ms: cfg.frame_duration_ms,
                     bitrate_bps: cfg.bitrate_bps,
                     device_name: "Synthetic process".into(),
+                    generation: 0,
                 };
                 tx.send(started()).await.unwrap();
                 let mut sent = 0u32;
