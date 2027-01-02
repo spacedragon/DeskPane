@@ -946,6 +946,7 @@ impl MainWindowView {
         let paired_remote_app_host = selected_host.clone().filter(|host| {
             cfg!(target_os = "macos")
                 && !no_picture
+                && status != Some(HostStatus::NotFound)
                 && ctrl
                     .store_data
                     .hosts

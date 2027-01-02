@@ -642,6 +642,23 @@ impl RemoteAppManager {
         next
     }
 
+    /// Clears cached live catalog entries, in-flight launch status, and window
+    /// snapshots when a Host goes offline, while preserving persisted favorites.
+    pub(crate) fn clear_host_live_catalog(&self, host_id: &str) {
+        let mut st = self.state.lock();
+        st.inventories.remove(host_id);
+        st.catalog_failures.remove(host_id);
+        st.catalog_retry_after.remove(host_id);
+        st.favorite_launches.remove(host_id);
+        let generation = st.snapshot_gen.entry(host_id.to_string()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        st.snapshot_in_flight.remove(host_id);
+        if let Some(snaps) = st.window_snapshots.remove(host_id) {
+            st.retired_images
+                .extend(snaps.into_values().filter_map(CachedWindowSnapshot::into_image));
+        }
+    }
+
     pub(crate) fn prune_closed_window_snapshots(&self, host_id: &str, windows: &[RemoteWindowInfo]) {
         let live: HashSet<&str> = windows.iter().map(|w| w.window_id.as_str()).collect();
         let mut st = self.state.lock();
@@ -1673,6 +1690,46 @@ mod tests {
         assert_eq!(
             running_window_tooltip(&minimized),
             format!("Design.fig — Figma · {}", deskpane_i18n::app_window_minimized())
+        );
+    }
+
+    #[test]
+    fn clear_host_live_catalog_drops_stale_windows_and_snapshots_while_keeping_favorites() {
+        let manager = test_manager();
+        let host = test_host("offline-host");
+        manager
+            .favorites()
+            .toggle_favorite_named(&host.host_id, "app:calc", "Calculator");
+        let req = manager.begin_catalog(&host, "mac");
+        assert!(manager.finish_catalog(&req, &Ok(test_inventory(&host.host_id))));
+        let win = window("Editor", "VS Code");
+        let (gen1, ids1) = manager
+            .begin_snapshot_fetch_at(&host.host_id, std::slice::from_ref(&win), Instant::now())
+            .unwrap();
+        let img = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(
+            2, 2,
+        ))]));
+        assert!(manager.finish_snapshot_fetch_at(
+            &host.host_id,
+            gen1,
+            &ids1,
+            HashMap::from([(win.window_id.clone(), Some(img))]),
+            Instant::now(),
+        ));
+        assert!(manager.cached_inventory(&host.host_id).is_some());
+        assert!(manager.window_snapshot(&host.host_id, &win.window_id).is_some());
+
+        manager.clear_host_live_catalog(&host.host_id);
+
+        assert!(manager.cached_inventory(&host.host_id).is_none());
+        assert!(matches!(
+            manager.catalog_state(&host, "mac"),
+            RemoteAppCatalogState::Idle
+        ));
+        assert!(manager.window_snapshot(&host.host_id, &win.window_id).is_none());
+        assert!(
+            manager.favorites().is_favorite(&host.host_id, "app:calc"),
+            "going offline must preserve persisted favorites"
         );
     }
 }

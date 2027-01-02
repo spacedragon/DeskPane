@@ -1018,26 +1018,57 @@ pub(crate) fn render_tile_context_menu<V: 'static>(
             } else {
                 tr::remote_app_open()
             };
+            let disabled = !attachable && open_session_id.is_none();
             let h = host_id.clone();
             Some(
-                Button::new("ctx-tile-open")
-                    .label(label)
-                    .disabled(!attachable && open_session_id.is_none())
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        on_close(view, cx);
-                        ctrl_act.update(cx, |ctrl, cx| {
-                            if let Some(sid) = &open_session_id {
-                                ctrl.focus_remote_app_window(sid, cx);
-                            } else if attachable {
-                                ctrl.attach_remote_window(Some(h.clone()), window_id.clone(), cx);
-                            } else {
-                                ctrl.push_notice(NoticeLevel::Warning, unavailable_message.clone());
-                                cx.notify();
-                            }
-                        });
+                div()
+                    .id("ctx-tile-open")
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .tab_index(0)
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(13.0))
+                    .text_color(rgb(if disabled {
+                        tokens::MUTED_FG
+                    } else {
+                        tokens::FG
                     }))
+                    .when(!disabled, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(rgb(tokens::LIST_ACTIVE)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                on_close(view, cx);
+                                ctrl_act.update(cx, |ctrl, cx| {
+                                    if let Some(sid) = &open_session_id {
+                                        ctrl.focus_remote_app_window(sid, cx);
+                                    } else if attachable {
+                                        ctrl.attach_remote_window(
+                                            Some(h.clone()),
+                                            window_id.clone(),
+                                            cx,
+                                        );
+                                    } else {
+                                        ctrl.push_notice(
+                                            NoticeLevel::Warning,
+                                            unavailable_message.clone(),
+                                        );
+                                        cx.notify();
+                                    }
+                                });
+                            }))
+                    })
+                    .child(
+                        Icon::new(LucideIcon::AppWindow)
+                            .size(px(13.5))
+                            .text_color(rgb(tokens::MUTED_FG)),
+                    )
+                    .child(label)
                     .into_any_element(),
             )
         }
@@ -1046,23 +1077,52 @@ pub(crate) fn render_tile_context_menu<V: 'static>(
             unavailable,
             failed,
         } => {
+            let label = if failed {
+                tr::remote_app_retry()
+            } else {
+                tr::remote_app_launch()
+            };
             let h = host_id.clone();
             Some(
-                Button::new("ctx-tile-launch")
-                    .label(if failed {
-                        tr::remote_app_retry()
+                div()
+                    .id("ctx-tile-launch")
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .tab_index(0)
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(13.0))
+                    .text_color(rgb(if unavailable {
+                        tokens::MUTED_FG
                     } else {
-                        tr::remote_app_launch()
-                    })
-                    .disabled(unavailable)
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        on_close(view, cx);
-                        ctrl_act.update(cx, |ctrl, cx| {
-                            ctrl.launch_favorite_remote_app(h.clone(), app_id.clone(), 1, cx);
-                        });
+                        tokens::FG
                     }))
+                    .when(!unavailable, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(rgb(tokens::LIST_ACTIVE)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                on_close(view, cx);
+                                ctrl_act.update(cx, |ctrl, cx| {
+                                    ctrl.launch_favorite_remote_app(
+                                        h.clone(),
+                                        app_id.clone(),
+                                        1,
+                                        cx,
+                                    );
+                                });
+                            }))
+                    })
+                    .child(
+                        Icon::new(LucideIcon::Play)
+                            .size(px(13.5))
+                            .text_color(rgb(tokens::MUTED_FG)),
+                    )
+                    .child(label)
                     .into_any_element(),
             )
         }
@@ -1089,7 +1149,7 @@ pub(crate) fn render_tile_context_menu<V: 'static>(
             .rounded(px(6.0))
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .text_size(px(13.0))
             .text_color(rgb(tokens::FG))
             .cursor_pointer()
@@ -1155,17 +1215,34 @@ pub(crate) fn render_tile_context_menu<V: 'static>(
                 .children(primary_item)
                 .children(fav_item)
                 .child(
-                    Button::new("ctx-tile-refresh")
-                        .icon(Icon::new(LucideIcon::RefreshCw).size(px(13.0)))
-                        .label(tr::remote_apps_refresh())
-                        .ghost()
-                        .small()
+                    div()
+                        .id("ctx-tile-refresh")
+                        .role(Role::Button)
+                        .aria_label(tr::remote_apps_refresh())
+                        .tab_index(0)
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(13.0))
+                        .text_color(rgb(tokens::FG))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(tokens::LIST_ACTIVE)))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             on_close(view, cx);
                             ctrl_refresh.update(cx, |ctrl, cx| {
                                 ctrl.refresh_remote_apps_force(Some(refresh_host.clone()), cx);
                             });
-                        })),
+                        }))
+                        .child(
+                            Icon::new(LucideIcon::RefreshCw)
+                                .size(px(13.5))
+                                .text_color(rgb(tokens::MUTED_FG)),
+                        )
+                        .child(tr::remote_apps_refresh()),
                 ),
         )
         .into_any_element()

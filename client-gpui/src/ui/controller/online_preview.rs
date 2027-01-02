@@ -247,7 +247,7 @@ impl AppController {
 
     pub(in crate::ui) fn host_offline(&mut self, host_id: &str) {
         self.previews.offline(host_id);
-        self.remote_app_manager.clear_host_snapshots(host_id);
+        self.remote_app_manager.clear_host_live_catalog(host_id);
     }
 
     pub(super) fn watch_pairing_refusals(
