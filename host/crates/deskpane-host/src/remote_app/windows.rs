@@ -20,27 +20,34 @@ use deskpane_protocol::{
 };
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, BOOL, FILETIME, HANDLE, HWND, LPARAM, MAX_PATH, POINT, RECT,
+    CloseHandle, GetLastError, BOOL, ERROR_ELEVATION_REQUIRED, FILETIME, HANDLE, HWND, LPARAM,
+    MAX_PATH, POINT, RECT,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, CreateProcessW, GetCurrentProcessId, GetProcessTimes, OpenProcess,
-    OpenProcessToken, QueryFullProcessImageNameW, CREATE_UNICODE_ENVIRONMENT,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_INFORMATION, STARTUPINFOW,
+    AttachThreadInput, CreateProcessAsUserW, CreateProcessW, GetCurrentProcessId,
+    GetCurrentThreadId, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    CREATE_UNICODE_ENVIRONMENT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_INFORMATION,
+    STARTUPINFOW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GA_ROOTOWNER,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+    BringWindowToTop, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST,
+    HWND_TOPMOST, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, WM_CLOSE, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use super::backend::{
@@ -92,7 +99,7 @@ impl WindowsRemoteAppBackend {
         let cache = self.catalog_cache.lock().unwrap();
         cache
             .values()
-            .find(|c| c.exe_name_lower == exe_name_lower)
+            .find(|c| matches_target_exe_name(exe_name_lower, &c.exe_name_lower))
             .map(|c| c.entry.app_id.clone())
     }
 }
@@ -123,7 +130,8 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let mut out = Vec::with_capacity(mains.len());
         for node in mains {
             let window_id = make_window_id(node.hwnd, node.pid);
-            let app_id = query_process_exe_name(node.pid)
+            let app_pid = resolve_effective_app_pid(node.hwnd as usize as HWND, node.pid, &node.class_name);
+            let app_id = query_process_exe_name(app_pid)
                 .and_then(|exe| self.lookup_catalog_app_id(&exe.to_ascii_lowercase()));
             let popups = owned_popups_for_with_foreground(node, &nodes, self_pid, fg);
             out.push(window_node_to_info(node, window_id, app_id, &popups));
@@ -172,15 +180,24 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             let nodes = snapshot_windows();
             let mains = independent_main_windows(&nodes, self_pid);
             // Prefer a newly appeared main window from the exact spawned PID first,
-            // then a newly appeared main window from the same executable (single-instance apps).
+            // then a newly appeared main window whose effective app executable matches
+            // (covers single-instance apps and UWP apps hosted inside ApplicationFrameHost).
             let candidate = mains
                 .iter()
                 .find(|n| !existing_hwnds.contains(&n.hwnd) && n.pid == spawned_pid)
                 .or_else(|| {
                     mains.iter().find(|n| {
-                        !existing_hwnds.contains(&n.hwnd)
-                            && query_process_exe_name(n.pid)
-                                .is_some_and(|e| e.eq_ignore_ascii_case(&target.exe_name_lower))
+                        if existing_hwnds.contains(&n.hwnd) {
+                            return false;
+                        }
+                        let app_pid = resolve_effective_app_pid(
+                            n.hwnd as usize as HWND,
+                            n.pid,
+                            &n.class_name,
+                        );
+                        query_process_exe_name(app_pid).is_some_and(|e| {
+                            matches_target_exe_name(&e, &target.exe_name_lower)
+                        })
                     })
                 });
             if !stability.observe_until(Instant::now(), deadline, candidate.map(|n| n.hwnd))? {
@@ -252,16 +269,25 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             return None;
         }
         let popups = owned_popups_for_with_foreground(node, &nodes, self_pid, fg);
-        let app_id = query_process_exe_name(node.pid)
+        let app_pid = resolve_effective_app_pid(raw_hwnd, node.pid, &node.class_name);
+        let app_id = query_process_exe_name(app_pid)
             .and_then(|exe| self.lookup_catalog_app_id(&exe.to_ascii_lowercase()));
         let info = window_node_to_info(node, window_id.to_string(), app_id, &popups);
-        let audio_isolation = evaluate_audio_isolation(
-            node,
-            &nodes,
-            self_pid,
-            self.service_mode,
-            self.process_audio_supported(),
-        );
+        let audio_isolation = if is_application_frame_window(&node.class_name) {
+            // ApplicationFrameHost is shared across hosted UWP apps and does not own
+            // the hosted app's audio session; fail closed instead of attributing its PID.
+            deskpane_protocol::RemoteAppAudioIsolation::Unavailable {
+                reason: "deskpane:app_audio_unsupported".into(),
+            }
+        } else {
+            evaluate_audio_isolation(
+                node,
+                &nodes,
+                self_pid,
+                self.service_mode,
+                self.process_audio_supported(),
+            )
+        };
         let foreground_in_tree = foreground_belongs_to_tree(node, fg_hwnd, &nodes, self_pid);
 
         Some(WindowInspection {
@@ -335,7 +361,82 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             if restore && IsIconic(raw_hwnd) != 0 {
                 ShowWindow(raw_hwnd, SW_RESTORE);
             }
-            let _ = SetForegroundWindow(raw_hwnd);
+            let fg = GetForegroundWindow();
+            if fg == raw_hwnd {
+                return Ok(());
+            }
+            // Avoid stealing focus from an active floating popup/menu belonging to the same process.
+            if !fg.is_null() {
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg, &mut fg_pid);
+                if fg_pid == expected_pid {
+                    let fg_class = query_window_class_name(fg);
+                    let fg_style = GetWindowLongW(fg, GWL_STYLE) as u32;
+                    if fg_class == "#32768"
+                        || fg_class == "ComboLBox"
+                        || (fg_style & WS_POPUP) != 0
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Only attach thread input when the current foreground window is a responsive,
+            // non-elevated, non-system-dialog window; otherwise SetForegroundWindow alone is tried
+            // so we never deadlock on a hung app or interfere with system dialogs/UIPI boundaries.
+            let fg_class = if !fg.is_null() {
+                query_window_class_name(fg)
+            } else {
+                String::new()
+            };
+            let mut fg_pid = 0u32;
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, &mut fg_pid)
+            } else {
+                0
+            };
+            let fg_elevated = fg_pid != 0 && is_process_elevated(fg_pid);
+            let can_attach = !fg.is_null()
+                && fg_tid != 0
+                && !fg_elevated
+                && is_safe_foreground_for_attach(&fg_class)
+                && is_window_responsive(fg, 100);
+
+            if !is_window_responsive(raw_hwnd, 100) {
+                // Never run synchronous activation/z-order APIs against an unresponsive window.
+                let _ = SetForegroundWindow(raw_hwnd);
+                return Ok(());
+            }
+
+            if can_attach {
+                let cur_tid = GetCurrentThreadId();
+                let attached = if fg_tid != cur_tid {
+                    AttachThreadInput(cur_tid, fg_tid, 1) != 0
+                } else {
+                    false
+                };
+                let _ = BringWindowToTop(raw_hwnd);
+                let _ = SetForegroundWindow(raw_hwnd);
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+                }
+            } else {
+                let _ = BringWindowToTop(raw_hwnd);
+                let _ = SetForegroundWindow(raw_hwnd);
+            }
+
+            // If Windows Foreground Lock prevented raising a normal window above other normal
+            // windows, lift it non-activatingly via TOPMOST -> NOTOPMOST (still below system
+            // topmost dialogs) and retry SetForegroundWindow.
+            if GetForegroundWindow() != raw_hwnd {
+                let ex_style = GetWindowLongW(raw_hwnd, GWL_EXSTYLE) as u32;
+                if (ex_style & WS_EX_TOPMOST) == 0 {
+                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                    let _ = SetWindowPos(raw_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                    let _ = SetWindowPos(raw_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                    let _ = SetForegroundWindow(raw_hwnd);
+                }
+            }
         }
         Ok(())
     }
@@ -354,14 +455,61 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             if IsIconic(raw_hwnd) != 0 {
                 ShowWindow(raw_hwnd, SW_RESTORE);
             }
+            if IsZoomed(raw_hwnd) != 0 {
+                // Leave maximized windows maximized rather than fighting shell geometry.
+                return self
+                    .inspect_window(window_id)
+                    .map(|i| i.info)
+                    .ok_or_else(|| "deskpane:app_window_closed".into());
+            }
+            let mut raw_rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(raw_hwnd, &mut raw_rect) == 0 {
+                return Err("GetWindowRect failed".into());
+            }
+            let mut vis_rect = raw_rect;
+            let _ = DwmGetWindowAttribute(
+                raw_hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&mut vis_rect as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            );
+            let dpi = GetDpiForWindow(raw_hwnd);
+            let dpi_scale = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
+
+            let mut mon_info: MONITORINFO = std::mem::zeroed();
+            mon_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let monitor = MonitorFromWindow(raw_hwnd, MONITOR_DEFAULTTONEAREST);
+            let work_area = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mon_info) != 0 {
+                Some(mon_info.rcWork)
+            } else {
+                None
+            };
+
+            let Some(plan) = compute_compensated_resize_rect(
+                raw_rect, vis_rect, work_area, width, height, dpi_scale,
+            ) else {
+                return self
+                    .inspect_window(window_id)
+                    .map(|i| i.info)
+                    .ok_or_else(|| "deskpane:app_window_closed".into());
+            };
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            if !plan.move_origin {
+                flags |= SWP_NOMOVE;
+            }
             let ok = SetWindowPos(
                 raw_hwnd,
                 null_mut(),
-                0,
-                0,
-                width as i32,
-                height as i32,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                plan.x,
+                plan.y,
+                plan.width,
+                plan.height,
+                flags,
             );
             if ok == 0 {
                 return Err("SetWindowPos(resize) failed".into());
@@ -385,7 +533,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 y,
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             );
             if ok == 0 {
                 return Err("SetWindowPos(move) failed".into());
@@ -581,13 +729,7 @@ fn snapshot_single_hwnd(hwnd: HWND, expected_pid: u32) -> Option<WindowNode> {
         ) == 0
             || GetWindowRect(hwnd, &mut rect) != 0;
 
-        let mut class_buf = [0u16; 128];
-        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-        let class_name = if class_len > 0 {
-            String::from_utf16_lossy(&class_buf[..class_len as usize])
-        } else {
-            String::new()
-        };
+        let class_name = query_window_class_name(hwnd);
 
         let title_len = GetWindowTextLengthW(hwnd);
         let title = if title_len > 0 {
@@ -608,10 +750,12 @@ fn snapshot_single_hwnd(hwnd: HWND, expected_pid: u32) -> Option<WindowNode> {
         let dpi = GetDpiForWindow(hwnd);
         let dpi_scale = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
 
-        let app_name = query_process_exe_path(pid)
+        let app_pid = resolve_effective_app_pid(hwnd, pid, &class_name);
+        let app_name = query_process_exe_path(app_pid)
             .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(ToString::to_string))
             .unwrap_or_else(|| class_name.clone());
-        let is_elevated = is_process_elevated(pid);
+        // Fail closed if either the hosting frame or the hosted UWP child process is elevated.
+        let is_elevated = is_process_elevated(pid) || (app_pid != pid && is_process_elevated(app_pid));
 
         Some(WindowNode {
             hwnd: hwnd as usize as u64,
@@ -724,6 +868,159 @@ fn is_disallowed_catalog_name(name: &str) -> bool {
         || lower.contains("readme")
         || lower.contains("help")
         || lower.contains("deskpane")
+        || name.contains("卸载")
+        || name.contains("反安装")
+        || name.contains("解除安装")
+        || name.contains("修复")
+        || name.contains("帮助")
+        || name.contains("自述")
+}
+
+fn is_application_frame_window(class_name: &str) -> bool {
+    class_name.eq_ignore_ascii_case("ApplicationFrameWindow")
+}
+
+/// Resolves the hosted UWP `Windows.UI.Core.CoreWindow` PID inside an
+/// `ApplicationFrameWindow` so catalog matching, display names, and elevation
+/// checks reflect the real app instead of `ApplicationFrameHost.exe`.
+/// Callers must keep the HWND's owning Win32 PID for `window_id` and WGC binding.
+fn resolve_effective_app_pid(hwnd: HWND, raw_pid: u32, class_name: &str) -> u32 {
+    if !is_application_frame_window(class_name) {
+        return raw_pid;
+    }
+    let core_class = wide("Windows.UI.Core.CoreWindow");
+    let mut child: HWND = null_mut();
+    for _ in 0..16 {
+        child = unsafe { FindWindowExW(hwnd, child, core_class.as_ptr(), null()) };
+        if child.is_null() {
+            break;
+        }
+        let mut child_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(child, &mut child_pid) };
+        if child_pid != 0 && child_pid != raw_pid {
+            return child_pid;
+        }
+    }
+    raw_pid
+}
+
+fn matches_target_exe_name(candidate_exe: &str, target_exe: &str) -> bool {
+    if candidate_exe.eq_ignore_ascii_case(target_exe) {
+        return true;
+    }
+    // Windows 10/11 inbox launcher stubs redirect to a differently named packaged binary.
+    target_exe.eq_ignore_ascii_case("calc.exe")
+        && (candidate_exe.eq_ignore_ascii_case("calculatorapp.exe")
+            || candidate_exe.eq_ignore_ascii_case("win32calc.exe")
+            || candidate_exe.eq_ignore_ascii_case("calculator.exe"))
+}
+
+fn is_safe_foreground_for_attach(class_name: &str) -> bool {
+    !matches!(
+        class_name,
+        "Shell_SystemDialog"
+            | "Shell_SystemDialogProxy"
+            | "ForegroundStaging"
+            | "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+    )
+}
+
+unsafe fn query_window_class_name(hwnd: HWND) -> String {
+    let mut class_buf = [0u16; 128];
+    let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+    if class_len > 0 {
+        String::from_utf16_lossy(&class_buf[..class_len as usize])
+    } else {
+        String::new()
+    }
+}
+
+unsafe fn is_window_responsive(hwnd: HWND, timeout_ms: u32) -> bool {
+    let mut result = 0usize;
+    SendMessageTimeoutW(
+        hwnd,
+        WM_NULL,
+        0,
+        0,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        timeout_ms,
+        &mut result,
+    ) != 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResizePlan {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    move_origin: bool,
+}
+
+/// Compensates requested visible client bounds for DWM invisible shadow frame
+/// margins, clamps the size to the monitor work area, and pulls the origin
+/// back inside the work area when growing would push an edge off-screen.
+fn compute_compensated_resize_rect(
+    raw: RECT,
+    vis: RECT,
+    work_area: Option<RECT>,
+    req_width: u32,
+    req_height: u32,
+    dpi_scale: f64,
+) -> Option<ResizePlan> {
+    let raw_w = (raw.right - raw.left).max(0);
+    let raw_h = (raw.bottom - raw.top).max(0);
+    let vis_w = (vis.right - vis.left).max(0);
+    let vis_h = (vis.bottom - vis.top).max(0);
+
+    let max_shadow = ((32.0 * dpi_scale.max(1.0)).ceil() as i32).max(24);
+    let border_w = (raw_w - vis_w).clamp(0, max_shadow);
+    let border_h = (raw_h - vis_h).clamp(0, max_shadow);
+    let left_inset = (vis.left - raw.left).clamp(0, max_shadow);
+    let top_inset = (vis.top - raw.top).clamp(0, max_shadow);
+
+    let (max_vis_w, max_vis_h) = work_area.map_or((req_width as i32, req_height as i32), |wa| {
+        ((wa.right - wa.left).max(160), (wa.bottom - wa.top).max(120))
+    });
+    let target_vis_w = (req_width as i32).clamp(160, max_vis_w);
+    let target_vis_h = (req_height as i32).clamp(120, max_vis_h);
+
+    if (target_vis_w - vis_w).abs() < 2 && (target_vis_h - vis_h).abs() < 2 {
+        return None;
+    }
+
+    let mut desired_vis_left = vis.left;
+    let mut desired_vis_top = vis.top;
+    let mut move_origin = false;
+    if let Some(wa) = work_area {
+        if desired_vis_left + target_vis_w > wa.right {
+            desired_vis_left = (wa.right - target_vis_w).max(wa.left);
+            move_origin = true;
+        }
+        if desired_vis_top + target_vis_h > wa.bottom {
+            desired_vis_top = (wa.bottom - target_vis_h).max(wa.top);
+            move_origin = true;
+        }
+    }
+
+    Some(ResizePlan {
+        x: desired_vis_left - left_inset,
+        y: desired_vis_top - top_inset,
+        width: target_vis_w + border_w,
+        height: target_vis_h + border_h,
+        move_origin,
+    })
+}
+
+fn map_spawn_error_code(err: u32) -> LaunchError {
+    if err == ERROR_ELEVATION_REQUIRED {
+        LaunchError::Restricted("deskpane:app_window_elevated".into())
+    } else {
+        LaunchError::Failed("deskpane:app_launch_failed".into())
+    }
 }
 
 fn compute_app_id(exe_path: &Path, args: Option<&str>) -> String {
@@ -1000,7 +1297,7 @@ fn spawn_authorized_target(target: &CatalogTarget, service_mode: bool) -> Result
             }
             CloseHandle(user_token);
             if ok == 0 {
-                return Err(LaunchError::Failed("deskpane:app_launch_failed".into()));
+                return Err(map_spawn_error_code(GetLastError()));
             }
         }
     } else {
@@ -1019,7 +1316,7 @@ fn spawn_authorized_target(target: &CatalogTarget, service_mode: bool) -> Result
             )
         };
         if ok == 0 {
-            return Err(LaunchError::Failed("deskpane:app_launch_failed".into()));
+            return Err(map_spawn_error_code(unsafe { GetLastError() }));
         }
     }
 
@@ -1033,4 +1330,74 @@ fn spawn_authorized_target(target: &CatalogTarget, service_mode: bool) -> Result
         }
     }
     Ok(pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_uninstall_and_setup_names_are_filtered() {
+        assert!(is_disallowed_catalog_name("WeGame卸载"));
+        assert!(is_disallowed_catalog_name("卸载某某软件"));
+        assert!(is_disallowed_catalog_name("Uninstall Foo"));
+        assert!(is_disallowed_catalog_name("App 修复工具"));
+        assert!(!is_disallowed_catalog_name("WeGame"));
+        assert!(!is_disallowed_catalog_name("Notepad"));
+        assert!(!is_disallowed_catalog_name("Calculator"));
+    }
+
+    #[test]
+    fn calc_stub_matches_packaged_calculator_executable() {
+        assert!(matches_target_exe_name("CalculatorApp.exe", "calc.exe"));
+        assert!(matches_target_exe_name("win32calc.exe", "calc.exe"));
+        assert!(matches_target_exe_name("notepad.exe", "notepad.exe"));
+        assert!(!matches_target_exe_name("ApplicationFrameHost.exe", "calc.exe"));
+    }
+
+    #[test]
+    fn elevation_required_maps_to_restricted_elevated_reason() {
+        assert!(matches!(
+            map_spawn_error_code(ERROR_ELEVATION_REQUIRED),
+            LaunchError::Restricted(msg) if msg == "deskpane:app_window_elevated"
+        ));
+        assert!(matches!(
+            map_spawn_error_code(2),
+            LaunchError::Failed(msg) if msg == "deskpane:app_launch_failed"
+        ));
+    }
+
+    #[test]
+    fn foreground_attach_skips_system_dialogs_and_shell() {
+        assert!(!is_safe_foreground_for_attach("Shell_SystemDialog"));
+        assert!(!is_safe_foreground_for_attach("Shell_SystemDialogProxy"));
+        assert!(!is_safe_foreground_for_attach("Progman"));
+        assert!(is_safe_foreground_for_attach("Notepad"));
+        assert!(is_safe_foreground_for_attach("CabinetWClass"));
+    }
+
+    #[test]
+    fn compensated_resize_adds_dwm_shadow_insets_and_clamps_to_work_area() {
+        // Mirrors GTI 200% DPI Notepad: 20px horizontal and 10px vertical invisible shadow.
+        let raw = RECT { left: 0, top: 0, right: 2560, bottom: 1344 };
+        let vis = RECT { left: 10, top: 0, right: 2550, bottom: 1334 };
+        let wa = RECT { left: 0, top: 0, right: 3840, bottom: 2064 };
+        let plan = compute_compensated_resize_rect(raw, vis, Some(wa), 820, 560, 2.0).unwrap();
+        assert_eq!(plan.width, 840);
+        assert_eq!(plan.height, 570);
+        assert!(!plan.move_origin);
+
+        // When growing near the right/bottom edge, shift origin back inside work area.
+        let edge_raw = RECT { left: 3200, top: 1600, right: 3820, bottom: 2050 };
+        let edge_vis = RECT { left: 3210, top: 1600, right: 3810, bottom: 2040 };
+        let edge = compute_compensated_resize_rect(edge_raw, edge_vis, Some(wa), 1000, 800, 2.0).unwrap();
+        assert!(edge.move_origin);
+        assert_eq!(edge.x, 2830);
+        assert_eq!(edge.y, 1264);
+        assert_eq!(edge.width, 1020);
+        assert_eq!(edge.height, 810);
+
+        // Already matching visible size is a no-op.
+        assert!(compute_compensated_resize_rect(raw, vis, Some(wa), 2540, 1334, 2.0).is_none());
+    }
 }
