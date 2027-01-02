@@ -316,7 +316,7 @@ fn the_refresh_rate_follows_the_display_of_the_window() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let report = seen.clone();
     let (_view, cx) = app.add_window_view(move |window, cx: &mut Context<Empty>| {
-        Empty { _display: super::follow_display(window, cx, move |hz, _| report.borrow_mut().push(hz)) }
+        Empty { _display: super::follow_display(window, cx, move |hz, _, _| report.borrow_mut().push(hz)) }
     });
     for interval in [Some(Duration::from_secs(1) / 144), None, Some(Duration::from_secs(1) / 120)] {
         cx.simulate_display_refresh_interval_change(DisplayId::new(1), interval);

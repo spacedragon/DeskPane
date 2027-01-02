@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::bridge::display::video_surface;
-use crate::model::frame_rate::{CUSTOM_MAX_FPS, CUSTOM_MIN_FPS, FrameRate, display_hz, step_mbps};
+use crate::model::frame_rate::{CUSTOM_MAX_FPS, CUSTOM_MIN_FPS, FrameRate, display_hz, display_hz_known, step_mbps};
 use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, ScaleMode};
 use crate::model::virtual_display;
 use crate::model::viewport::{
@@ -187,11 +187,13 @@ pub struct SessionWindowView {
 fn follow_display(
     window: &mut Window,
     cx: &mut App,
-    mut report: impl FnMut(u32, &mut App) + 'static,
+    mut report: impl FnMut(u32, bool, &mut App) + 'static,
 ) -> Subscription {
-    report(display_hz(window.refresh_interval(cx)), cx);
+    let interval = window.refresh_interval(cx);
+    report(display_hz(interval), display_hz_known(interval).is_some(), cx);
     window.observe_window_display(move |window, cx| {
-        report(display_hz(window.refresh_interval(cx)), cx)
+        let interval = window.refresh_interval(cx);
+        report(display_hz(interval), display_hz_known(interval).is_some(), cx)
     })
 }
 
@@ -364,9 +366,9 @@ impl SessionWindowView {
             })
         };
         let display_controller = controller.downgrade();
-        let display_sub = follow_display(window, cx, move |hz, cx| {
+        let display_sub = follow_display(window, cx, move |hz, known, cx| {
             let _ = display_controller.update(cx, |ctrl, cx| {
-                ctrl.set_display_hz(hz);
+                ctrl.set_display_hz(hz, known);
                 cx.notify();
             });
         });
@@ -2150,6 +2152,20 @@ impl SessionWindowView {
                                         cx,
                                     )),
                             )
+                            .when(cfg!(target_os = "macos"), |col| {
+                                col.child(
+                                    div()
+                                        .pt(px(8.0))
+                                        .mt(px(4.0))
+                                        .border_t_1()
+                                        .border_color(tokens::hud_border())
+                                        .child(preferences::vsync_row(
+                                            &self.controller,
+                                            Surface::Session,
+                                            cx,
+                                        )),
+                                )
+                            })
                         }),
                 )
             })
