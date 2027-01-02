@@ -436,6 +436,7 @@ fn publish_picture(live: &Live, annex_b: Vec<u8>, idr: bool, reused: bool, width
             width,
             height,
             fps: live.fps.load(Ordering::Acquire),
+            cursor_mode: StreamCursorMode::RemoteOnly,
         });
         let _ = live.sink.push(StreamPipelineEvent::Chroma {
             stream_id: live.stream_id,
