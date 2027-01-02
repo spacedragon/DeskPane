@@ -1420,8 +1420,9 @@ impl WindowCursor {
             // Both encode and idle drain can return only an earlier surface.
             // Require an exact, unconsumed submission from the current pool.
             let fresh = mode.is_some() && self.fresh_since.is_some_and(|first| ts >= first);
-            if self.deferred_start.is_some() && !fresh {
-                // There is no active format for a failed run yet.
+            if self.deferred_start.is_some() && !(fresh && encoded.is_idr) {
+                // The Gate cannot start a new generation with a delta, even
+                // when the preceding unidentifiable key was a valid picture.
                 continue;
             }
             if let Some(start) = self.deferred_start.take() {
@@ -1769,6 +1770,8 @@ fn run_window_pipeline_loop<O, F>(
             break;
         }
         let mut start_prepared = false;
+        let mut recovering = recovery.arm_first_frame_on_open();
+        let mut key_deadline = None;
         let mut last_rect = None;
         let mut next_due = ops.now();
         let mut capture_clock = MonotonicCaptureClock::default();
@@ -1781,6 +1784,27 @@ fn run_window_pipeline_loop<O, F>(
                 continue;
             }
             next_due = now + frame_interval;
+
+            // WGC clears its pool timeout on capture. A buffered, missing
+            // or unidentifiable key still needs a bound, even on static input.
+            // Neither a delta nor an encoder resize may extend that bound.
+            if recovering && start_prepared {
+                if window_cursor.deferred_start.is_none() {
+                    recovering = false;
+                } else if key_deadline.is_some_and(|deadline| now >= deadline) {
+                    ops.log_error("recovery_key", &"timed out waiting for a matched WGC keyframe");
+                    if !recovery.on_failure(
+                        stream_id,
+                        "deskpane:app_capture_failed",
+                        stop,
+                        |delay, stop| ops.sleep_retry(delay, stop),
+                        on_event,
+                    ) {
+                        closed = true;
+                    }
+                    break;
+                }
+            }
 
             let desired = requested_cursor(draw_cursor);
             if desired != requested {
@@ -1931,7 +1955,10 @@ fn run_window_pipeline_loop<O, F>(
                 // generation and replaces Error with Starting. Wait for actual
                 // encoder output (including an idle drain) before announcing
                 // a retry. Live resizes still fence the old canvas immediately.
-                if recovery.consecutive_failures > 0 {
+                if recovering {
+                    key_deadline.get_or_insert_with(|| {
+                        ops.now() + crate::capture::wgc::CURSOR_REFRESH_FIRST_FRAME_TIMEOUT
+                    });
                     window_cursor.deferred_start = Some(start);
                 } else if !on_event(start) {
                     closed = true;
@@ -2832,6 +2859,9 @@ mod window_pipeline_loop_tests {
         Drain,
     }
 
+    // MFT can return a valid keyframe with no usable sample time.
+    const MISSING_KEY_PTS: u32 = u32::MAX;
+
     struct FakeEncode {
         width: u32,
         height: u32,
@@ -2891,7 +2921,8 @@ mod window_pipeline_loop_tests {
                 self.fail_encode_id = None;
                 return Err("injected encode failure".into());
             }
-            let frame = self.make_frame(capture_ts_us, force_idr);
+            let ts = if *surface == MISSING_KEY_PTS && force_idr { 0 } else { capture_ts_us };
+            let frame = self.make_frame(ts, force_idr);
             if let Some(delivery) = self.delayed_idr {
                 if force_idr {
                     self.buffered.push(frame);
@@ -3267,6 +3298,85 @@ mod window_pipeline_loop_tests {
             outputs,
             [(false, Some(LocalSynced)), (true, Some(LocalSynced)), (true, Some(RemoteOnly))]
         );
+    }
+
+    #[test]
+    fn missing_recovery_key_timestamp_on_a_static_window_retries_until_a_matched_key() {
+        check_missing_key_pts(1, false, false);
+    }
+
+    #[test]
+    fn matched_deltas_after_missing_keys_cannot_clear_backoff_or_start_the_gate() {
+        check_missing_key_pts(6, true, false);
+    }
+
+    #[test]
+    fn stop_while_waiting_for_a_matched_key_does_not_reopen() {
+        check_missing_key_pts(1, false, true);
+    }
+
+    fn check_missing_key_pts(attempts: usize, follow_with_delta: bool, cancel: bool) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let frame = |id| FakeAcquire::Frame { width: 640, height: 480, id };
+        let mut opens = VecDeque::from([Ok((VecDeque::from([frame(1)]), None))]);
+        for _ in 0..attempts {
+            let mut frames = VecDeque::from([frame(MISSING_KEY_PTS)]);
+            if follow_with_delta {
+                frames.push_back(frame(2));
+            }
+            opens.push_back(Ok((frames, Some((if cancel { 5 } else { 4_000 }, stop.clone())))));
+        }
+        if !cancel {
+            opens.push_back(Ok((VecDeque::from([frame(3)]), Some((4_000, stop.clone())))));
+        }
+        let mut ops = FakeOps {
+            clock: SimClock::new(),
+            opens,
+            open_modes: Vec::new(),
+            armed_on_open: Rc::new(RefCell::new(Vec::new())),
+            retry_delays: Vec::new(),
+            fail_convert_id: Some(1),
+            fail_resize_open_encode_on_open: None,
+            fail_encode_id: None,
+            delayed_idr: None,
+            buffer_first_encode_on_open: None,
+            next_open_idx: 0,
+            encode_call_in_open: 0,
+        };
+        let mut events = Vec::new();
+        run_window_pipeline_loop(
+            &mut ops,
+            &WindowCapture::default(),
+            1,
+            60,
+            StreamCursorMode::LocalSynced,
+            &AtomicBool::new(false),
+            &stop,
+            &AtomicBool::new(false),
+            &mut |event| {
+                match event {
+                    StreamPipelineEvent::Started { .. } => events.push("start"),
+                    StreamPipelineEvent::WindowUnavailable { .. } => events.push("error"),
+                    StreamPipelineEvent::CursorFrame(frame, _, mode) => {
+                        assert!(frame.is_idr && frame.capture_ts_us > 0);
+                        assert_eq!(mode, Some(StreamCursorMode::LocalSynced));
+                        events.push("key");
+                    }
+                    StreamPipelineEvent::Stopped { .. } => events.push("stop"),
+                    _ => {}
+                }
+                true
+            },
+        );
+        if cancel {
+            assert_eq!(events, ["start", "error", "stop"]);
+            assert_eq!(ops.retry_delays, [WINDOW_RETRY_BASE]);
+        } else {
+            assert_eq!(events, ["start", "error", "start", "key", "stop"]);
+            let delays = [180, 360, 720, 1440, 2000, 2000, 2000].map(Duration::from_millis);
+            assert_eq!(ops.retry_delays, delays[..=attempts]);
+        }
+        assert!(ops.opens.is_empty());
     }
 
     #[test]
