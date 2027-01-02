@@ -2469,6 +2469,34 @@ fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
     })
 }
 
+/// Computes the displaced window to exit and whether to keep stream cursor hiding
+/// when `wl_pointer::Event::Enter` arrives for `entering`.
+///
+/// After a seat capability update replaces `wl_pointer`, late `Leave` events from
+/// the old pointer are ignored. If the new pointer enters a different window `B`
+/// without a preceding `Leave` for `A`, `A` must be exited before `B` is entered so
+/// callers do not keep stale hover/in-video state (which causes cursor hide
+/// deduplication when returning to `A`). If the new pointer enters the same window
+/// that still holds both pointer and keyboard focus, stream hiding is kept and
+/// reapplied on the new Enter serial; the synthesized `MouseMove` restores the
+/// pointer if it entered outside the video region.
+fn pointer_enter_transition<T: Clone>(
+    mouse_focused: Option<&T>,
+    keyboard_focused: Option<&T>,
+    entering: &T,
+    stream_cursor_hidden: bool,
+    same_window: impl Fn(&T, &T) -> bool,
+) -> (Option<T>, bool) {
+    let displaced = mouse_focused
+        .filter(|previous| !same_window(previous, entering))
+        .cloned();
+    let keep_stream_cursor_hidden = stream_cursor_hidden
+        && displaced.is_none()
+        && mouse_focused.is_some_and(|mouse| same_window(mouse, entering))
+        && keyboard_focused.is_some_and(|keyboard| same_window(keyboard, entering));
+    (displaced, keep_stream_cursor_hidden)
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2493,24 +2521,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 ..
             } => {
                 let position = point(px(surface_x as f32), px(surface_y as f32));
+                let previous_location = state.mouse_location;
+                let previous_button = state.button_pressed;
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
 
                 if let Some(window) = get_window(&mut state, &surface.id()) {
-                    // A seat capability update can replace wl_pointer and send Enter for the
-                    // same focused window without a preceding Leave or blur. Keep stream hiding
-                    // active and reapply it on the new Enter serial; the synthesized MouseMove
-                    // below restores the pointer if it entered outside the video region.
-                    let keep_stream_cursor_hidden = state.stream_cursor_hidden
-                        && state
-                            .mouse_focused_window
-                            .as_ref()
-                            .is_some_and(|mouse| mouse.ptr_eq(&window))
-                        && state
-                            .keyboard_focused_window
-                            .as_ref()
-                            .is_some_and(|keyboard| keyboard.ptr_eq(&window));
+                    let (displaced_window, keep_stream_cursor_hidden) = pointer_enter_transition(
+                        state.mouse_focused_window.as_ref(),
+                        state.keyboard_focused_window.as_ref(),
+                        &window,
+                        state.stream_cursor_hidden,
+                        |a, b| a.ptr_eq(b),
+                    );
+                    let displaced_exit = displaced_window.as_ref().map(|_| {
+                        PlatformInput::MouseExited(MouseExitEvent {
+                            position: previous_location.unwrap_or(position),
+                            pressed_button: previous_button,
+                            modifiers: state.modifiers,
+                        })
+                    });
                     state.mouse_focused_window = Some(window.clone());
 
                     state.enter_token = None;
@@ -2536,6 +2567,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     }
                     let modifiers = state.modifiers;
                     drop(state);
+                    if let (Some(previous_window), Some(exit_event)) =
+                        (displaced_window, displaced_exit)
+                    {
+                        previous_window.handle_input(exit_event);
+                        previous_window.set_hovered(false);
+                    }
                     window.set_hovered(true);
                     // No Motion follows Enter unless the pointer keeps moving, so synthesize
                     // a MouseMove to establish hover at the entry position.
@@ -3627,5 +3664,37 @@ mod tests {
             text_input.cursor_rectangles.borrow().as_slice(),
             &[(10, 20, 1, 18)]
         );
+    }
+
+    #[test]
+    fn pointer_enter_displaces_previous_window_when_leave_was_filtered() {
+        // A is hidden and keyboard-focused; P1 Leave was ignored after pointer replacement;
+        // P2 Enter arrives first on B. A must receive MouseExited and hiding must clear.
+        let (displaced, keep_hidden) =
+            pointer_enter_transition(Some(&'A'), Some(&'A'), &'B', true, |a, b| a == b);
+        assert_eq!(displaced, Some('A'));
+        assert!(!keep_hidden);
+
+        // Normal return Enter(A) after Leave(B) has no displaced window and lets A re-hide.
+        let (displaced, keep_hidden) =
+            pointer_enter_transition(None, Some(&'A'), &'A', false, |a, b| a == b);
+        assert_eq!(displaced, None);
+        assert!(!keep_hidden);
+    }
+
+    #[test]
+    fn pointer_enter_keeps_stream_hide_only_for_same_focused_window() {
+        // Same-window rebind with both mouse and keyboard focus kept on A preserves hiding
+        // so it is reapplied on the new Enter serial (MouseMove restores on titlebar).
+        let (displaced, keep_hidden) =
+            pointer_enter_transition(Some(&'A'), Some(&'A'), &'A', true, |a, b| a == b);
+        assert_eq!(displaced, None);
+        assert!(keep_hidden);
+
+        // Without keyboard focus on A, hiding must not be kept across Enter(A).
+        let (displaced, keep_hidden) =
+            pointer_enter_transition(Some(&'A'), Some(&'B'), &'A', true, |a, b| a == b);
+        assert_eq!(displaced, None);
+        assert!(!keep_hidden);
     }
 }
