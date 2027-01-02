@@ -11,12 +11,11 @@
 //!   write (`seq` + `issued_outer`) is still pending, validated against the
 //!   **scaled** insets actually used to issue the resize.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-type MoveQueue = VecDeque<(u64, (i32, i32))>;
 type GeometryJob = Box<dyn FnOnce(u64, &AtomicU64) + Send>;
 
 /// Simple signed rectangle mirroring Win32 `RECT` without requiring `windows-sys`.
@@ -188,60 +187,62 @@ impl PerWindowGeometryRunner {
     }
 }
 
-/// Tracks queued move/reposition targets per window strictly by monotonic
-/// sequence number and completion evidence (`complete_up_to`).
+/// Tracks the **latest** uncompleted raw outer move target per window strictly
+/// by monotonic sequence number and completion evidence (`complete_up_to`).
+///
+/// Storing only the latest entry guarantees O(1) bounded memory under arbitrary
+/// coalesced bursts while still preserving the latest target until its own
+/// sequence completes (or is cleared on retry exhaustion / cancellation / close).
 #[derive(Default)]
 pub struct PendingMoveTracker {
-    entries: HashMap<String, MoveQueue>,
+    entries: HashMap<String, (u64, (i32, i32))>,
 }
 
 impl PendingMoveTracker {
+    /// Returns the number of windows with an uncompleted move target.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Returns the latest uncompleted raw outer target origin for `window_id`, if any.
     pub fn target_for(&self, window_id: &str) -> Option<(i32, i32)> {
-        self.entries
-            .get(window_id)?
-            .back()
-            .map(|&(_, origin)| origin)
+        self.entries.get(window_id).map(|&(_, origin)| origin)
     }
 
-    /// Returns `true` only when every recorded move for `window_id` has completed.
+    /// Returns `true` only when no move target is pending for `window_id`.
     pub fn is_destination_settled(&self, window_id: &str) -> bool {
-        self.entries
-            .get(window_id)
-            .is_none_or(VecDeque::is_empty)
+        !self.entries.contains_key(window_id)
     }
 
+    /// Replaces any older uncompleted move target for `window_id` with `(seq, origin)`.
     pub fn record(&mut self, window_id: &str, seq: u64, target_raw_origin: (i32, i32)) {
         self.entries
-            .entry(window_id.to_string())
-            .or_default()
-            .push_back((seq, target_raw_origin));
+            .insert(window_id.to_string(), (seq, target_raw_origin));
     }
 
-    /// Removes every queued move whose sequence is `<= completed_seq`.
+    /// Clears the target for `window_id` if its sequence is `<= completed_seq`.
     pub fn complete_up_to(&mut self, window_id: &str, completed_seq: u64) {
-        let remove_entry = if let Some(queue) = self.entries.get_mut(window_id) {
-            while queue.front().is_some_and(|&(seq, _)| seq <= completed_seq) {
-                queue.pop_front();
-            }
-            queue.is_empty()
-        } else {
-            false
-        };
-        if remove_entry {
+        let clear = self
+            .entries
+            .get(window_id)
+            .is_some_and(|&(seq, _)| seq <= completed_seq);
+        if clear {
             self.entries.remove(window_id);
         }
     }
 
-    /// Removes a single queued move (e.g. if `SetWindowPos` failed without applying).
+    /// Clears the target for `window_id` only if its sequence matches `target_seq`
+    /// (e.g. if `SetWindowPos` failed or deferred retries were exhausted).
     pub fn remove_seq(&mut self, window_id: &str, target_seq: u64) {
-        let remove_entry = if let Some(queue) = self.entries.get_mut(window_id) {
-            queue.retain(|&(seq, _)| seq != target_seq);
-            queue.is_empty()
-        } else {
-            false
-        };
-        if remove_entry {
+        let clear = self
+            .entries
+            .get(window_id)
+            .is_some_and(|&(seq, _)| seq == target_seq);
+        if clear {
             self.entries.remove(window_id);
         }
     }

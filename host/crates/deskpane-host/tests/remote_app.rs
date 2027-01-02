@@ -6486,4 +6486,160 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
     };
     assert!(!deferred.can_retire(9, (980, 650), (960, 640)));
     assert!(deferred.needs_correction(9, 8, (10, 0, 20, 10), (960, 640)));
+
+    // 6. Burst coalescing keeps PendingMoveTracker O(1) bounded and clears on exhaustion/remove.
+    let mut burst = PendingMoveTracker::default();
+    for seq in 1u64..=500 {
+        burst.record("win:burst", seq, (seq as i32 * 2, 100));
+    }
+    assert_eq!(burst.len(), 1);
+    assert_eq!(burst.target_for("win:burst"), Some((1000, 100)));
+    // Completing an older superseded sequence must NOT clear the latest target.
+    burst.complete_up_to("win:burst", 499);
+    assert_eq!(burst.target_for("win:burst"), Some((1000, 100)));
+    // Exhausted/failed removal clears the target cleanly.
+    burst.remove_seq("win:burst", 500);
+    assert!(burst.is_empty());
+    assert!(burst.is_destination_settled("win:burst"));
+}
+
+#[tokio::test]
+async fn geometry_cancellation_tracks_real_registry_handoff_desktop_disconnect_and_same_owner() {
+    use deskpane_host::remote_app::LaunchError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CancelCountingBackend {
+        inner: MockRemoteAppBackend,
+        cancel_calls: AtomicUsize,
+        cancelled_windows: Mutex<Vec<String>>,
+    }
+
+    impl RemoteAppBackend for CancelCountingBackend {
+        fn supported(&self) -> bool {
+            self.inner.supported()
+        }
+        fn process_audio_supported(&self) -> bool {
+            self.inner.process_audio_supported()
+        }
+        fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String> {
+            self.inner.list_catalog()
+        }
+        fn list_windows(&self) -> Result<Vec<deskpane_protocol::RemoteWindowInfo>, String> {
+            self.inner.list_windows()
+        }
+        fn launch_app(&self, app_id: &str) -> Result<deskpane_protocol::RemoteWindowInfo, LaunchError> {
+            self.inner.launch_app(app_id)
+        }
+        fn inspect_window(&self, window_id: &str) -> Option<deskpane_host::remote_app::WindowInspection> {
+            self.inner.inspect_window(window_id)
+        }
+        fn hit_test(&self, window_id: &str, x: i32, y: i32) -> deskpane_host::remote_app::HitTestOutcome {
+            self.inner.hit_test(window_id, x, y)
+        }
+        fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
+            self.inner.focus_window(window_id, restore)
+        }
+        fn resize_window(&self, window_id: &str, width: u32, height: u32) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            self.inner.resize_window(window_id, width, height)
+        }
+        fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            self.inner.move_window(window_id, x, y)
+        }
+        fn cancel_pending_geometry(&self, window_id: &str) {
+            self.cancel_calls.fetch_add(1, Ordering::AcqRel);
+            self.cancelled_windows.lock().unwrap().push(window_id.to_string());
+        }
+        fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
+            self.inner.request_quit_window(window_id)
+        }
+    }
+
+    let wid1 = "win:00001000:4100:1";
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path().to_path_buf()).unwrap();
+    let mut state = HostState::default();
+    for (id, name, tok) in [("mac-a", "Mac A", "tok-a"), ("mac-b", "Mac B", "tok-b")] {
+        state.paired_clients.push(PairedClient {
+            kind: deskpane_protocol::code::Kind::App,
+            client_id: id.into(),
+            client_name: name.into(),
+            auth_token: tok.into(),
+            clipboard_enabled: true,
+            terminal_enabled: true,
+            file_transfer_enabled: true,
+            gamepad_enabled: true,
+            gamepad_revision: 0,
+            paired_at_unix: 1,
+        });
+    }
+    store.save_state(&state).unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let counting = Arc::new(CancelCountingBackend {
+        inner: MockRemoteAppBackend::with_sample_apps(),
+        cancel_calls: AtomicUsize::new(0),
+        cancelled_windows: Mutex::new(Vec::new()),
+    });
+    let mut rt = HostRuntime::new(store, state, desktop, None);
+    rt.remote_app_backend = counting.clone();
+    let rt = Arc::new(rt);
+
+    // 1. Attach mac-a and submit a resize so mac-a owns pending geometry on wid1.
+    let mut s_a = spawn_session(rt.clone());
+    write_message(
+        &mut s_a,
+        &app_hello("mac-a", "tok-a", SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach { window_id: wid1.into() },
+            stream_id: Some(1),
+        }),
+    ).await.unwrap();
+    let MessageBody::Welcome(w_a) = recv(&mut s_a).await else {
+        panic!("expected Welcome for mac-a");
+    };
+    let sid_a = w_a.remote_app.unwrap().stream_id;
+    write_message(&mut s_a, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+        stream_id: sid_a, width: 820, height: 560,
+    }))).await.unwrap();
+    let _ = recv(&mut s_a).await;
+
+    // 2. Repeated takeover by the SAME owner (mac-a) must preserve pending geometry.
+    assert!(rt.remote_apps.takeover("mac-a").is_some());
+    assert_eq!(counting.cancel_calls.load(Ordering::Acquire), 0);
+
+    // 3. Attach read-only mac-b and disconnect mac-b: must NOT cancel mac-a's geometry.
+    let mut s_b = spawn_session(rt.clone());
+    write_message(
+        &mut s_b,
+        &app_hello("mac-b", "tok-b", SessionRequest::RemoteApp {
+            target: RemoteAppTarget::Attach { window_id: wid1.into() },
+            stream_id: Some(2),
+        }),
+    ).await.unwrap();
+    let MessageBody::Welcome(_) = recv(&mut s_b).await else {
+        panic!("expected Welcome for mac-b");
+    };
+    drop(s_b);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(counting.cancel_calls.load(Ordering::Acquire), 0);
+
+    // 4. Desktop takeover by mac-b cancels mac-a's pending geometry via revoke hook.
+    let _desk_rx = rt
+        .remote_apps
+        .register_desktop("desk-b".into(), "mac-b".into());
+    assert!(rt.remote_apps.desktop_takeover("desk-b", "mac-b").is_some());
+    assert_eq!(counting.cancel_calls.load(Ordering::Acquire), 1);
+    assert_eq!(*counting.cancelled_windows.lock().unwrap(), vec![wid1.to_string()]);
+    rt.remote_apps.unregister_desktop("desk-b", "mac-b");
+
+    // 5. mac-a takes over again, submits a resize, then disconnects -> cancels on unregister.
+    assert!(rt.remote_apps.takeover("mac-a").is_some());
+    write_message(&mut s_a, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+        stream_id: sid_a, width: 900, height: 600,
+    }))).await.unwrap();
+    let _ = recv(&mut s_a).await;
+    drop(s_a);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while counting.cancel_calls.load(Ordering::Acquire) < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(counting.cancel_calls.load(Ordering::Acquire), 2);
 }

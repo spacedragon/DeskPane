@@ -204,34 +204,61 @@ struct GeometryState {
     pending_moves: PendingMoveTracker,
     pending_size_corrections: HashMap<String, PendingSizeCorrection>,
     deferred_moves: HashMap<String, (u64, i32, i32, u8)>,
-    request_seqs: HashMap<String, u64>,
-    completed_seqs: HashMap<String, u64>,
+    move_request_seqs: HashMap<String, u64>,
+    move_completed_seqs: HashMap<String, u64>,
+    resize_request_seqs: HashMap<String, u64>,
+    resize_completed_seqs: HashMap<String, u64>,
 }
 
 impl GeometryState {
-    fn bump_request_seq(&mut self, window_id: &str) -> u64 {
-        let seq = self.request_seqs.entry(window_id.to_string()).or_insert(0);
+    fn bump_move_seq(&mut self, window_id: &str) -> u64 {
+        let seq = self
+            .move_request_seqs
+            .entry(window_id.to_string())
+            .or_insert(0);
         *seq += 1;
         *seq
     }
 
-    fn current_request_seq(&self, window_id: &str) -> u64 {
-        self.request_seqs.get(window_id).copied().unwrap_or(0)
+    fn bump_resize_seq(&mut self, window_id: &str) -> u64 {
+        let seq = self
+            .resize_request_seqs
+            .entry(window_id.to_string())
+            .or_insert(0);
+        *seq += 1;
+        *seq
     }
 
-    fn completed_seq(&self, window_id: &str) -> u64 {
-        self.completed_seqs.get(window_id).copied().unwrap_or(0)
+    fn current_resize_seq(&self, window_id: &str) -> u64 {
+        self.resize_request_seqs.get(window_id).copied().unwrap_or(0)
     }
 
-    fn mark_completed(&mut self, window_id: &str, seq: u64) {
+    fn completed_resize_seq(&self, window_id: &str) -> u64 {
+        self.resize_completed_seqs
+            .get(window_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn mark_move_completed(&mut self, window_id: &str, seq: u64) {
         let cur = self
-            .completed_seqs
+            .move_completed_seqs
             .entry(window_id.to_string())
             .or_insert(0);
         if seq > *cur {
             *cur = seq;
         }
         self.pending_moves.complete_up_to(window_id, *cur);
+    }
+
+    fn mark_resize_completed(&mut self, window_id: &str, seq: u64) {
+        let cur = self
+            .resize_completed_seqs
+            .entry(window_id.to_string())
+            .or_insert(0);
+        if seq > *cur {
+            *cur = seq;
+        }
     }
 
     fn cancel_pending(&mut self, window_id: &str) {
@@ -242,8 +269,10 @@ impl GeometryState {
 
     fn clear_window(&mut self, window_id: &str) {
         self.cancel_pending(window_id);
-        self.request_seqs.remove(window_id);
-        self.completed_seqs.remove(window_id);
+        self.move_request_seqs.remove(window_id);
+        self.move_completed_seqs.remove(window_id);
+        self.resize_request_seqs.remove(window_id);
+        self.resize_completed_seqs.remove(window_id);
     }
 }
 
@@ -697,7 +726,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             let responsive = is_window_responsive(raw_hwnd, 100);
             let seq = {
                 let mut g = self.geometry.lock().unwrap();
-                let seq = g.bump_request_seq(window_id);
+                let seq = g.bump_resize_seq(window_id);
                 let pending_raw_origin = g.pending_moves.target_for(window_id);
                 let (source_dpi_scale, dest_dpi_scale, work_area) =
                     query_resize_monitor_info(raw_hwnd, pending_raw_origin);
@@ -711,9 +740,6 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     dest_dpi_scale,
                     pending_raw_origin,
                 });
-                if plan.move_origin {
-                    g.pending_moves.record(window_id, seq, (plan.x, plan.y));
-                }
                 g.pending_size_corrections.insert(
                     window_id.to_string(),
                     PendingSizeCorrection {
@@ -750,7 +776,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                         || verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err()
                         || IsZoomed(target) != 0
                     {
-                        geom.lock().unwrap().mark_completed(&wid, seq);
+                        geom.lock().unwrap().mark_resize_completed(&wid, seq);
                         return;
                     }
                     if let Some((fresh_raw, fresh_vis)) = read_window_rects(target) {
@@ -766,7 +792,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                             pending_raw_origin: None,
                         });
                         if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
-                            || geom.lock().unwrap().current_request_seq(&wid) != seq
+                            || geom.lock().unwrap().current_resize_seq(&wid) != seq
                         {
                             return;
                         }
@@ -784,7 +810,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                             flags,
                         );
                         let mut g = geom.lock().unwrap();
-                        if ok != 0 && g.current_request_seq(&wid) == seq {
+                        if ok != 0 && g.current_resize_seq(&wid) == seq {
                             g.pending_size_corrections.insert(
                                 wid.clone(),
                                 PendingSizeCorrection {
@@ -797,9 +823,9 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                                 },
                             );
                         }
-                        g.mark_completed(&wid, seq);
+                        g.mark_resize_completed(&wid, seq);
                     } else {
-                        geom.lock().unwrap().mark_completed(&wid, seq);
+                        geom.lock().unwrap().mark_resize_completed(&wid, seq);
                     }
                 },
             );
@@ -837,8 +863,10 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                         .insert(window_id.to_string(), (seq, x, y, retries - 1));
                     Some((seq, x, y))
                 }
-                Some(_) => {
+                Some((seq, ..)) => {
+                    // Exhausted retries: remove both deferred move and pending tracker entry.
                     g.deferred_moves.remove(window_id);
+                    g.pending_moves.remove_seq(window_id, seq);
                     None
                 }
                 None => None,
@@ -872,7 +900,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                         if g.deferred_moves.get(&wid).is_some_and(|&(s, ..)| s == mv_seq) {
                             g.deferred_moves.remove(&wid);
                         }
-                        g.mark_completed(&wid, mv_seq);
+                        g.mark_move_completed(&wid, mv_seq);
                     }
                 },
             );
@@ -884,7 +912,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let (pending, current_seq, completed_seq) = {
             let mut g = self.geometry.lock().unwrap();
             let pending = g.pending_size_corrections.get(window_id).copied()?;
-            let current_seq = g.current_request_seq(window_id);
+            let current_seq = g.current_resize_seq(window_id);
             if pending.request_seq != current_seq {
                 g.pending_size_corrections.remove(window_id);
                 return None;
@@ -892,7 +920,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             if !pending.deferred_apply && !g.pending_moves.is_destination_settled(window_id) {
                 return None;
             }
-            let completed_seq = g.completed_seq(window_id);
+            let completed_seq = g.completed_resize_seq(window_id);
             if !pending.deferred_apply && completed_seq < pending.request_seq {
                 // Resize write has not completed yet — never retire early.
                 return None;
@@ -933,7 +961,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let next_retries = pending.retries_left.saturating_sub(1);
         {
             let mut g = self.geometry.lock().unwrap();
-            if g.current_request_seq(window_id) != current_seq {
+            if g.current_resize_seq(window_id) != current_seq {
                 return None;
             }
             g.pending_size_corrections.insert(
@@ -961,7 +989,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 {
                     return;
                 }
-                if geom.lock().unwrap().current_request_seq(&wid) != current_seq {
+                if geom.lock().unwrap().current_resize_seq(&wid) != current_seq {
                     return;
                 }
                 let Some((fresh_raw, fresh_vis)) = read_window_rects(target) else {
@@ -979,7 +1007,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     pending_raw_origin: None,
                 });
                 if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
-                    || geom.lock().unwrap().current_request_seq(&wid) != current_seq
+                    || geom.lock().unwrap().current_resize_seq(&wid) != current_seq
                 {
                     return;
                 }
@@ -997,7 +1025,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     flags,
                 );
                 let mut g = geom.lock().unwrap();
-                if ok != 0 && g.current_request_seq(&wid) == current_seq {
+                if ok != 0 && g.current_resize_seq(&wid) == current_seq {
                     g.pending_size_corrections.insert(
                         wid.clone(),
                         PendingSizeCorrection {
@@ -1009,7 +1037,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                             retries_left: next_retries,
                         },
                     );
-                    g.mark_completed(&wid, current_seq);
+                    g.mark_resize_completed(&wid, current_seq);
                 }
             },
         );
@@ -1023,7 +1051,10 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let responsive = unsafe { is_window_responsive(hwnd as usize as HWND, 100) };
         let seq = {
             let mut g = self.geometry.lock().unwrap();
-            let seq = g.bump_request_seq(window_id);
+            let seq = g.bump_move_seq(window_id);
+            // Every new move supersedes any older deferred move AND replaces the
+            // coalesced latest target without touching an independent pending resize.
+            g.deferred_moves.remove(window_id);
             g.pending_moves.record(window_id, seq, (x, y));
             if !responsive {
                 g.deferred_moves
@@ -1063,7 +1094,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                         geom.lock().unwrap().pending_moves.remove_seq(&wid, seq);
                     }
                 }
-                geom.lock().unwrap().mark_completed(&wid, seq);
+                geom.lock().unwrap().mark_move_completed(&wid, seq);
             },
         );
         self.inspect_window(window_id)
