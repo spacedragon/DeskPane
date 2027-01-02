@@ -6,7 +6,7 @@
 
 #![cfg(windows)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -65,52 +65,86 @@ const HIGH_INTEGRITY_RID: u32 = 0x3000;
 const LAUNCH_WINDOW_TIMEOUT: Duration = Duration::from_secs(8);
 const FOCUS_ACTIVATION_TIMEOUT: Duration = Duration::from_millis(150);
 
-/// Tracks the latest queued asynchronous move (`SWP_ASYNCWINDOWPOS | SWP_NOSIZE`)
-/// per window so a subsequent resize before the move lands computes work-area
-/// compensation and DPI scaling on the destination monitor instead of writing
-/// the old monitor position back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PendingMove {
-    target_origin: (i32, i32),
-    observed_at_issue: (i32, i32),
+/// Tracks queued asynchronous moves (`SWP_ASYNCWINDOWPOS`) in FIFO order per
+/// window so intermediate moves landing (e.g. A -> B -> C observing B) or an
+/// immediate observation of A during A -> B -> A never discard the final
+/// destination monitor used for resize work-area clamping and DPI estimation.
+#[derive(Debug, Default)]
+struct WindowMoveQueue {
+    queue: VecDeque<(i32, i32)>,
+    last_observed: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
 struct PendingMoveTracker {
-    entries: HashMap<String, PendingMove>,
+    entries: HashMap<String, WindowMoveQueue>,
 }
 
 impl PendingMoveTracker {
     fn target_for(&self, window_id: &str) -> Option<(i32, i32)> {
-        self.entries.get(window_id).map(|m| m.target_origin)
+        self.entries.get(window_id)?.queue.back().copied()
     }
 
     fn record(&mut self, window_id: &str, target_origin: (i32, i32), observed_at_issue: (i32, i32)) {
-        self.entries.insert(
-            window_id.to_string(),
-            PendingMove {
-                target_origin,
-                observed_at_issue,
-            },
-        );
+        let state = self.entries.entry(window_id.to_string()).or_default();
+        if state.last_observed.is_none() {
+            state.last_observed = Some(observed_at_issue);
+        }
+        state.queue.push_back(target_origin);
     }
 
     fn observe(&mut self, window_id: &str, observed: (i32, i32)) {
-        let clear = match self.entries.get(window_id) {
-            Some(m) => {
-                // Keep pending while still observing the pre-move origin. Clear once
-                // the queued move lands OR the user/app moved the window elsewhere.
-                observed == m.target_origin || observed != m.observed_at_issue
+        let remove_entry = if let Some(state) = self.entries.get_mut(window_id) {
+            if state.queue.front() == Some(&observed) {
+                state.queue.pop_front();
+                state.last_observed = Some(observed);
+            } else if state.last_observed != Some(observed) {
+                // Only consider skipping ahead when the observed origin actually changed
+                // (so an immediate observation of A during A -> B -> A cannot drain [B, A]).
+                if let Some(idx) = state.queue.iter().position(|&t| t == observed) {
+                    state.queue.drain(0..=idx);
+                }
+                state.last_observed = Some(observed);
             }
-            None => false,
+            state.queue.is_empty()
+        } else {
+            false
         };
-        if clear {
+        if remove_entry {
             self.entries.remove(window_id);
         }
     }
 
     fn remove(&mut self, window_id: &str) {
         self.entries.remove(window_id);
+    }
+}
+
+/// Tracks the latest requested visible size and the frame insets used when the
+/// resize was issued so a settled mixed-DPI transition can remeasure and correct
+/// any remaining inset mismatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingSizeCorrection {
+    desired_vis: (u32, u32),
+    issued_insets: (i32, i32, i32, i32),
+    retries_left: u8,
+}
+
+impl PendingSizeCorrection {
+    fn needs_correction(
+        &self,
+        observed_insets: (i32, i32, i32, i32),
+        observed_vis: (u32, u32),
+    ) -> bool {
+        self.retries_left > 0
+            && observed_insets != self.issued_insets
+            && (observed_vis.0.abs_diff(self.desired_vis.0) >= 2
+                || observed_vis.1.abs_diff(self.desired_vis.1) >= 2)
+    }
+
+    fn is_satisfied(&self, observed_vis: (u32, u32)) -> bool {
+        observed_vis.0.abs_diff(self.desired_vis.0) < 2
+            && observed_vis.1.abs_diff(self.desired_vis.1) < 2
     }
 }
 
@@ -123,10 +157,24 @@ enum FocusDispatchOutcome {
 
 type FocusJob = Box<dyn FnOnce() + Send>;
 
+#[derive(Clone)]
+struct FocusCancelToken {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    expected_gen: u64,
+}
+
+impl FocusCancelToken {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+            || self.generation.load(std::sync::atomic::Ordering::Acquire) != self.expected_gen
+    }
+}
+
 /// Single-slot bounded worker for Win32 foreground activation so a window that
 /// stalls *after* the responsiveness probe can neither stall `handoff_mu` nor
-/// leak unbounded activation threads. Timed-out jobs are marked cancelled so
-/// they cannot take focus after control changes hands.
+/// leak unbounded activation threads. Timed-out or invalidated jobs are cancelled
+/// so they cannot take focus after control changes hands.
 struct BoundedFocusRunner {
     busy: Arc<std::sync::atomic::AtomicBool>,
     generation: Arc<std::sync::atomic::AtomicU64>,
@@ -170,7 +218,7 @@ impl BoundedFocusRunner {
     fn run(
         &self,
         timeout: Duration,
-        job: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) + Send + 'static,
+        job: impl FnOnce(FocusCancelToken) + Send + 'static,
     ) -> FocusDispatchOutcome {
         let my_gen = self
             .generation
@@ -189,15 +237,17 @@ impl BoundedFocusRunner {
             return FocusDispatchOutcome::Busy;
         }
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let job_cancelled = cancelled.clone();
-        let current_gen = self.generation.clone();
+        let token = FocusCancelToken {
+            cancelled: cancelled.clone(),
+            generation: self.generation.clone(),
+            expected_gen: my_gen,
+        };
+        let worker_token = token.clone();
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
         let sender = self.ensure_sender();
         let sent = sender.send(Box::new(move || {
-            if !job_cancelled.load(std::sync::atomic::Ordering::Acquire)
-                && current_gen.load(std::sync::atomic::Ordering::Acquire) == my_gen
-            {
-                job(job_cancelled);
+            if !worker_token.is_cancelled() {
+                job(worker_token);
             }
             let _ = done_tx.send(());
         }));
@@ -232,6 +282,7 @@ pub struct WindowsRemoteAppBackend {
     service_mode: bool,
     catalog_cache: Mutex<HashMap<String, CatalogTarget>>,
     pending_moves: Mutex<PendingMoveTracker>,
+    pending_size_corrections: Mutex<HashMap<String, PendingSizeCorrection>>,
     focus_runner: BoundedFocusRunner,
 }
 
@@ -241,7 +292,115 @@ impl WindowsRemoteAppBackend {
             service_mode,
             catalog_cache: Mutex::new(HashMap::new()),
             pending_moves: Mutex::new(PendingMoveTracker::default()),
+            pending_size_corrections: Mutex::new(HashMap::new()),
             focus_runner: BoundedFocusRunner::new(),
+        }
+    }
+
+    fn clear_window_pending(&self, window_id: &str) {
+        self.pending_moves.lock().unwrap().remove(window_id);
+        self.pending_size_corrections
+            .lock()
+            .unwrap()
+            .remove(window_id);
+    }
+
+    /// Re-measures a window after queued moves settle and issues a bounded
+    /// corrective resize if destination DPI changed the actual DWM frame insets.
+    fn maybe_correct_size_after_dpi_change(&self, window_id: &str, raw_hwnd: HWND) {
+        if self
+            .pending_moves
+            .lock()
+            .unwrap()
+            .target_for(window_id)
+            .is_some()
+        {
+            return;
+        }
+        let pending = self
+            .pending_size_corrections
+            .lock()
+            .unwrap()
+            .get(window_id)
+            .copied();
+        let Some(entry) = pending else {
+            return;
+        };
+        unsafe {
+            if IsIconic(raw_hwnd) != 0 || IsZoomed(raw_hwnd) != 0 {
+                return;
+            }
+            let Some((raw_rect, vis_rect)) = read_window_rects(raw_hwnd) else {
+                return;
+            };
+            let observed_vis = (
+                (vis_rect.right - vis_rect.left).max(0) as u32,
+                (vis_rect.bottom - vis_rect.top).max(0) as u32,
+            );
+            if entry.is_satisfied(observed_vis) {
+                self.pending_size_corrections
+                    .lock()
+                    .unwrap()
+                    .remove(window_id);
+                return;
+            }
+            let cur_insets = (
+                vis_rect.left - raw_rect.left,
+                vis_rect.top - raw_rect.top,
+                (raw_rect.right - raw_rect.left) - (vis_rect.right - vis_rect.left),
+                (raw_rect.bottom - raw_rect.top) - (vis_rect.bottom - vis_rect.top),
+            );
+            if !entry.needs_correction(cur_insets, observed_vis) {
+                if entry.retries_left == 0 {
+                    self.pending_size_corrections
+                        .lock()
+                        .unwrap()
+                        .remove(window_id);
+                }
+                return;
+            }
+            let (source_dpi_scale, dest_dpi_scale, work_area) =
+                query_resize_monitor_info(raw_hwnd, None);
+            let plan = compute_compensated_resize_rect(ResizeContext {
+                raw: raw_rect,
+                vis: vis_rect,
+                work_area,
+                req_width: entry.desired_vis.0,
+                req_height: entry.desired_vis.1,
+                source_dpi_scale,
+                dest_dpi_scale,
+                pending_origin: None,
+            });
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            if !plan.move_origin {
+                flags |= SWP_NOMOVE;
+            }
+            if SetWindowPos(
+                raw_hwnd,
+                null_mut(),
+                plan.x,
+                plan.y,
+                plan.width,
+                plan.height,
+                flags,
+            ) != 0
+            {
+                if plan.move_origin {
+                    self.pending_moves.lock().unwrap().record(
+                        window_id,
+                        (plan.clamped_vis_x, plan.clamped_vis_y),
+                        (vis_rect.left, vis_rect.top),
+                    );
+                }
+                self.pending_size_corrections.lock().unwrap().insert(
+                    window_id.to_string(),
+                    PendingSizeCorrection {
+                        desired_vis: (plan.target_vis_w, plan.target_vis_h),
+                        issued_insets: cur_insets,
+                        retries_left: entry.retries_left.saturating_sub(1),
+                    },
+                );
+            }
         }
     }
 
@@ -396,24 +555,24 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let (hwnd, expected_pid, expected_ctime) = match parse_window_id(window_id) {
             Some(parsed) => parsed,
             None => {
-                self.pending_moves.lock().unwrap().remove(window_id);
+                self.clear_window_pending(window_id);
                 return None;
             }
         };
         let raw_hwnd = hwnd as usize as HWND;
         unsafe {
             if IsWindow(raw_hwnd) == 0 {
-                self.pending_moves.lock().unwrap().remove(window_id);
+                self.clear_window_pending(window_id);
                 return None;
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(raw_hwnd, &mut pid);
             if pid != expected_pid {
-                self.pending_moves.lock().unwrap().remove(window_id);
+                self.clear_window_pending(window_id);
                 return None;
             }
             if process_creation_time(pid) != expected_ctime {
-                self.pending_moves.lock().unwrap().remove(window_id);
+                self.clear_window_pending(window_id);
                 return None;
             }
         }
@@ -462,6 +621,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             .lock()
             .unwrap()
             .observe(window_id, (info.x, info.y));
+        self.maybe_correct_size_after_dpi_change(window_id, raw_hwnd);
 
         Some(WindowInspection {
             info,
@@ -591,11 +751,10 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         // Run potentially blocking Win32 activation calls on a single-slot bounded worker so a
         // target that stalls after the probe cannot hold `handoff_mu` indefinitely or steal focus
         // after timeout/handoff.
-        let _ = self.focus_runner.run(FOCUS_ACTIVATION_TIMEOUT, move |cancelled| unsafe {
+        let _ = self.focus_runner.run(FOCUS_ACTIVATION_TIMEOUT, move |token| unsafe {
             let target = hwnd_val as HWND;
             let fg = fg_val as HWND;
-            let is_cancelled = || cancelled.load(std::sync::atomic::Ordering::Acquire);
-            if is_cancelled() || IsWindow(target) == 0 {
+            if token.is_cancelled() || IsWindow(target) == 0 {
                 return;
             }
             let mut fg_pid = 0u32;
@@ -604,7 +763,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             } else {
                 0
             };
-            if is_cancelled() {
+            if token.is_cancelled() {
                 return;
             }
             if can_attach && fg_tid != 0 {
@@ -614,20 +773,20 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 } else {
                     false
                 };
-                if !is_cancelled() {
+                if !token.is_cancelled() {
                     let _ = BringWindowToTop(target);
                 }
-                if !is_cancelled() {
+                if !token.is_cancelled() {
                     let _ = SetForegroundWindow(target);
                 }
                 if attached {
                     let _ = AttachThreadInput(cur_tid, fg_tid, 0);
                 }
             } else {
-                if !is_cancelled() {
+                if !token.is_cancelled() {
                     let _ = BringWindowToTop(target);
                 }
-                if !is_cancelled() {
+                if !token.is_cancelled() {
                     let _ = SetForegroundWindow(target);
                 }
             }
@@ -635,13 +794,13 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             // If Windows Foreground Lock prevented raising a normal window above other normal
             // windows, lift it non-activatingly via TOPMOST -> NOTOPMOST (still below system
             // topmost dialogs) and retry SetForegroundWindow.
-            if !is_cancelled() && GetForegroundWindow() != target {
+            if !token.is_cancelled() && GetForegroundWindow() != target {
                 let ex_style = GetWindowLongW(target, GWL_EXSTYLE) as u32;
                 if (ex_style & WS_EX_TOPMOST) == 0 {
                     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
                     let _ = SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, flags);
                     let _ = SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-                    if !is_cancelled() {
+                    if !token.is_cancelled() {
                         let _ = SetForegroundWindow(target);
                     }
                 }
@@ -671,58 +830,23 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     .map(|i| i.info)
                     .ok_or_else(|| "deskpane:app_window_closed".into());
             }
-            let mut raw_rect = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetWindowRect(raw_hwnd, &mut raw_rect) == 0 {
+            let Some((raw_rect, vis_rect)) = read_window_rects(raw_hwnd) else {
                 return Err("GetWindowRect failed".into());
-            }
-            let mut vis_rect = raw_rect;
-            let _ = DwmGetWindowAttribute(
-                raw_hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                (&mut vis_rect as *mut RECT).cast(),
-                std::mem::size_of::<RECT>() as u32,
-            );
+            };
             let pending_origin = self.pending_moves.lock().unwrap().target_for(window_id);
-            let monitor = if let Some((px, py)) = pending_origin {
-                MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST)
-            } else {
-                MonitorFromWindow(raw_hwnd, MONITOR_DEFAULTTONEAREST)
-            };
-            let dpi = if !monitor.is_null() {
-                let mut mx = 0u32;
-                let mut my = 0u32;
-                if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut mx, &mut my) == 0 && mx > 0 {
-                    mx
-                } else {
-                    GetDpiForWindow(raw_hwnd)
-                }
-            } else {
-                GetDpiForWindow(raw_hwnd)
-            };
-            let dpi_scale = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
+            let (source_dpi_scale, dest_dpi_scale, work_area) =
+                query_resize_monitor_info(raw_hwnd, pending_origin);
 
-            let mut mon_info: MONITORINFO = std::mem::zeroed();
-            mon_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            let work_area = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mon_info) != 0 {
-                Some(mon_info.rcWork)
-            } else {
-                None
-            };
-
-            let plan = compute_compensated_resize_rect(
-                raw_rect,
-                vis_rect,
+            let plan = compute_compensated_resize_rect(ResizeContext {
+                raw: raw_rect,
+                vis: vis_rect,
                 work_area,
-                width,
-                height,
-                dpi_scale,
+                req_width: width,
+                req_height: height,
+                source_dpi_scale,
+                dest_dpi_scale,
                 pending_origin,
-            );
+            });
             // Always enqueue SWP_ASYNCWINDOWPOS in FIFO order (never skip an equal-size request)
             // so rapid A -> B -> A or delayed queues always converge to the final requested size.
             let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
@@ -742,11 +866,26 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 return Err("SetWindowPos(resize) failed".into());
             }
             if plan.move_origin {
-                self.pending_moves
-                    .lock()
-                    .unwrap()
-                    .record(window_id, (plan.clamped_vis_x, plan.clamped_vis_y), (vis_rect.left, vis_rect.top));
+                self.pending_moves.lock().unwrap().record(
+                    window_id,
+                    (plan.clamped_vis_x, plan.clamped_vis_y),
+                    (vis_rect.left, vis_rect.top),
+                );
             }
+            let cur_insets = (
+                vis_rect.left - raw_rect.left,
+                vis_rect.top - raw_rect.top,
+                (raw_rect.right - raw_rect.left) - (vis_rect.right - vis_rect.left),
+                (raw_rect.bottom - raw_rect.top) - (vis_rect.bottom - vis_rect.top),
+            );
+            self.pending_size_corrections.lock().unwrap().insert(
+                window_id.to_string(),
+                PendingSizeCorrection {
+                    desired_vis: (plan.target_vis_w, plan.target_vis_h),
+                    issued_insets: cur_insets,
+                    retries_left: 2,
+                },
+            );
         }
         self.inspect_window(window_id)
             .map(|i| i.info)
@@ -1224,57 +1363,132 @@ fn should_preserve_foreground_popup(
         && is_explicit_menu_or_dropdown(fg_node)
 }
 
+struct ResizeContext {
+    raw: RECT,
+    vis: RECT,
+    work_area: Option<RECT>,
+    req_width: u32,
+    req_height: u32,
+    source_dpi_scale: f64,
+    dest_dpi_scale: f64,
+    pending_origin: Option<(i32, i32)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResizePlan {
     x: i32,
     y: i32,
     width: i32,
     height: i32,
+    target_vis_w: u32,
+    target_vis_h: u32,
     clamped_vis_x: i32,
     clamped_vis_y: i32,
     move_origin: bool,
 }
 
+unsafe fn read_window_rects(raw_hwnd: HWND) -> Option<(RECT, RECT)> {
+    let mut raw_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetWindowRect(raw_hwnd, &mut raw_rect) == 0 {
+        return None;
+    }
+    let mut vis_rect = raw_rect;
+    let _ = DwmGetWindowAttribute(
+        raw_hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        (&mut vis_rect as *mut RECT).cast(),
+        std::mem::size_of::<RECT>() as u32,
+    );
+    Some((raw_rect, vis_rect))
+}
+
+unsafe fn query_resize_monitor_info(
+    raw_hwnd: HWND,
+    pending_origin: Option<(i32, i32)>,
+) -> (f64, f64, Option<RECT>) {
+    let src_dpi = GetDpiForWindow(raw_hwnd);
+    let source_dpi_scale = if src_dpi > 0 {
+        f64::from(src_dpi) / 96.0
+    } else {
+        1.0
+    };
+    let monitor = if let Some((px, py)) = pending_origin {
+        MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST)
+    } else {
+        MonitorFromWindow(raw_hwnd, MONITOR_DEFAULTTONEAREST)
+    };
+    let dest_dpi = if !monitor.is_null() {
+        let mut mx = 0u32;
+        let mut my = 0u32;
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut mx, &mut my) == 0 && mx > 0 {
+            mx
+        } else {
+            src_dpi
+        }
+    } else {
+        src_dpi
+    };
+    let dest_dpi_scale = if dest_dpi > 0 {
+        f64::from(dest_dpi) / 96.0
+    } else {
+        source_dpi_scale
+    };
+    let mut mon_info: MONITORINFO = std::mem::zeroed();
+    mon_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let work_area = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mon_info) != 0 {
+        Some(mon_info.rcWork)
+    } else {
+        None
+    };
+    (source_dpi_scale, dest_dpi_scale, work_area)
+}
+
 /// Compensates requested visible client bounds for DWM invisible shadow frame
-/// margins, clamps the size to the destination monitor work area, and pulls the
-/// origin back inside that work area when growing would push an edge off-screen.
+/// margins, scales measured insets by `dest_dpi_scale / source_dpi_scale` when
+/// moving across mixed-DPI monitors, clamps the size to the destination monitor
+/// work area, and pulls the origin back inside that work area when growing would
+/// push an edge off-screen.
 ///
 /// Never skips an equal-size request so queued asynchronous (`SWP_ASYNCWINDOWPOS`)
 /// resizes (e.g. A -> B -> A, immediate observation, or delays) always converge
 /// to the last requested size in FIFO order.
 /// When `pending_origin` is `Some`, anchors clamping to that destination instead
 /// of the stale pre-move position so cross-monitor moves are never overwritten.
-fn compute_compensated_resize_rect(
-    raw: RECT,
-    vis: RECT,
-    work_area: Option<RECT>,
-    req_width: u32,
-    req_height: u32,
-    dpi_scale: f64,
-    pending_origin: Option<(i32, i32)>,
-) -> ResizePlan {
-    let raw_w = (raw.right - raw.left).max(0);
-    let raw_h = (raw.bottom - raw.top).max(0);
-    let vis_w = (vis.right - vis.left).max(0);
-    let vis_h = (vis.bottom - vis.top).max(0);
+fn compute_compensated_resize_rect(ctx: ResizeContext) -> ResizePlan {
+    let raw_w = (ctx.raw.right - ctx.raw.left).max(0);
+    let raw_h = (ctx.raw.bottom - ctx.raw.top).max(0);
+    let vis_w = (ctx.vis.right - ctx.vis.left).max(0);
+    let vis_h = (ctx.vis.bottom - ctx.vis.top).max(0);
 
-    let max_shadow = ((32.0 * dpi_scale.max(1.0)).ceil() as i32).max(24);
-    let border_w = (raw_w - vis_w).clamp(0, max_shadow);
-    let border_h = (raw_h - vis_h).clamp(0, max_shadow);
-    let left_inset = (vis.left - raw.left).clamp(0, max_shadow);
-    let top_inset = (vis.top - raw.top).clamp(0, max_shadow);
+    let src_scale = ctx.source_dpi_scale.max(0.5);
+    let dst_scale = ctx.dest_dpi_scale.max(0.5);
+    let inset_ratio = dst_scale / src_scale;
+    let scale_inset = |px: i32| ((f64::from(px.max(0)) * inset_ratio).round() as i32).max(0);
 
-    let (max_vis_w, max_vis_h) = work_area.map_or((req_width as i32, req_height as i32), |wa| {
-        ((wa.right - wa.left).max(160), (wa.bottom - wa.top).max(120))
-    });
-    let target_vis_w = (req_width as i32).clamp(160, max_vis_w);
-    let target_vis_h = (req_height as i32).clamp(120, max_vis_h);
+    let max_shadow = ((32.0 * dst_scale.max(1.0)).ceil() as i32).max(24);
+    let border_w = scale_inset(raw_w - vis_w).clamp(0, max_shadow);
+    let border_h = scale_inset(raw_h - vis_h).clamp(0, max_shadow);
+    let left_inset = scale_inset(ctx.vis.left - ctx.raw.left).clamp(0, max_shadow);
+    let top_inset = scale_inset(ctx.vis.top - ctx.raw.top).clamp(0, max_shadow);
 
-    let (anchor_x, anchor_y) = pending_origin.unwrap_or((vis.left, vis.top));
+    let (max_vis_w, max_vis_h) = ctx
+        .work_area
+        .map_or((ctx.req_width as i32, ctx.req_height as i32), |wa| {
+            ((wa.right - wa.left).max(160), (wa.bottom - wa.top).max(120))
+        });
+    let target_vis_w = (ctx.req_width as i32).clamp(160, max_vis_w);
+    let target_vis_h = (ctx.req_height as i32).clamp(120, max_vis_h);
+
+    let (anchor_x, anchor_y) = ctx.pending_origin.unwrap_or((ctx.vis.left, ctx.vis.top));
     let mut desired_vis_left = anchor_x;
     let mut desired_vis_top = anchor_y;
     let mut move_origin = false;
-    if let Some(wa) = work_area {
+    if let Some(wa) = ctx.work_area {
         if desired_vis_left < wa.left {
             desired_vis_left = wa.left;
             move_origin = true;
@@ -1296,9 +1510,24 @@ fn compute_compensated_resize_rect(
         y: desired_vis_top - top_inset,
         width: target_vis_w + border_w,
         height: target_vis_h + border_h,
+        target_vis_w: target_vis_w as u32,
+        target_vis_h: target_vis_h as u32,
         clamped_vis_x: desired_vis_left,
         clamped_vis_y: desired_vis_top,
         move_origin,
+    }
+}
+
+fn run_spawn_with_cleanup(
+    spawn: impl FnOnce() -> (i32, u32),
+    cleanup: impl FnOnce(),
+) -> Result<(), LaunchError> {
+    let (ok, err) = spawn();
+    cleanup();
+    if ok == 0 {
+        Err(map_spawn_error_code(err))
+    } else {
+        Ok(())
     }
 }
 
@@ -1566,26 +1795,31 @@ fn spawn_authorized_target(target: &CatalogTarget, service_mode: bool) -> Result
             let has_env = CreateEnvironmentBlock(&mut env, user_token, 0) != 0;
             let mut desktop = wide("winsta0\\default");
             si.lpDesktop = desktop.as_mut_ptr();
-            let ok = CreateProcessAsUserW(
-                user_token,
-                app_wide.as_ptr(),
-                cmd_wide.as_mut_ptr(),
-                null(),
-                null(),
-                0,
-                CREATE_UNICODE_ENVIRONMENT,
-                if has_env { env } else { null() },
-                work_ptr,
-                &si,
-                &mut pi,
-            );
-            if has_env {
-                let _ = DestroyEnvironmentBlock(env);
-            }
-            CloseHandle(user_token);
-            if ok == 0 {
-                return Err(map_spawn_error_code(GetLastError()));
-            }
+            run_spawn_with_cleanup(
+                || {
+                    let ok = CreateProcessAsUserW(
+                        user_token,
+                        app_wide.as_ptr(),
+                        cmd_wide.as_mut_ptr(),
+                        null(),
+                        null(),
+                        0,
+                        CREATE_UNICODE_ENVIRONMENT,
+                        if has_env { env } else { null() },
+                        work_ptr,
+                        &si,
+                        &mut pi,
+                    );
+                    let err = if ok == 0 { GetLastError() } else { 0 };
+                    (ok, err)
+                },
+                || {
+                    if has_env {
+                        let _ = DestroyEnvironmentBlock(env);
+                    }
+                    CloseHandle(user_token);
+                },
+            )?;
         }
     } else {
         let ok = unsafe {
@@ -1669,7 +1903,16 @@ mod tests {
         let raw = RECT { left: 0, top: 0, right: 2560, bottom: 1344 };
         let vis = RECT { left: 10, top: 0, right: 2550, bottom: 1334 };
         let wa = RECT { left: 0, top: 0, right: 3840, bottom: 2064 };
-        let plan = compute_compensated_resize_rect(raw, vis, Some(wa), 820, 560, 2.0, None);
+        let plan = compute_compensated_resize_rect(ResizeContext {
+            raw,
+            vis,
+            work_area: Some(wa),
+            req_width: 820,
+            req_height: 560,
+            source_dpi_scale: 2.0,
+            dest_dpi_scale: 2.0,
+            pending_origin: None,
+        });
         assert_eq!(plan.width, 840);
         assert_eq!(plan.height, 570);
         assert!(!plan.move_origin);
@@ -1677,7 +1920,16 @@ mod tests {
         // When growing near the right/bottom edge, shift origin back inside work area.
         let edge_raw = RECT { left: 3200, top: 1600, right: 3820, bottom: 2050 };
         let edge_vis = RECT { left: 3210, top: 1600, right: 3810, bottom: 2040 };
-        let edge = compute_compensated_resize_rect(edge_raw, edge_vis, Some(wa), 1000, 800, 2.0, None);
+        let edge = compute_compensated_resize_rect(ResizeContext {
+            raw: edge_raw,
+            vis: edge_vis,
+            work_area: Some(wa),
+            req_width: 1000,
+            req_height: 800,
+            source_dpi_scale: 2.0,
+            dest_dpi_scale: 2.0,
+            pending_origin: None,
+        });
         assert!(edge.move_origin);
         assert_eq!(edge.x, 2830);
         assert_eq!(edge.y, 1264);
@@ -1685,7 +1937,16 @@ mod tests {
         assert_eq!(edge.height, 810);
 
         // Equal-size requests are never skipped so queued async resizes stay FIFO-ordered.
-        let same = compute_compensated_resize_rect(raw, vis, Some(wa), 2540, 1334, 2.0, None);
+        let same = compute_compensated_resize_rect(ResizeContext {
+            raw,
+            vis,
+            work_area: Some(wa),
+            req_width: 2540,
+            req_height: 1334,
+            source_dpi_scale: 2.0,
+            dest_dpi_scale: 2.0,
+            pending_origin: None,
+        });
         assert_eq!(same.width, 2560);
         assert_eq!(same.height, 1344);
         assert!(!same.move_origin);
@@ -1693,52 +1954,137 @@ mod tests {
 
     #[test]
     fn pending_move_is_preserved_across_cross_monitor_resize_with_different_dpi() {
-        // Window is still observed on Monitor 1 (0..1920, 100% DPI), while an async move
-        // to Monitor 2 (1920..5760, 200% DPI) is queued at (4900, 100).
+        // Window is still observed on Monitor 1 (0..1920, 100% DPI), while async moves
+        // to B (2200, 100) and then C (4900, 100) on Monitor 2 (1920..5760, 200% DPI) are queued.
         let raw_old = RECT { left: 100, top: 100, right: 916, bottom: 708 };
         let vis_old = RECT { left: 108, top: 100, right: 908, bottom: 700 };
         let dest_wa = RECT { left: 1920, top: 0, right: 5760, bottom: 2064 };
         let mut moves = PendingMoveTracker::default();
+        moves.record("win:1", (2200, 100), (108, 100));
         moves.record("win:1", (4900, 100), (108, 100));
 
-        // Observing the stale pre-move origin keeps the pending destination intact.
+        // Observing the stale pre-move origin A keeps C intact.
         moves.observe("win:1", (108, 100));
         assert_eq!(moves.target_for("win:1"), Some((4900, 100)));
 
-        // Resize fits on Monitor 2 without clamping: keep SWP_NOMOVE so the queued move lands.
-        let fit = compute_compensated_resize_rect(
-            raw_old,
-            vis_old,
-            Some(dest_wa),
-            800,
-            600,
-            2.0,
-            moves.target_for("win:1"),
-        );
-        assert!(!fit.move_origin);
+        // Intermediate move B landing pops only B and MUST preserve C!
+        moves.observe("win:1", (2200, 100));
+        assert_eq!(moves.target_for("win:1"), Some((4900, 100)));
 
-        // Resize exceeds Monitor 2 right edge: clamp against Monitor 2 (NOT Monitor 1!).
-        let clamped = compute_compensated_resize_rect(
-            raw_old,
-            vis_old,
-            Some(dest_wa),
-            1200,
-            800,
-            2.0,
-            moves.target_for("win:1"),
-        );
+        // Resize fits on Monitor 2 without clamping: keep SWP_NOMOVE so the queued move lands.
+        let fit = compute_compensated_resize_rect(ResizeContext {
+            raw: raw_old,
+            vis: vis_old,
+            work_area: Some(dest_wa),
+            req_width: 800,
+            req_height: 600,
+            source_dpi_scale: 1.0,
+            dest_dpi_scale: 2.0,
+            pending_origin: moves.target_for("win:1"),
+        });
+        assert!(!fit.move_origin);
+        assert_eq!(fit.width, 832);
+        assert_eq!(fit.height, 616);
+
+        // Resize exceeds Monitor 2 right edge: clamp against Monitor 2 with 200% scaled insets.
+        let clamped = compute_compensated_resize_rect(ResizeContext {
+            raw: raw_old,
+            vis: vis_old,
+            work_area: Some(dest_wa),
+            req_width: 1200,
+            req_height: 800,
+            source_dpi_scale: 1.0,
+            dest_dpi_scale: 2.0,
+            pending_origin: moves.target_for("win:1"),
+        });
         assert!(clamped.move_origin);
         assert_eq!(clamped.clamped_vis_x, 4560);
         assert_eq!(clamped.clamped_vis_y, 100);
-        assert_eq!(clamped.x, 4552);
-        moves.record("win:1", (clamped.clamped_vis_x, clamped.clamped_vis_y), (108, 100));
+        assert_eq!(clamped.x, 4544);
+        assert_eq!(clamped.width, 1232);
+        assert_eq!(clamped.height, 816);
+        moves.record("win:1", (clamped.clamped_vis_x, clamped.clamped_vis_y), (2200, 100));
 
-        // Once the move arrives (or user moves the window elsewhere), pending clears.
+        // C landing pops C and keeps the clamped destination; clamped landing clears the queue.
+        moves.observe("win:1", (4900, 100));
+        assert_eq!(moves.target_for("win:1"), Some((4560, 100)));
         moves.observe("win:1", (4560, 100));
         assert_eq!(moves.target_for("win:1"), None);
-        moves.record("win:1", (3000, 200), (100, 100));
-        moves.observe("win:1", (500, 500));
+
+        // Return to A while B is pending: immediate observation of A must NOT drain [B, A].
+        moves.record("win:1", (2200, 100), (108, 100));
+        moves.record("win:1", (108, 100), (108, 100));
+        moves.observe("win:1", (108, 100));
+        assert_eq!(moves.target_for("win:1"), Some((108, 100)));
+        moves.observe("win:1", (2200, 100));
+        assert_eq!(moves.target_for("win:1"), Some((108, 100)));
+        moves.observe("win:1", (108, 100));
         assert_eq!(moves.target_for("win:1"), None);
+    }
+
+    #[test]
+    fn mixed_dpi_resize_scales_insets_in_both_directions_and_corrects_after_settle() {
+        let wa_200 = RECT { left: 1920, top: 0, right: 5760, bottom: 2064 };
+        let wa_100 = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+
+        // 100% -> 200%: 16px horizontal inset scales to 32px near the right work-area edge.
+        let grow = compute_compensated_resize_rect(ResizeContext {
+            raw: RECT { left: 100, top: 100, right: 916, bottom: 708 },
+            vis: RECT { left: 108, top: 100, right: 908, bottom: 700 },
+            work_area: Some(wa_200),
+            req_width: 800,
+            req_height: 600,
+            source_dpi_scale: 1.0,
+            dest_dpi_scale: 2.0,
+            pending_origin: Some((5200, 100)),
+        });
+        assert!(grow.move_origin);
+        assert_eq!(grow.clamped_vis_x, 4960);
+        assert_eq!(grow.x, 4944);
+        assert_eq!(grow.width, 832);
+        assert_eq!(grow.height, 616);
+
+        // 200% -> 100%: 32px horizontal inset shrinks to 16px near the right work-area edge.
+        let shrink = compute_compensated_resize_rect(ResizeContext {
+            raw: RECT { left: 2000, top: 100, right: 2832, bottom: 716 },
+            vis: RECT { left: 2016, top: 100, right: 2816, bottom: 700 },
+            work_area: Some(wa_100),
+            req_width: 800,
+            req_height: 600,
+            source_dpi_scale: 2.0,
+            dest_dpi_scale: 1.0,
+            pending_origin: Some((1500, 100)),
+        });
+        assert!(shrink.move_origin);
+        assert_eq!(shrink.clamped_vis_x, 1120);
+        assert_eq!(shrink.x, 1112);
+        assert_eq!(shrink.width, 816);
+        assert_eq!(shrink.height, 608);
+
+        // If the destination app actually applies non-linear insets (e.g. 40px instead of 32px),
+        // the settled post-move correction triggers once and clears once visible size matches.
+        let corr = PendingSizeCorrection {
+            desired_vis: (800, 600),
+            issued_insets: (8, 0, 16, 8),
+            retries_left: 2,
+        };
+        assert!(corr.needs_correction((20, 0, 40, 20), (776, 588)));
+        assert!(!corr.needs_correction((8, 0, 16, 8), (776, 588)));
+        assert!(corr.is_satisfied((800, 600)));
+    }
+
+    #[test]
+    fn service_launch_error_survives_cleanup_clobbering_last_error() {
+        let res = run_spawn_with_cleanup(
+            || (0, ERROR_ELEVATION_REQUIRED),
+            || unsafe {
+                windows_sys::Win32::Foundation::SetLastError(0);
+            },
+        );
+        assert!(matches!(
+            res,
+            Err(LaunchError::Restricted(ref reason)) if reason == "deskpane:app_window_elevated"
+        ));
     }
 
     fn test_window_node(hwnd: u64, pid: u32, tid: u32, class_name: &str, title: &str) -> WindowNode {
@@ -1792,18 +2138,25 @@ mod tests {
     #[test]
     fn focus_worker_returns_promptly_and_cancels_stale_activation_after_timeout() {
         let runner = BoundedFocusRunner::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let took_focus_after_timeout = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = took_focus_after_timeout.clone();
         let started = Instant::now();
-        let outcome = runner.run(Duration::from_millis(40), move |cancelled| {
+        let outcome = runner.run(Duration::from_millis(80), move |token| {
+            // Simulate an in-progress native operation already running when handoff occurs.
+            let _ = entered_tx.send(());
             let _ = release_rx.recv_timeout(Duration::from_secs(2));
-            if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            if !token.is_cancelled() {
                 flag.store(true, std::sync::atomic::Ordering::Release);
             }
         });
+        assert!(entered_rx.recv_timeout(Duration::from_millis(500)).is_ok());
         assert_eq!(outcome, FocusDispatchOutcome::TimedOut);
         assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Simulate ownership handoff invalidating any in-progress focus token.
+        runner.invalidate();
 
         // While stalled, another call fails fast without spawning extra threads.
         assert_eq!(
@@ -1811,7 +2164,7 @@ mod tests {
             FocusDispatchOutcome::Busy
         );
 
-        // Once released, the cancelled job must NOT execute focus activation,
+        // Once released, the cancelled job must NOT execute post-op focus activation,
         // and subsequent activations work normally.
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);

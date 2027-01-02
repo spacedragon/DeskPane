@@ -5971,3 +5971,223 @@ async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states(
     assert_eq!(seen_b2, size_b);
     assert!(delayed.queued.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn delayed_async_move_preserves_final_destination_across_intermediate_and_return() {
+    use deskpane_host::remote_app::LaunchError;
+    use std::collections::VecDeque;
+
+    enum QueuedOp {
+        Move(i32, i32),
+        Resize(u32, u32),
+    }
+
+    struct DelayedMoveResizeBackend {
+        inner: MockRemoteAppBackend,
+        queued: Mutex<VecDeque<QueuedOp>>,
+        pending_origins: Mutex<VecDeque<(i32, i32)>>,
+        last_observed: Mutex<Option<(i32, i32)>>,
+    }
+
+    impl DelayedMoveResizeBackend {
+        fn new() -> Self {
+            Self {
+                inner: MockRemoteAppBackend::with_sample_apps(),
+                queued: Mutex::new(VecDeque::new()),
+                pending_origins: Mutex::new(VecDeque::new()),
+                last_observed: Mutex::new(None),
+            }
+        }
+
+        fn apply_next(&self, window_id: &str) -> bool {
+            let Some(op) = self.queued.lock().unwrap().pop_front() else {
+                return false;
+            };
+            match op {
+                QueuedOp::Move(x, y) => {
+                    let _ = self.inner.move_window(window_id, x, y);
+                }
+                QueuedOp::Resize(w, h) => {
+                    let _ = self.inner.resize_window(window_id, w, h);
+                }
+            }
+            true
+        }
+
+        fn observe_origin(&self, origin: (i32, i32)) {
+            let mut pend = self.pending_origins.lock().unwrap();
+            let mut last = self.last_observed.lock().unwrap();
+            if pend.front() == Some(&origin) {
+                pend.pop_front();
+                *last = Some(origin);
+            } else if *last != Some(origin) {
+                if let Some(idx) = pend.iter().position(|&t| t == origin) {
+                    pend.drain(0..=idx);
+                }
+                *last = Some(origin);
+            }
+        }
+    }
+
+    impl RemoteAppBackend for DelayedMoveResizeBackend {
+        fn supported(&self) -> bool {
+            self.inner.supported()
+        }
+        fn process_audio_supported(&self) -> bool {
+            self.inner.process_audio_supported()
+        }
+        fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String> {
+            self.inner.list_catalog()
+        }
+        fn list_windows(&self) -> Result<Vec<deskpane_protocol::RemoteWindowInfo>, String> {
+            self.inner.list_windows()
+        }
+        fn launch_app(&self, app_id: &str) -> Result<deskpane_protocol::RemoteWindowInfo, LaunchError> {
+            self.inner.launch_app(app_id)
+        }
+        fn inspect_window(&self, window_id: &str) -> Option<deskpane_host::remote_app::WindowInspection> {
+            let insp = self.inner.inspect_window(window_id)?;
+            self.observe_origin((insp.info.x, insp.info.y));
+            Some(insp)
+        }
+        fn hit_test(&self, window_id: &str, x: i32, y: i32) -> deskpane_host::remote_app::HitTestOutcome {
+            self.inner.hit_test(window_id, x, y)
+        }
+        fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
+            self.inner.focus_window(window_id, restore)
+        }
+        fn resize_window(
+            &self,
+            window_id: &str,
+            width: u32,
+            height: u32,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            let cur = self
+                .inner
+                .inspect_window(window_id)
+                .ok_or_else(|| "deskpane:app_window_closed".to_string())?
+                .info;
+            self.queued.lock().unwrap().push_back(QueuedOp::Resize(width, height));
+            Ok(cur)
+        }
+        fn move_window(
+            &self,
+            window_id: &str,
+            x: i32,
+            y: i32,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            let cur = self
+                .inner
+                .inspect_window(window_id)
+                .ok_or_else(|| "deskpane:app_window_closed".to_string())?
+                .info;
+            let mut last = self.last_observed.lock().unwrap();
+            if last.is_none() {
+                *last = Some((cur.x, cur.y));
+            }
+            drop(last);
+            self.pending_origins.lock().unwrap().push_back((x, y));
+            self.queued.lock().unwrap().push_back(QueuedOp::Move(x, y));
+            Ok(cur)
+        }
+        fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
+            self.inner.request_quit_window(window_id)
+        }
+    }
+
+    let wid = "win:00001000:4100:1";
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path().to_path_buf()).unwrap();
+    let mut state = HostState::default();
+    state.paired_clients.push(PairedClient {
+        kind: deskpane_protocol::code::Kind::App,
+        client_id: "mac-a".into(),
+        client_name: "Mac A".into(),
+        auth_token: "tok-a".into(),
+        clipboard_enabled: true,
+        terminal_enabled: true,
+        file_transfer_enabled: true,
+        gamepad_enabled: true,
+        gamepad_revision: 0,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let delayed = Arc::new(DelayedMoveResizeBackend::new());
+    let mut rt = HostRuntime::new(store, state, desktop, None);
+    rt.remote_app_backend = delayed.clone();
+    let rt = Arc::new(rt);
+
+    let mut s = spawn_session(rt);
+    write_message(
+        &mut s,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: wid.into(),
+                },
+                stream_id: Some(1),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w) = recv(&mut s).await else {
+        panic!("expected Welcome");
+    };
+    let sid = w.remote_app.unwrap().stream_id;
+    let origin_a = {
+        let info = delayed.inner.inspect_window(wid).unwrap().info;
+        (info.x, info.y)
+    };
+    let origin_b = (1200, 120);
+    let origin_c = (2400, 160);
+
+    // Queue moves A -> B -> C while still observing A.
+    let _ = delayed.move_window(wid, origin_b.0, origin_b.1).unwrap();
+    let _ = delayed.move_window(wid, origin_c.0, origin_c.1).unwrap();
+
+    // Apply ONLY B and publish its bounds: final destination C must remain pending.
+    assert!(delayed.apply_next(wid));
+    let seen_b = loop {
+        if let MessageBody::RemoteAppState(u) = recv(&mut s).await {
+            let win = u.window.unwrap();
+            if (win.x, win.y) == origin_b {
+                break (win.x, win.y);
+            }
+        }
+    };
+    assert_eq!(seen_b, origin_b);
+    assert_eq!(delayed.pending_origins.lock().unwrap().back().copied(), Some(origin_c));
+
+    // Send resize while C is still queued, then drain queue: final state must be at C with resized bounds.
+    write_message(&mut s, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+        stream_id: sid, width: 1024, height: 700,
+    }))).await.unwrap();
+    let _ = recv(&mut s).await;
+    while delayed.apply_next(wid) {}
+    let settled = loop {
+        if let MessageBody::RemoteAppState(u) = recv(&mut s).await {
+            let win = u.window.unwrap();
+            if (win.x, win.y) == origin_c && (win.width, win.height) == (1024, 700) {
+                break (win.x, win.y, win.width, win.height);
+            }
+        }
+    };
+    assert_eq!(settled, (origin_c.0, origin_c.1, 1024, 700));
+    assert!(delayed.pending_origins.lock().unwrap().is_empty());
+
+    // Queue A -> B -> A while observing C -> B -> A: immediate observation of C must not drain pending return.
+    let cur = delayed.inner.inspect_window(wid).unwrap().info;
+    assert_eq!((cur.x, cur.y), origin_c);
+    let _ = delayed.move_window(wid, origin_b.0, origin_b.1).unwrap();
+    let _ = delayed.move_window(wid, origin_a.0, origin_a.1).unwrap();
+    let _ = delayed.inspect_window(wid).unwrap();
+    assert_eq!(delayed.pending_origins.lock().unwrap().back().copied(), Some(origin_a));
+    while delayed.apply_next(wid) {}
+    let final_info = delayed.inspect_window(wid).unwrap().info;
+    assert_eq!((final_info.x, final_info.y), origin_a);
+    assert!(delayed.pending_origins.lock().unwrap().is_empty());
+}
