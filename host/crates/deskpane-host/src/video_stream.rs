@@ -1773,7 +1773,11 @@ impl VideoSink {
                 if acquire.missing_texture {
                     // Retire dependent frames and outstanding repairs without
                     // changing the input binding on this confirmed desktop.
+                    // This is an unconfirmed gap like a media restart:
+                    // anchor the bounded grace period so held input is
+                    // not kept indefinitely without a restart notice.
                     g.invalidate();
+                    g.restart_started.get_or_insert_with(Instant::now);
                 }
                 g.follow_fps(acquire.fps);
                 // Windows reports admission decisions with its capture cadence.
