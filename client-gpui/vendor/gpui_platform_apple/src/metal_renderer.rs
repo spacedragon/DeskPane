@@ -60,7 +60,7 @@ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
 
-// DeskPane modification. A single video surface is observed. Keep only its
+// DeskPane modification. Observe the desktop video surface. Keep only its
 // numeric identity; the scene itself owns the image buffer until submission.
 pub type SurfaceObserver = Arc<dyn Fn(f64) + Send + Sync>;
 pub enum SurfaceEvent {
@@ -69,6 +69,10 @@ pub enum SurfaceEvent {
 }
 pub type SurfaceTrace = Arc<dyn Fn(SurfaceEvent) + Send + Sync>;
 static OBSERVER: Mutex<Option<(usize, SurfaceTrace)>> = Mutex::new(None);
+
+// Independent application windows can be drawn between desktop frames.
+type WindowLookup = fn(usize) -> Option<SurfaceTrace>;
+pub static WINDOW_TRACE: std::sync::OnceLock<WindowLookup> = std::sync::OnceLock::new();
 
 pub fn observe_surface(observer: Option<(usize, SurfaceObserver)>) {
     trace_surface(observer.map(|(id, presented)| {
@@ -541,6 +545,9 @@ impl MetalRenderer {
         let observer = OBSERVER.lock().as_ref().and_then(|(id, cb)| {
             scene.surfaces.iter().any(|s| ptr::from_ref(&*s.image_buffer) as usize == *id)
                 .then(|| cb.clone())
+        }).or_else(|| {
+            let lookup = WINDOW_TRACE.get()?;
+            scene.surfaces.iter().find_map(|s| lookup(ptr::from_ref(&*s.image_buffer) as usize))
         });
         if let Some(cb) = observer.clone() {
             let block = RcBlock::new(move |d: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {

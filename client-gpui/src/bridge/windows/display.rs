@@ -1,6 +1,6 @@
 //! How GPUI shows a `PixelBuffer` and reports that it reached the screen.
 
-use std::{cell::RefCell, sync::Arc};
+use std::sync::Arc;
 
 use super::PixelBuffer;
 use gpui_d3d11::video::VideoSurface;
@@ -23,21 +23,46 @@ impl EarlyFrame {
     pub fn set_frame_rate_range_for_hz(self, _hz: u32) {}
 }
 
-/// The image identity for this frame's size. It changes only with resolution.
-fn identity(frame: &PixelBuffer) -> (Arc<RenderImage>, Arc<VideoSurface>) {
+/// Equal-sized videos in different windows must not share mutable pixels.
+fn identity(frame: &PixelBuffer, window: &mut Window) -> (Arc<RenderImage>, Arc<VideoSurface>) {
     type Identity = (Arc<RenderImage>, Arc<VideoSurface>);
-    thread_local!(static CURRENT: RefCell<Option<Identity>> = const { RefCell::new(None) });
-    CURRENT.with_borrow_mut(|current| {
-        let size = (frame.width, frame.height);
-        if let Some(found) = current.as_ref().filter(|c| c.1.size() == size) {
-            return found.clone();
-        }
-        // The atlas takes its size from the surface. This pixel is never drawn.
-        let pixel = image::Frame::new(image::RgbaImage::new(1, 1));
-        let image = Arc::new(RenderImage::new(vec![pixel]));
-        let surface = VideoSurface::new(image.id, size.0, size.1);
-        current.insert((image, surface)).clone()
+    window.with_global_id("deskpane-video".into(), |id, window| {
+        window.with_element_state(id, |previous: Option<Identity>, _| {
+            let size = (frame.width, frame.height);
+            let current = previous.filter(|c| c.1.size() == size).unwrap_or_else(|| {
+                // The atlas takes its size from the surface. This pixel is never drawn.
+                let pixel = image::Frame::new(image::RgbaImage::new(1, 1));
+                let image = Arc::new(RenderImage::new(vec![pixel]));
+                let surface = VideoSurface::new(image.id, size.0, size.1);
+                (image, surface)
+            });
+            (current.clone(), current)
+        })
     })
+}
+
+// GPUI runs these on the swap chain's UI thread, even if the decoder
+// never produces another frame. A closed window drops the callback.
+fn poll_display(window: &Window, surface: std::sync::Weak<VideoSurface>) {
+    window.on_next_frame(move |window, cx| {
+        let Some(delay) = surface.upgrade().and_then(|s| s.poll()) else { return };
+        if delay.is_zero() {
+            poll_display(window, surface);
+            return;
+        }
+        window.spawn(cx, async move |cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = cx.update(|window, _| {
+                let Some(current) = surface.upgrade() else { return };
+                // A missing submission ID requires a fresh Present. When
+                // only statistics are late, leave the original flip intact.
+                if current.needs_redraw() {
+                    window.refresh();
+                }
+                poll_display(window, surface);
+            });
+        }).detach();
+    });
 }
 
 pub struct VideoElement {
@@ -76,8 +101,11 @@ impl IntoElement for VideoElement {
         let mut element = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let (image, surface) = identity(&frame);
+                let (image, surface) = identity(&frame, window);
                 surface.show(&frame);
+                if surface.begin_poll() {
+                    poll_display(window, Arc::downgrade(&surface));
+                }
                 let size = size(
                     DevicePixels(frame.width as i32),
                     DevicePixels(frame.height as i32),

@@ -11,6 +11,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -69,6 +70,8 @@ pub struct VideoSurface {
     width: u32,
     height: u32,
     current: Mutex<Current>,
+    receipts: Mutex<Weak<SwapChainReceipts>>,
+    polling: std::sync::atomic::AtomicBool,
 }
 
 static SURFACES: Mutex<Option<HashMap<usize, Weak<VideoSurface>>>> = Mutex::new(None);
@@ -80,12 +83,36 @@ impl VideoSurface {
             width,
             height,
             current: Default::default(),
+            receipts: Default::default(),
+            polling: Default::default(),
         });
         let mut map = SURFACES.lock();
         let map = map.get_or_insert_default();
         map.retain(|_, s| s.strong_count() > 0);
         map.insert(id.0, Arc::downgrade(&surface));
         surface
+    }
+
+    pub(crate) fn attach_receipts(&self, receipts: &Arc<SwapChainReceipts>) {
+        *self.receipts.lock() = Arc::downgrade(receipts);
+    }
+
+    /// Arm only one next-frame callback, including on a static final picture.
+    pub fn begin_poll(&self) -> bool {
+        !self.polling.swap(true, Relaxed)
+    }
+
+    /// Zero waits for the next refresh. A positive delay keeps one timer
+    /// armed without continuously waking a static window.
+    pub fn poll(&self) -> Option<Duration> {
+        let receipts = self.receipts.lock().upgrade();
+        let next = receipts.and_then(|r| r.poll());
+        self.polling.store(next.is_some(), Relaxed);
+        next
+    }
+
+    pub fn needs_redraw(&self) -> bool {
+        self.receipts.lock().upgrade().is_some_and(|r| r.queue.lock().needs_redraw)
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -126,11 +153,113 @@ pub(crate) fn atlas_size(surface: &VideoSurface) -> Size<DevicePixels> {
 #[derive(Clone, Copy, Debug)]
 pub enum SurfaceEvent {
     Committed,
+    /// No evidence of which image reached the screen. Never count as an ACK.
+    Unconfirmed,
+    /// Statistics have been missing long enough to tell the user.
+    Delayed,
     /// Seconds on the QueryPerformanceCounter clock.
     Presented(f64),
 }
 pub type SurfaceTrace = Arc<dyn Fn(SurfaceEvent) + Send + Sync>;
 static OBSERVER: Mutex<Option<(usize, SurfaceTrace)>> = Mutex::new(None);
+
+/// The flip queue belongs to a single swap chain. A successful Present(0)
+/// can still be displaced by a later submission before the next refresh.
+#[derive(Default)]
+pub struct PresentQueue {
+    pending: std::collections::VecDeque<(u32, SurfaceTrace)>,
+    polls: u8,
+    needs_redraw: bool,
+}
+
+impl PresentQueue {
+    const FAST_POLLS: u8 = 8;
+
+    pub fn submitted(&mut self, id: Option<u32>, trace: SurfaceTrace) {
+        trace(SurfaceEvent::Committed);
+        let Some(id) = id.filter(|id| *id != 0) else {
+            // No statistic can identify this draw. Retry the draw itself,
+            // never associate its pixels with a previous ID.
+            self.pending.clear();
+            self.needs_redraw = true;
+            self.polls = self.polls.saturating_add(1);
+            trace(self.missing_event());
+            return;
+        };
+        self.needs_redraw = false;
+        if self.pending.len() == 16 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((id, trace));
+    }
+
+    /// A count identifies the *last displayed* present, not a fence for all
+    /// previous submissions. Retire skipped IDs without invoking their traces.
+    pub fn displayed(&mut self, count: Option<u32>, time: f64) -> bool {
+        let Some((_, latest)) = self.pending.back() else { return false };
+        if let Some(index) = self.pending.iter().position(|(id, _)| Some(*id) == count) {
+            let (_, trace) = self.pending.drain(..=index).next_back().unwrap();
+            self.polls = 0;
+            trace(SurfaceEvent::Presented(time));
+        } else {
+            self.polls = self.polls.saturating_add(1);
+            if count.is_none() || self.polls >= Self::FAST_POLLS {
+                latest(self.missing_event());
+            }
+        }
+        !self.pending.is_empty()
+    }
+
+    fn missing_event(&self) -> SurfaceEvent {
+        if self.polls >= Self::FAST_POLLS { SurfaceEvent::Delayed } else { SurfaceEvent::Unconfirmed }
+    }
+
+    /// A statistics gap is not evidence of displacement. Keep the bounded
+    /// history until a matching flip, eviction by newer draws or chain teardown.
+    pub fn retry_delay(&self) -> Option<Duration> {
+        if self.needs_redraw {
+            Some(Duration::from_millis(500))
+        } else if self.pending.is_empty() {
+            None
+        } else if self.polls < Self::FAST_POLLS {
+            Some(Duration::ZERO)
+        } else {
+            Some(Duration::from_millis(32 << (self.polls - Self::FAST_POLLS).min(4)))
+        }
+    }
+}
+
+pub(crate) struct SwapChainReceipts {
+    chain: windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
+    queue: Mutex<PresentQueue>,
+}
+
+impl SwapChainReceipts {
+    pub(crate) fn new(chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain1) -> Arc<Self> {
+        Arc::new(Self { chain: chain.clone(), queue: Default::default() })
+    }
+
+    pub(crate) fn submitted(&self, trace: SurfaceTrace) {
+        let id = unsafe { self.chain.GetLastPresentCount() }.ok();
+        self.queue.lock().submitted(id, trace);
+    }
+
+    fn poll(&self) -> Option<Duration> {
+        let mut queue = self.queue.lock();
+        if queue.pending.is_empty() {
+            return queue.retry_delay();
+        }
+        let mut stats = Default::default();
+        let count = unsafe { self.chain.GetFrameStatistics(&mut stats) }
+            .ok().map(|()| stats.PresentCount);
+        queue.displayed(count, now_secs());
+        queue.retry_delay()
+    }
+}
+
+// Independent application windows can be drawn between desktop frames.
+type WindowLookup = fn(usize) -> Option<SurfaceTrace>;
+pub static WINDOW_TRACE: std::sync::OnceLock<WindowLookup> = std::sync::OnceLock::new();
 
 /// Watches for the frame at address `id` reaching a window.
 pub fn trace_surface(observer: Option<(usize, SurfaceTrace)>) {
@@ -142,9 +271,10 @@ pub fn frame_id(frame: &Arc<VideoFrame>) -> usize {
 }
 
 pub(crate) fn observer_for(drawn: &[usize]) -> Option<SurfaceTrace> {
-    let observer = OBSERVER.lock();
-    let (id, callback) = observer.as_ref()?;
-    drawn.contains(id).then(|| callback.clone())
+    if let Some((_, callback)) = OBSERVER.lock().as_ref().filter(|(id, _)| drawn.contains(id)) {
+        return Some(callback.clone());
+    }
+    drawn.iter().copied().find_map(WINDOW_TRACE.get()?)
 }
 
 // ---- Device shared with the decoder ----

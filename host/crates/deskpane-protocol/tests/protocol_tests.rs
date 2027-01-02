@@ -324,6 +324,59 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
         start_win
     );
 
+    for cursor_mode in [StreamCursorMode::LocalSynced, StreamCursorMode::RemoteOnly] {
+        let change = WireMessage::v1(MessageBody::SetCursorMode { stream_id: 3, cursor_mode });
+        assert_eq!(decode_frame(&encode_frame(&change).unwrap()).unwrap(), change);
+    }
+
+    // 1b. Cursor mode defaults: game mode and viewers always draw the Host
+    // cursor (viewers send no pointer positions); a controlling non-game
+    // stream uses LocalSynced only when the Host negotiated suppression,
+    // otherwise it falls back to RemoteOnly rather than showing no cursor.
+    assert_eq!(
+        StreamCursorMode::default_for(true, true, true),
+        StreamCursorMode::RemoteOnly
+    );
+    assert_eq!(
+        StreamCursorMode::default_for(true, false, true),
+        StreamCursorMode::RemoteOnly
+    );
+    assert_eq!(
+        StreamCursorMode::default_for(false, false, true),
+        StreamCursorMode::RemoteOnly
+    );
+    assert_eq!(
+        StreamCursorMode::default_for(false, true, true),
+        StreamCursorMode::LocalSynced
+    );
+    assert_eq!(
+        StreamCursorMode::default_for(false, true, false),
+        StreamCursorMode::RemoteOnly
+    );
+    assert!(StreamCursorMode::RemoteOnly.draws_host_cursor());
+    assert!(!StreamCursorMode::LocalSynced.draws_host_cursor());
+    // The wire default stays RemoteOnly for streams from older clients.
+    assert_eq!(StreamCursorMode::default(), StreamCursorMode::RemoteOnly);
+
+    // 1c. `local_synced_cursor` is opt-in: absent (older peers) means false,
+    // and a negotiated value round-trips through the wire.
+    let legacy: deskpane_protocol::Capabilities = serde_json::from_str(
+        r#"{"keyboard":true,"mouse_absolute":true,"mouse_relative":false,"clipboard_text":true}"#,
+    )
+    .unwrap();
+    assert!(!legacy.local_synced_cursor);
+    let negotiated = deskpane_protocol::Capabilities {
+        local_synced_cursor: true,
+        ..Default::default()
+    };
+    let roundtripped: deskpane_protocol::Capabilities =
+        serde_json::from_str(&serde_json::to_string(&negotiated).unwrap()).unwrap();
+    assert!(roundtripped.local_synced_cursor);
+    // Unset capability is omitted from JSON, keeping older peers compatible.
+    assert!(!serde_json::to_string(&deskpane_protocol::Capabilities::default())
+        .unwrap()
+        .contains("local_synced_cursor"));
+
     // 2. StopStream, RequestIdr, VideoStreamStatus, AudioCaptureMode.
     for msg in [
         WireMessage::v1(MessageBody::StopStream(StopStream { stream_id: 0 })),
@@ -346,6 +399,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
             chroma: None,
             chroma_reason: None,
             encoder_diagnostics: None,
+            cursor_mode: None,
         })),
         WireMessage::v1(MessageBody::AudioCaptureMode(
             AudioCaptureMode::SelectedWindows {
@@ -387,6 +441,7 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
         reason: None,
         chroma: Some(deskpane_protocol::VideoChroma::Yuv420),
         chroma_reason: None,
+        cursor_mode: Some(deskpane_protocol::StreamCursorMode::RemoteOnly),
         encoder_diagnostics: Some(VideoEncoderDiagnostics {
             backend: Some("MFT-HW".into()),
             preference: "auto".into(),
@@ -507,6 +562,22 @@ fn audio_streaming_protocol_and_datagram_header_roundtrip() {
     assert_eq!(decoded_hdr.frame_seq, 77);
     assert_eq!(decoded_hdr.capture_ts_us, 1_234_567);
     assert_eq!(decoded_payload, &payload);
+}
+
+#[test]
+fn embedded_cursor_survives_desktop_and_window_packet_roundtrips() {
+    use deskpane_protocol::{MediaDatagramHeader, VideoCodec};
+    for stream in [0, 1, 65534] {
+        let mut h = MediaDatagramHeader::video_uni_frame(stream, 42, 37, VideoCodec::Hevc, 1, false, true);
+        assert!(!h.has_embedded_cursor());
+        h.set_video_epoch(7);
+        h.set_embedded_cursor();
+        h.set_ltr(true, false);
+        let decoded = MediaDatagramHeader::decode(&h.encode()).unwrap();
+        assert!(decoded.has_embedded_cursor() && !decoded.has_redundant_prev_audio());
+        assert!(decoded.marks_ltr() && !decoded.uses_ltr());
+        assert_eq!(decoded.video_epoch(), Some(7));
+    }
 }
 
 #[test]
@@ -907,6 +978,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
         fps: Some(60),
         reason: None,
         encoder_diagnostics: None,
+        cursor_mode: None,
         chroma: Some(VideoChroma::Yuv444),
         chroma_reason: None,
     }));
@@ -927,6 +999,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
         fps: Some(60),
         reason: None,
         encoder_diagnostics: None,
+        cursor_mode: None,
         chroma: Some(VideoChroma::Yuv420),
         chroma_reason: Some("deskpane:chroma_game_mode".into()),
     }));

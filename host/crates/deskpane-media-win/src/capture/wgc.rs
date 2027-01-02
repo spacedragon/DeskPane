@@ -43,6 +43,83 @@ pub struct WindowCompositeLayout {
     pub popups: Vec<CompositePlacement>,
 }
 
+#[cfg(any(windows, test))]
+impl WindowCompositeLayout {
+    fn needs_padding_clear(&self, copy_w: u32, copy_h: u32, had_popups: bool) -> bool {
+        // A menu can extend into the even-alignment padding without resizing
+        // the canvas. The parent blit cannot erase that strip on menu close.
+        (had_popups || !self.popups.is_empty())
+            && (self.canvas_width > copy_w || self.canvas_height > copy_h)
+    }
+}
+
+/// An owned menu updates independently of the WGC parent. Repaint it even
+/// when the parent is static, including once after the last menu disappears.
+#[cfg(any(windows, test))]
+fn idle_parent<T>(parent: &mut Option<T>, had_popups: bool, popups: &[OwnedPopupRect]) -> Option<T> {
+    if had_popups || !popups.is_empty() {
+        parent.take()
+    } else {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn popup_cursor_origin(
+    mode: deskpane_protocol::StreamCursorMode,
+    canvas: RemoteWindowRect,
+    popup: &CompositePlacement,
+) -> Option<(i32, i32)> {
+    mode.draws_host_cursor().then_some((
+        canvas.x + popup.dst_x as i32,
+        canvas.y + popup.dst_y as i32,
+    ))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const CURSOR_REFRESH_FIRST_FRAME_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
+/// Classifies a WinRT `TryGetNextFrame` `HRESULT`.
+///
+/// An empty frame pool returns `S_OK` (`0`) with a null interface pointer,
+/// which `windows-core` surfaces as `Err(Error::empty())` (`code == 0`).
+/// Any failing `HRESULT` (`< 0`, such as `RO_E_CLOSED` or
+/// `DXGI_ERROR_DEVICE_REMOVED`) is a real capture error, not an idle tick.
+#[cfg(any(windows, test))]
+pub(crate) fn try_get_next_frame_is_empty(hresult: i32) -> bool {
+    hresult >= 0
+}
+
+/// Bounds how long a replacement WGC pool started for a cursor-mode switch
+/// or recovery reopen may remain empty before capture is rebuilt from scratch.
+/// Cleared on the first frame so normal static windows can stay idle indefinitely.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct CursorRefreshWatch {
+    deadline: Option<std::time::Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl CursorRefreshWatch {
+    pub(crate) fn arm(&mut self, now: std::time::Instant) {
+        self.deadline = Some(now + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_armed(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    pub(crate) fn timed_out(&self, now: std::time::Instant) -> bool {
+        self.deadline.is_some_and(|limit| now >= limit)
+    }
+}
+
 pub fn align_even_dim(dim: u32) -> u32 {
     let clamped = dim.clamp(MIN_WINDOW_CAPTURE_DIM, MAX_WINDOW_CAPTURE_DIM);
     if clamped.is_multiple_of(2) {
@@ -172,7 +249,7 @@ mod win_impl {
     use windows::core::{Interface, HSTRING};
     use windows::Foundation::TypedEventHandler;
     use windows::Graphics::Capture::{
-        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+        Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
     };
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -230,9 +307,14 @@ mod win_impl {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         winrt_device: IDirect3DDevice,
-        _item: GraphicsCaptureItem,
+        item: GraphicsCaptureItem,
         frame_pool: Direct3D11CaptureFramePool,
         session: GraphicsCaptureSession,
+        cursor_mode: StreamCursorMode,
+        // Keep one of the two pool slots for repainting independent popups.
+        parent: Option<Direct3D11CaptureFrame>,
+        had_popups: bool,
+        cursor_refresh: super::CursorRefreshWatch,
         closed_flag: Arc<AtomicBool>,
         pool_size: SizeInt32,
         canvas_texture: Option<ID3D11Texture2D>,
@@ -245,6 +327,14 @@ mod win_impl {
     unsafe impl Send for WgcCaptureBackend {}
 
     impl WgcCaptureBackend {
+        pub fn supports_cursor_suppression() -> bool {
+            use windows::Foundation::Metadata::ApiInformation;
+            ApiInformation::IsWriteablePropertyPresent(
+                &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
+                &HSTRING::from("IsCursorCaptureEnabled"),
+            ).unwrap_or(false)
+        }
+
         pub fn new(
             stream_id: u16,
             hwnd_raw: u64,
@@ -295,23 +385,8 @@ mod win_impl {
                 ));
             }
 
-            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                initial_size,
-            )
-            .map_err(|e| CaptureError::Backend(format!("WGC CreateFreeThreaded: {e}")))?;
-
-            let session = frame_pool
-                .CreateCaptureSession(&item)
-                .map_err(|e| CaptureError::Backend(format!("WGC CreateCaptureSession: {e}")))?;
-            let _ = session.SetIsCursorCaptureEnabled(cursor_mode == StreamCursorMode::RemoteOnly);
-            // Best-effort border suppression (Windows 11 21H2+); ignore on older builds.
-            let _ = session.SetIsBorderRequired(false);
-            session
-                .StartCapture()
-                .map_err(|e| CaptureError::Backend(format!("WGC StartCapture: {e}")))?;
+            let (frame_pool, session) =
+                Self::start_session(&winrt_device, &item, initial_size, cursor_mode)?;
 
             let main_rect = query_window_rect(hwnd).unwrap_or(RemoteWindowRect {
                 x: 0,
@@ -334,9 +409,13 @@ mod win_impl {
                 device,
                 context,
                 winrt_device,
-                _item: item,
+                item,
                 frame_pool,
                 session,
+                cursor_mode,
+                parent: None,
+                had_popups: false,
+                cursor_refresh: super::CursorRefreshWatch::default(),
                 closed_flag,
                 pool_size: initial_size,
                 canvas_texture: None,
@@ -344,6 +423,85 @@ mod win_impl {
                 last_composite_rect: main_rect,
                 qpc_freq: query_qpc_freq(),
             })
+        }
+
+        fn start_session(
+            winrt_device: &IDirect3DDevice,
+            item: &GraphicsCaptureItem,
+            size: SizeInt32,
+            cursor_mode: StreamCursorMode,
+        ) -> Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession), CaptureError> {
+            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size,
+            )
+            .map_err(|e| CaptureError::Backend(format!("WGC CreateFreeThreaded: {e}")))?;
+
+            let session = frame_pool
+                .CreateCaptureSession(item)
+                .map_err(|e| CaptureError::Backend(format!("WGC CreateCaptureSession: {e}")))?;
+            // Fresh WGC sessions include the pointer by default, including
+            // on older Windows versions that lack this property entirely.
+            if cursor_mode == StreamCursorMode::LocalSynced {
+                let enabled = session
+                    .SetIsCursorCaptureEnabled(false)
+                    .and_then(|()| session.IsCursorCaptureEnabled())
+                    .map_err(|e| CaptureError::CursorSuppressionUnsupported(e.to_string()))?;
+                if enabled {
+                    return Err(CaptureError::CursorSuppressionUnsupported(
+                        "WGC left cursor capture enabled".into(),
+                    ));
+                }
+            } else if matches!(session.IsCursorCaptureEnabled(), Ok(false)) {
+                return Err(CaptureError::Backend("WGC left cursor capture disabled".into()));
+            }
+            // Best-effort border suppression (Windows 11 21H2+); ignore on older builds.
+            let _ = session.SetIsBorderRequired(false);
+            session
+                .StartCapture()
+                .map_err(|e| CaptureError::Backend(format!("WGC StartCapture: {e}")))?;
+
+            Ok((frame_pool, session))
+        }
+
+        pub fn set_cursor_mode(&mut self, mode: StreamCursorMode) -> Option<StreamCursorMode> {
+            if mode == self.cursor_mode {
+                return Some(mode);
+            }
+            // Toggling IsCursorCaptureEnabled in place need not produce a frame
+            // for a static HWND. Start a new pool with the mode set before its
+            // first capture. Neither queued pixels nor a cached popup background
+            // from the previous session can then acquire the new cursor tag.
+            let (pool, session) = match Self::start_session(
+                &self.winrt_device, &self.item, self.pool_size, mode,
+            ) {
+                Ok(pair) => pair,
+                Err(CaptureError::CursorSuppressionUnsupported(_)) => return Some(self.cursor_mode),
+                Err(err) => {
+                    tracing::warn!(%err, "Failed to refresh the WGC cursor session");
+                    return None;
+                }
+            };
+            self.release_parent();
+            let _ = self.session.Close();
+            let _ = self.frame_pool.Close();
+            self.frame_pool = pool;
+            self.session = session;
+            self.cursor_mode = mode;
+            self.cursor_refresh.arm(Instant::now());
+            Some(mode)
+        }
+
+        pub fn arm_first_frame_deadline(&mut self) {
+            self.cursor_refresh.arm(Instant::now());
+        }
+
+        fn release_parent(&mut self) {
+            if let Some(frame) = self.parent.take() {
+                let _ = frame.Close();
+            }
         }
 
         pub fn device(&self) -> &ID3D11Device {
@@ -443,6 +601,7 @@ mod win_impl {
 
     impl Drop for WgcCaptureBackend {
         fn drop(&mut self) {
+            self.release_parent();
             let _ = self.session.Close();
             let _ = self.frame_pool.Close();
         }
@@ -472,16 +631,43 @@ mod win_impl {
                     ));
                 }
                 match self.frame_pool.TryGetNextFrame() {
-                    Ok(frame) => break frame,
-                    Err(_) => {
+                    Ok(frame) => {
+                        self.release_parent();
+                        break Some(frame);
+                    }
+                    Err(err) if super::try_get_next_frame_is_empty(err.code().0) => {
                         if Instant::now() >= deadline {
-                            return Ok(None);
+                            break None;
                         }
                         std::thread::sleep(Duration::from_millis(2));
                     }
+                    Err(err) => {
+                        if self.closed_flag.load(Ordering::Acquire) {
+                            return Err(CaptureError::WindowClosed(
+                                "WGC item closed while waiting for frame".into(),
+                            ));
+                        }
+                        validate_bound_window(self.hwnd, self.pid)?;
+                        return Err(CaptureError::Backend(format!("WGC TryGetNextFrame: {err}")));
+                    }
                 }
             };
+            if frame.is_none() && self.cursor_refresh.timed_out(Instant::now()) {
+                return Err(CaptureError::Backend(
+                    "WGC cursor mode refresh timed out waiting for first frame".into(),
+                ));
+            }
 
+            let popups = if self.include_popups {
+                enumerate_owned_popups(self.hwnd, self.pid)
+            } else {
+                Vec::new()
+            };
+            let Some(frame) = frame.or_else(|| super::idle_parent(
+                &mut self.parent, self.had_popups, &popups,
+            )) else {
+                return Ok(None);
+            };
             let content_size = frame
                 .ContentSize()
                 .map_err(|e| CaptureError::Backend(format!("WGC ContentSize: {e}")))?;
@@ -524,11 +710,6 @@ mod win_impl {
                 width: copy_w,
                 height: copy_h,
             });
-            let popups = if self.include_popups {
-                enumerate_owned_popups(self.hwnd, self.pid)
-            } else {
-                Vec::new()
-            };
 
             let layout = compute_composite_layout(
                 RemoteWindowRect {
@@ -546,7 +727,7 @@ mod win_impl {
                 force_idr = true;
             }
             let canvas = self.ensure_canvas(layout.canvas_width, layout.canvas_height)?;
-            if !layout.popups.is_empty() && (layout.canvas_width > copy_w || layout.canvas_height > copy_h) {
+            if layout.needs_padding_clear(copy_w, copy_h, self.had_popups) {
                 self.clear_canvas_bg(&canvas, layout.canvas_width, layout.canvas_height);
             }
 
@@ -573,7 +754,10 @@ mod win_impl {
 
             // Composite each strictly-owned popup/menu/dialog via PrintWindow (isolated to that HWND only).
             for popup in &layout.popups {
-                if let Some((pw, ph, bgra)) = capture_owned_popup_bgra(HWND(popup.hwnd as *mut c_void), popup.width, popup.height) {
+                let origin = super::popup_cursor_origin(self.cursor_mode, layout.composite_rect, popup);
+                if let Some((pw, ph, bgra)) = capture_owned_popup_bgra(
+                    HWND(popup.hwnd as *mut c_void), popup.width, popup.height, origin,
+                ) {
                     let dst_box = D3D11_BOX {
                         left: popup.dst_x,
                         top: popup.dst_y,
@@ -597,8 +781,14 @@ mod win_impl {
                 }
             }
 
+            self.cursor_refresh.clear();
             self.last_composite_rect = layout.composite_rect;
-            let _ = frame.Close();
+            self.had_popups = !layout.popups.is_empty();
+            if self.include_popups {
+                self.parent = Some(frame);
+            } else {
+                let _ = frame.Close();
+            }
 
             Ok(Some(CapturedGpuFrame {
                 stream_id: self.stream_id,
@@ -618,6 +808,7 @@ mod win_impl {
             if new_width == 0 || new_height == 0 {
                 return Ok(());
             }
+            self.release_parent();
             let size = SizeInt32 {
                 Width: new_width as i32,
                 Height: new_height as i32,
@@ -822,7 +1013,37 @@ mod win_impl {
         select_wgc_owned_popups(main_hwnd.0 as usize as u64, &ctx.nodes, self_pid, fg)
     }
 
-    fn capture_owned_popup_bgra(hwnd: HWND, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+    // PrintWindow overwrites the WGC pointer, including where an owned
+    // menu extends beyond the parent. Clip the icon to this popup's DIB.
+    fn draw_popup_cursor(dc: windows::Win32::Graphics::Gdi::HDC, origin: (i32, i32)) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, ICONINFO,
+        };
+        let mut cursor = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if GetCursorInfo(&mut cursor).is_err() || cursor.flags != CURSOR_SHOWING {
+                return;
+            }
+            let icon = HICON::from(cursor.hCursor);
+            let mut info = ICONINFO::default();
+            if GetIconInfo(icon, &mut info).is_err() {
+                return;
+            }
+            let x = cursor.ptScreenPos.x - origin.0 - info.xHotspot as i32;
+            let y = cursor.ptScreenPos.y - origin.1 - info.yHotspot as i32;
+            let _ = DrawIconEx(dc, x, y, icon, 0, 0, 0, None, DI_NORMAL);
+            for bitmap in [info.hbmMask, info.hbmColor] {
+                if !bitmap.is_invalid() {
+                    let _ = DeleteObject(bitmap);
+                }
+            }
+        }
+    }
+
+    fn capture_owned_popup_bgra(hwnd: HWND, width: u32, height: u32, cursor_origin: Option<(i32, i32)>) -> Option<(u32, u32, Vec<u8>)> {
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return None;
         }
@@ -848,6 +1069,10 @@ mod win_impl {
             let prev = SelectObject(mem_dc, dib);
             let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
             let out = if ok && !bits.is_null() {
+                if let Some(origin) = cursor_origin {
+                    draw_popup_cursor(mem_dc, origin);
+                }
+                let _ = windows::Win32::Graphics::Gdi::GdiFlush();
                 let len = (width as usize) * (height as usize) * 4;
                 let mut buf = std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec();
                 for px in buf.as_chunks_mut::<4>().0 {
@@ -879,6 +1104,58 @@ mod win_impl {
         }
         ((counter as u128 * 1_000_000) / (freq as u128)) as u64
     }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with WGC cursor suppression"]
+    fn static_window_refreshes_on_both_cursor_transitions_without_a_repaint() {
+        use deskpane_protocol::StreamCursorMode::{LocalSynced, RemoteOnly};
+        use windows::core::w;
+        use windows::Win32::Graphics::Gdi::UpdateWindow;
+        use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                    RoUninitialize();
+                }
+            }
+        }
+        let window = unsafe {
+            RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!("DeskPane WGC cursor test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 320, 240, None, None, None, None,
+            ).unwrap();
+            let _ = UpdateWindow(hwnd);
+            TestWindow(hwnd)
+        };
+        let mut capture = WgcCaptureBackend::new(
+            1, window.0.0 as u64, std::process::id(), true, LocalSynced,
+        ).unwrap();
+        // Only the initial paint above. Keep a parent for popup composition
+        // and verify it never leaks across a session boundary.
+        assert!(capture.acquire_frame(2000).unwrap().is_some());
+        for mode in [RemoteOnly, LocalSynced] {
+            assert!(capture.parent.is_some());
+            assert_eq!(capture.set_cursor_mode(mode), Some(mode));
+            assert!(capture.parent.is_none());
+            assert_eq!(capture.session.IsCursorCaptureEnabled().unwrap(), mode.draws_host_cursor());
+            assert!(capture.acquire_frame(2000).unwrap().is_some(), "{mode:?}");
+            assert_eq!(capture.set_cursor_mode(mode), Some(mode));
+            assert!(capture.parent.is_some(), "same mode must keep the cached parent");
+        }
+        // Reverse before consuming the first output. Only the last pool survives.
+        assert_eq!(capture.set_cursor_mode(RemoteOnly), Some(RemoteOnly));
+        assert_eq!(capture.set_cursor_mode(LocalSynced), Some(LocalSynced));
+        assert!(!capture.session.IsCursorCaptureEnabled().unwrap());
+        assert!(capture.acquire_frame(2000).unwrap().is_some());
+    }
 }
 
 #[cfg(windows)]
@@ -887,6 +1164,48 @@ pub use win_impl::WgcCaptureBackend;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_the_last_menu_clears_reused_even_padding_once() {
+        for (width, height, x, y) in [(319, 240, 270, 30), (320, 239, 30, 190)] {
+            let main = RemoteWindowRect { x: 0, y: 0, width, height };
+            let menu = OwnedPopupRect {
+                hwnd: 1,
+                rect: RemoteWindowRect { x, y, width: 50, height: 50 },
+            };
+            let open = compute_composite_layout(main, &[menu]).unwrap();
+            let closed = compute_composite_layout(main, &[]).unwrap();
+            assert_eq!(open.composite_rect, closed.composite_rect);
+            assert!(open.needs_padding_clear(width, height, false));
+            assert!(closed.needs_padding_clear(width, height, true));
+            assert!(!closed.needs_padding_clear(width, height, false));
+            assert!(!closed.needs_padding_clear(320, 240, true));
+        }
+    }
+
+    #[test]
+    fn remote_cursor_on_a_menu_spanning_the_parent_edge_uses_popup_coordinates() {
+        use deskpane_protocol::StreamCursorMode::{LocalSynced, RemoteOnly};
+        let main = RemoteWindowRect { x: -400, y: 10, width: 400, height: 400 };
+        let menu = OwnedPopupRect {
+            hwnd: 1,
+            rect: RemoteWindowRect { x: -50, y: 30, width: 140, height: 90 },
+        };
+        // No new parent frames while the pointer crosses the window edge.
+        let mut parent = Some(main);
+        assert!(idle_parent(&mut parent, false, &[]).is_none());
+        let still = idle_parent(&mut parent, false, &[menu]).unwrap();
+        let layout = compute_composite_layout(still, &[menu]).unwrap();
+        let origin = |mode| popup_cursor_origin(mode, layout.composite_rect, &layout.popups[0]);
+        assert_eq!(origin(LocalSynced), None);
+        let (left, top) = origin(RemoteOnly).unwrap();
+        assert_eq!((-10 - left, 50 - top), (40, 20));
+        assert_eq!((20 - left, 50 - top), (70, 20));
+        parent = Some(still);
+        assert_eq!(idle_parent(&mut parent, true, &[]), Some(main));
+        // A mode switch invalidates the parent until a fresh frame arrives.
+        assert!(idle_parent(&mut parent, true, &[menu]).is_none());
+    }
 
     #[test]
     fn composite_layout_keeps_even_dimensions_and_includes_owned_menus_and_dialogs() {
@@ -1067,5 +1386,42 @@ mod tests {
             select_wgc_owned_popups(win_a.hwnd, &single_with_ambiguous, 9999, Some(win_a.hwnd))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn try_get_next_frame_distinguishes_empty_pool_from_real_hresult_errors() {
+        assert!(try_get_next_frame_is_empty(0)); // S_OK (Error::empty())
+        assert!(!try_get_next_frame_is_empty(0x8000_0013_u32 as i32)); // RO_E_CLOSED
+        assert!(!try_get_next_frame_is_empty(0x887A_0005_u32 as i32)); // DXGI_ERROR_DEVICE_REMOVED
+        assert!(!try_get_next_frame_is_empty(0x887A_0007_u32 as i32)); // DXGI_ERROR_DEVICE_RESET
+        assert!(!try_get_next_frame_is_empty(0x8000_4005_u32 as i32)); // E_FAIL
+    }
+
+    #[test]
+    fn cursor_refresh_watch_bounds_stalled_pool_without_disrupting_static_idle() {
+        use std::time::{Duration, Instant};
+        let mut watch = CursorRefreshWatch::default();
+        let t0 = Instant::now();
+        // Normal static windows never time out before a pool swap.
+        assert!(!watch.is_armed());
+        assert!(!watch.timed_out(t0 + Duration::from_secs(60)));
+
+        // Swapping pools for a cursor change bounds how long the pool can stay empty.
+        watch.arm(t0);
+        assert!(watch.is_armed());
+        assert!(!watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT - Duration::from_millis(1)));
+        assert!(watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
+
+        // A rapid mode reversal resets the deadline for the new replacement pool.
+        let t1 = t0 + Duration::from_secs(1);
+        watch.arm(t1);
+        assert!(watch.is_armed());
+        assert!(!watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
+        assert!(watch.timed_out(t1 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
+
+        // Once the replacement pool delivers its first frame, static idle resumes safely.
+        watch.clear();
+        assert!(!watch.is_armed());
+        assert!(!watch.timed_out(t1 + Duration::from_secs(60)));
     }
 }

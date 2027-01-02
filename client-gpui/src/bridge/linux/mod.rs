@@ -273,7 +273,9 @@ impl NativeBridge {
     pub fn set_window_active(&self, active: bool) {
         self.audio.prefs(|p| p.window_active = active);
     }
-    pub fn set_cursor_hidden(&self, _hidden: bool, _generation: u64) {}
+    pub fn set_cursor_hidden(&self, hidden: bool, _generation: u64) {
+        gpui_linux::set_stream_cursor_hidden(hidden);
+    }
     pub fn set_key_capture(&self, _active: bool, _system_shortcuts: bool) {}
     pub fn clipboard_change_count() -> i64 {
         match &*CLIPBOARD.lock() {
@@ -409,3 +411,75 @@ impl Drop for NativeBridge {
         self.audio.stop();
     }
 }
+
+/// In a private display, focus the window, move inside it twice, then leave.
+/// Run separately for X11 and Wayland with --ignored --test-threads=1.
+#[test]
+#[ignore = "requires a private display with synthetic pointer input"]
+fn isolated_stream_cursor() {
+    use gpui::{
+        AppContext, Context, InteractiveElement, IntoElement, Render, Styled, Window,
+        WindowOptions, div,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct Fixture {
+        bridge: NativeBridge,
+        hidden: bool,
+        completed: Rc<Cell<bool>>,
+    }
+
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .on_mouse_move(cx.listener(|this, _, window, cx| {
+                    if !window.is_window_active() {
+                        return;
+                    }
+                    if this.hidden {
+                        assert!(!cx.is_cursor_visible(), "motion revealed the stream cursor");
+                        this.bridge.set_cursor_hidden(false, 0);
+                        assert!(cx.is_cursor_visible(), "switch to LocalSynced");
+                        this.completed.set(true);
+                    }
+                    this.bridge.set_cursor_hidden(true, 0);
+                    assert!(!cx.is_cursor_visible(), "RemoteOnly");
+                    this.hidden = true;
+                }))
+                .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                    assert!(cx.is_cursor_visible(), "leaving must restore the pointer");
+                    assert!(this.completed.get());
+                    cx.quit();
+                }))
+        }
+    }
+
+    let completed = Rc::new(Cell::new(false));
+    let finished = completed.clone();
+    gpui_kit::application().run(move |cx| {
+        let options = WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::centered(
+                None,
+                gpui::size(gpui::px(540.), gpui::px(360.)),
+                cx,
+            )),
+            ..Default::default()
+        };
+        let opening = cx.open_window(options, move |_, cx| {
+            cx.new(|_| Fixture {
+                bridge: NativeBridge::decode_only().0,
+                hidden: false,
+                completed,
+            })
+        });
+        cx.spawn(async move |_| {
+            opening.await.unwrap();
+        })
+        .detach();
+    });
+    assert!(finished.get());
+}
+
+#[cfg(test)]
+mod cursor_tests;

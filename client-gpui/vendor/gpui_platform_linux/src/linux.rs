@@ -21,7 +21,7 @@ pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
 pub(crate) use headless::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
-pub use platform::{copy_local_text, local_clipboard_text};
+pub use platform::{copy_local_text, local_clipboard_text, set_stream_cursor_hidden};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) use text_system::*;
 #[cfg(feature = "wayland")]

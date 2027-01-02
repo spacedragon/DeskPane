@@ -232,6 +232,7 @@ pub struct X11ClientState {
     pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
+    stream_cursor_hidden: bool,
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
 
@@ -271,6 +272,7 @@ impl X11ClientStatePtr {
             state.keyboard_focused_window = None;
         }
         if state.cursor_hidden_window == Some(x_window) {
+            state.stream_cursor_hidden = false;
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
@@ -547,6 +549,7 @@ impl X11Connection {
                 cursor_styles: FxHashMap::default(),
                 cursor_cache: FxHashMap::default(),
                 cursor_hidden_window: None,
+                stream_cursor_hidden: false,
                 invisible_cursor_cache: None,
 
                 pointer_device_states,
@@ -1067,13 +1070,15 @@ impl X11Client {
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
-                window.set_active(true);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
                 }
+                // Activation observers can synchronously hide the stream cursor.
+                // Publish keyboard focus and release the borrow before they run.
                 drop(state);
+                window.set_active(true);
                 self.enable_ime();
             }
             Event::FocusOut(event) => {
@@ -1347,7 +1352,9 @@ impl X11Client {
             Event::XinputMotion(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
-                state.restore_cursor_after_hide();
+                if !state.stream_cursor_hidden {
+                    state.restore_cursor_after_hide();
+                }
                 if window.is_blocked() {
                     // We want to set the cursor to the default arrow
                     // when the window is blocked
@@ -1417,6 +1424,7 @@ impl X11Client {
 
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+                state.restore_cursor_after_hide();
                 state.mouse_focused_window = None;
                 let pressed_button = pressed_button_from_mask(event.buttons[0]);
                 let position = point(
@@ -1809,6 +1817,18 @@ impl X11Client {
         )
         .log_err();
         state.xcb_connection.flush().log_err();
+    }
+
+    pub(crate) fn set_stream_cursor_hidden(&self, hidden: bool) {
+        let mut state = self.0.borrow_mut();
+        if !hidden {
+            if state.stream_cursor_hidden {
+                state.restore_cursor_after_hide();
+            }
+        } else if state.mouse_focused_window == state.keyboard_focused_window {
+            state.hide_cursor_until_mouse_moves();
+            state.stream_cursor_hidden = state.cursor_hidden_window.is_some();
+        }
     }
 
     pub(crate) fn hide_cursor_until_mouse_moves(&self) {
@@ -2211,6 +2231,7 @@ impl X11ClientState {
     }
 
     fn restore_cursor_after_hide(&mut self) {
+        self.stream_cursor_hidden = false;
         let Some(hidden_window) = self.cursor_hidden_window.take() else {
             return;
         };

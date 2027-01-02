@@ -99,6 +99,7 @@ impl VideoStreamProvider for Screen {
                             width: 1920,
                             height: 1080,
                             fps: 60,
+                            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                         });
                         key.store(true, Ordering::Release);
                     }

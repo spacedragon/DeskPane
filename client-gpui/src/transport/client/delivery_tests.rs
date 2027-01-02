@@ -27,6 +27,22 @@ fn policy() -> WireMessage {
 }
 
 #[test]
+fn rejected_cursor_change_ends_delivery_even_after_a_rapid_reversal() {
+    use deskpane_protocol::StreamCursorMode::{LocalSynced, RemoteOnly};
+    NativeBridge::isolate_test_process();
+    let mut out = DesktopOutbound::default();
+    for i in 0..N {
+        assert!(out.push_from_ui(filler(i), None));
+    }
+    assert!(!out.delivery.failed);
+    for cursor_mode in [RemoteOnly, LocalSynced] {
+        let msg = WireMessage::v1(MessageBody::SetCursorMode { stream_id: 0, cursor_mode });
+        assert!(!out.push_from_ui(msg, None));
+        assert!(out.delivery.failed);
+    }
+}
+
+#[test]
 fn device_off_leaves_room_for_release_policy_and_cancel() {
     NativeBridge::isolate_test_process();
     for last in [release(), policy(), cancel()] {

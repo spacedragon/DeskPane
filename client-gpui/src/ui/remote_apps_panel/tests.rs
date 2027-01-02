@@ -99,6 +99,9 @@ fn launch_clicks_coalesce_until_welcome_and_allow_another_instance_or_retry() {
     ));
     let (tx, peers) = async_channel::unbounded();
     let mut app = TestAppContext::single();
+    // Tokio tasks wake this GPUI context; without allow_parking, macOS debug
+    // builds stall for seconds capturing a symbolized backtrace on the wake.
+    app.executor().allow_parking();
     app.update(gpui_kit::init);
     let (_, cx) = app.add_window_view(|_, _| LaunchProbe {
         manager: manager.clone(),
@@ -405,6 +408,7 @@ fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
     let pin = deskpane_iroh::SecretKey::generate().public().to_string();
     let (client, _events) = HostSessionClient::new(Arc::new(CatalogPipe(Pipe(tx), pin.clone())));
     let mut app = TestAppContext::single();
+    app.executor().allow_parking();
     app.update(gpui_kit::init);
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     let old = PairedHostRecord {
@@ -481,6 +485,7 @@ fn window_flushes_last_resize_and_blocks_overlapping_quit_clicks() {
     let dir = tempfile::tempdir().unwrap();
     let (record, host, apps) = sample_host(dir.path());
     let mut app = TestAppContext::single();
+    app.executor().allow_parking();
     app.update(gpui_kit::init);
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     let manager = ctrl.read_with(&app, |c, _| c.remote_app_manager.clone());
@@ -791,6 +796,7 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
     let dir = tempfile::tempdir().unwrap();
     let (record, host, _apps) = sample_host(dir.path());
     let mut app = TestAppContext::single();
+    app.executor().allow_parking();
     app.update(gpui_kit::init);
     let ctrl = app.new(|cx| AppController::new(None, None, cx));
     let manager = ctrl.read_with(&app, |c, _| c.remote_app_manager.clone());
@@ -860,6 +866,7 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
     session.bridge().push_network_video_au(stream, codec, &bytes, 1_000, tag, true).unwrap();
     let status = VideoStreamStatus {
         media_restart: false,
+        cursor_mode: None,
         stream_id: session.summary().stream_id,
         state: VideoStreamState::Running,
         window_epoch: Some(epoch),

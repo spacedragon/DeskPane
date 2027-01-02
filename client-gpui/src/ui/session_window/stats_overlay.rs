@@ -131,7 +131,7 @@ pub(super) struct OverlayRenderArgs<'a> {
     pub titlebar_offset: f64,
     pub is_fullscreen: bool,
     pub banner: Option<Banner<'a>>,
-    pub stalled: bool,
+    pub picture_hint: Option<&'a str>,
     pub obstacle: Option<Bounds<Pixels>>,
 }
 
@@ -351,8 +351,10 @@ pub(super) fn render_overlay(
         let covered = args.banner.is_some_and(|banner| {
             let width = banner.width(&mut cache.banner_text, window);
             overlaps_banner(rect, (args.canvas_size.width - width) / 2., width)
-        }) || (args.stalled && overlaps_banner(rect, 16.,
-            24. + text_width(tr::picture_stalled(), 13., FontWeight::NORMAL, window)));
+        }) || args.picture_hint.is_some_and(|message| {
+            let width = 24. + text_width(message, 13., FontWeight::NORMAL, window);
+            overlaps_banner(rect, 16., width)
+        });
         if covered {
             let (_, below) = safe_overlay_bounds(SafeAreaInput {
                 top_banner_bottom: Some(f64::from(BANNER_TOP + BANNER_HEIGHT)),
@@ -547,7 +549,7 @@ fn build_controls<V: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{tests::LayoutProbe, top_banner};
+    use super::super::{picture_hint, render_picture_hint, tests::LayoutProbe, top_banner};
     use super::*;
     use crate::model::stats_overlay::tests::{large_snapshot, lock_language, sample_snapshot};
     // `gpui_kit::*` also exports a `test` macro.
@@ -597,7 +599,7 @@ mod tests {
                     titlebar_offset: 0.0,
                     is_fullscreen: self.is_fullscreen,
                     banner: self.capsule.as_ref().map(|_| Banner::Toast(self.message, false)),
-                    stalled: false,
+                    picture_hint: None,
                     obstacle: self.obstacle,
                 },
                 &mut self.cache,
@@ -884,7 +886,28 @@ mod tests {
         prefs: crate::model::store::ClientPrefsData,
         cache: StatsOverlayCache,
         controls: LayoutProbe,
+        holding: bool,
+        delayed: bool,
+        hint: LayoutProbe,
         shown: bool,
+    }
+
+    impl ControlsProbe {
+        fn new(path: std::path::PathBuf) -> Self {
+            let store = crate::model::store::ClientPrefsStore::new(path);
+            let mut prefs = store.load();
+            prefs.local_preview = Some(Default::default());
+            Self {
+                store,
+                prefs,
+                cache: Default::default(),
+                controls: Default::default(),
+                holding: false,
+                delayed: false,
+                hint: Default::default(),
+                shown: false,
+            }
+        }
     }
 
     impl Render for ControlsProbe {
@@ -892,6 +915,7 @@ mod tests {
             let vp = window.viewport_size();
             let profile = self.prefs.profile(None);
             let (mode, position) = (profile.stats_mode(), profile.stats_position());
+            let hint = picture_hint(self.holding, self.delayed);
             let overlay = mode.detail().and_then(|detail| {
                 render_overlay(
                     OverlayRenderArgs {
@@ -905,7 +929,7 @@ mod tests {
                         titlebar_offset: 0.0,
                         is_fullscreen: false,
                         banner: None,
-                        stalled: false,
+                        picture_hint: hint,
                         obstacle: None,
                     },
                     &mut self.cache,
@@ -913,7 +937,11 @@ mod tests {
                 )
             });
             self.shown = overlay.is_some();
-            div().size_full().children(overlay).child(
+            let root = div().size_full().children(overlay);
+            if let Some(text) = hint {
+                return root.child(render_picture_hint(text).child(self.hint.marker()));
+            }
+            root.child(
                 div()
                     .absolute()
                     .left(px(16.0))
@@ -940,23 +968,55 @@ mod tests {
     }
 
     #[test]
+    fn picture_hints_keep_stats_clear_until_the_picture_recovers() {
+        let _language = lock_language();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let path = dir.path().join("client_prefs.json");
+        let (view, cx) = app.add_window_view(|_, _| ControlsProbe::new(path));
+        assert_eq!(picture_hint(true, true), Some(tr::waiting_for_display()));
+        // On a narrower canvas only the longer hint can reach the right corner.
+        for (width, position) in [(1280., StatsPosition::TopLeft), (640., StatsPosition::TopRight)] {
+            cx.simulate_resize(size(px(width), px(720.)));
+            for (holding, delayed) in [(false, true), (true, true), (true, false), (false, false)] {
+                for mode in StatsMode::ALL {
+                    view.update(cx, |s, cx| {
+                        let profile = s.prefs.profile_mut(None);
+                        profile.set_stats_mode(mode);
+                        profile.set_stats_position(position);
+                        s.holding = holding;
+                        s.delayed = delayed;
+                        cx.notify();
+                    });
+                    cx.update(|window, cx| window.draw(cx).clear(cx));
+                    view.read_with(cx, |s, _| {
+                        assert_eq!(s.shown, mode != StatsMode::Off);
+                        let hint = (holding || delayed).then(|| s.hint.bounds());
+                        if !s.shown {
+                            return;
+                        }
+                        let pill = s.cache.pill.bounds();
+                        if let Some(hint) = hint.filter(|h| pill.left() < h.right()) {
+                            assert!(pill.top() > hint.bottom(), "{mode:?} {pill:?} {hint:?}");
+                        } else {
+                            assert!(near(pill.top(), 0.), "{mode:?} {pill:?}");
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn control_center_clicks_immediately_update_overlay_and_persist() {
         let _language = lock_language();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client_prefs.json");
         let store = crate::model::store::ClientPrefsStore::new(path.clone());
-        let mut prefs = store.load();
-        prefs.local_preview = Some(Default::default());
-
         let mut app = TestAppContext::single();
         app.update(gpui_kit::init);
-        let (view, cx) = app.add_window_view(|_, _| ControlsProbe {
-            store: crate::model::store::ClientPrefsStore::new(path),
-            prefs,
-            cache: Default::default(),
-            controls: Default::default(),
-            shown: false,
-        });
+        let (view, cx) = app.add_window_view(|_, _| ControlsProbe::new(path));
         cx.simulate_resize(size(px(1280.0), px(720.0)));
         cx.update(|window, cx| window.draw(cx).clear(cx));
 

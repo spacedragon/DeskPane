@@ -585,6 +585,10 @@ pub async fn handle_remote_app_session<S>(
     let can_video = iroh_conn.is_some()
         && hello.capabilities.video_stream
         && runtime.video_stream_provider.is_some();
+    let local_synced_cursor = can_video
+        && hello.capabilities.local_synced_cursor
+        && runtime.video_stream_provider.as_ref()
+            .is_some_and(|provider| provider.supports_window_cursor_suppression());
     let can_audio_transport = iroh_conn.is_some()
         && hello.capabilities.audio_stream
         && hello.capabilities.remote_app_audio
@@ -619,6 +623,7 @@ pub async fn handle_remote_app_session<S>(
             pcm_s16le: pcm,
             gpui_bt601_surface: hello.capabilities.gpui_bt601_surface,
             video_policy: can_video && hello.capabilities.video_policy,
+            local_synced_cursor,
             diagnostic_ids,
             control_state: hello.capabilities.control_state,
             remote_apps: true,
@@ -1302,6 +1307,21 @@ pub async fn handle_remote_app_session<S>(
                                     }
                                 }
                             }
+                            MessageBody::SetCursorMode { stream_id: id, cursor_mode }
+                                if local_synced_cursor && id == stream_id => {
+                                let mode = if read_only {
+                                    deskpane_protocol::StreamCursorMode::RemoteOnly
+                                } else {
+                                    cursor_mode
+                                };
+                                // A recovered WGC item must use the latest negotiated mode.
+                                if let Some(req) = &mut video_request {
+                                    req.cursor_mode = mode;
+                                }
+                                if let Some(video) = resources.active_video.as_ref() {
+                                    video.set_cursor_mode(mode);
+                                }
+                            }
                             MessageBody::StartStream(mut req) => {
                                 video_request = None;
                                 // Strictly require CaptureTarget::Window matching this session's
@@ -1333,6 +1353,7 @@ pub async fn handle_remote_app_session<S>(
                                             chroma: None,
                                             chroma_reason: None,
                                             encoder_diagnostics: None,
+                                            cursor_mode: None,
                                         }),
                                     ));
                                     continue;
@@ -1349,6 +1370,9 @@ pub async fn handle_remote_app_session<S>(
                                         pid: bound_pid,
                                         include_popups: true,
                                     };
+                                    if !local_synced_cursor || read_only {
+                                        req.cursor_mode = deskpane_protocol::StreamCursorMode::RemoteOnly;
+                                    }
                                     match start(&req) {
                                         Ok(active) => {
                                             video_request = Some(req);
@@ -1376,6 +1400,7 @@ pub async fn handle_remote_app_session<S>(
                                                     chroma: None,
                                                     chroma_reason: None,
                                                     encoder_diagnostics: None,
+                                                    cursor_mode: None,
                                                 }),
                                             ));
                                         }
@@ -1398,6 +1423,7 @@ pub async fn handle_remote_app_session<S>(
                                             chroma: None,
                                             chroma_reason: None,
                                             encoder_diagnostics: None,
+                                            cursor_mode: None,
                                         }),
                                     ));
                                 }
@@ -1425,6 +1451,7 @@ pub async fn handle_remote_app_session<S>(
                                         chroma: None,
                                         chroma_reason: None,
                                         encoder_diagnostics: None,
+                                        cursor_mode: None,
                                     },
                                 )));
                             }

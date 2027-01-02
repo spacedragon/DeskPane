@@ -49,6 +49,7 @@ impl DesktopOutbound {
             // Without a picture that click asks for no more than a display.
             MessageBody::ControlState(s) => self.delivery.told_active || s.reason != "awaiting_picture",
             MessageBody::ReleaseAllInput(_) | MessageBody::FileTransferCancel(_)
+            | MessageBody::StartStream(_) | MessageBody::SetCursorMode { .. }
             | MessageBody::StopStream(_) | MessageBody::StopAudioStream(_) => true,
             // A press or release. Nobody sends it again, and what follows it
             // would mean something else.

@@ -42,12 +42,21 @@ impl Net {
         let session = Box::pin(tokio::task::unconstrained(handle_connection(server, host.runtime.clone())));
         let mut wire =
             Wire { host, peer: end, session, marker: 0, epoch: 1, local: Fake::default(), events: self.events.clone() };
-        let mut seen = wire.exchange([hello]);
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        let Some(MessageBody::Welcome(mut welcome)) = seen.pop() else { panic!() };
+        let mut seen = wire.exchange([hello]).into_iter();
+        let Some(MessageBody::Welcome(mut welcome)) = seen.next() else { panic!() };
+        // Forward an initial Host pause in wire order, before processing any
+        // later policy changes. A different controller gets no such notice.
+        let pause = seen.next();
+        assert!(seen.next().is_none());
         welcome.heartbeat_interval_ms = 60_000;
         welcome.heartbeat_timeout_ms = timeout_ms;
         wait(write_message(&mut peer, &WireMessage::v1(MessageBody::Welcome(welcome.clone())))).unwrap();
+        if let Some(frame) = &pause {
+            assert!(!welcome.control_enabled && !wait(wire.host.runtime.state.lock()).control_enabled);
+            assert!(matches!(frame, MessageBody::ControlState(s)
+                if !s.active && s.reason == "host_paused" && s.text_control_epoch.is_none()));
+            wait(write_message(&mut peer, &WireMessage::v1(frame.clone()))).unwrap();
+        }
         // The only heartbeat. The controller has not sent anything before it.
         assert!(matches!(wait(read_message(&mut peer)).unwrap().unwrap().body, MessageBody::Ping(_)));
         loop {
@@ -59,6 +68,9 @@ impl Net {
             }
         }
         assert!(c.host_link().is_connected());
+        while pause.is_some() && !c.host_control_paused {
+            c.handle_host_event(wait(self.events.recv()).unwrap(), cx);
+        }
         (Link { peer, wire }, welcome)
     }
 }
@@ -146,6 +158,9 @@ fn offline_app(run: impl FnOnce(&mut TestAppContext, &gpui_kit::Entity<AppContro
         }).unwrap()).unwrap();
         c.use_files(dir.path().join("prefs"), hosts);
         c.prefs.initialize_profiles(&c.store_data.hosts, Default::default());
+        // The test pipe accepts only desktop handshakes. A background
+        // snapshot connection would consume the next reconnect slot.
+        c.prefs.skip_last_picture = true;
         c.host_client = Arc::new(client);
         c.local_clipboard = Box::new(Fake::default());
         c.clipboard_owner = ClipboardOwner::new(Some(dir.path().join("owner")));
@@ -694,28 +709,44 @@ fn display_edits_hold_a_close_through_an_idless_failure() {
 
 #[test]
 fn display_edits_accept_headless_extend_when_a_monitor_returns_during_setup() {
-    use deskpane_protocol::VirtualDisplayLayout::{Extend, ReplaceOnly};
-    for legacy in [false, true] {
+    use deskpane_protocol::VirtualDisplayLayout::{Extend, Mirror, ReplaceOnly};
+    for (layout, legacy) in [(Mirror, false), (Mirror, true), (ReplaceOnly, false), (ReplaceOnly, true)] {
         offline(|c, cx, _| {
             let (mut vd, mock) = display_edit_session(c, cx);
             let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
             let mut old = vd.current();
             if legacy { old.requested_layout = None; }
-            c.set_virtual_display_layout_for("host", ReplaceOnly);
+            c.set_virtual_display_layout_for("host", layout);
             c.set_virtual_display_enabled("host", false);
             let req = one_display_request(c);
             c.handle_host_event(event(old.clone()), cx);
             assert!(c.host_client.memory_sent().is_empty());
             {
                 let mut state = mock.state();
-                state.monitor_after_mode = state.physical.pop();
+                // Losing the only physical monitor makes our output primary.
+                // The returning monitor joins it as a secondary display.
+                let ours = state.ours.as_mut().unwrap();
+                (ours.primary, ours.x) = (true, 0);
+                let mut monitor = state.physical.pop().unwrap();
+                (monitor.primary, monitor.x) = (false, -(monitor.width as i32));
+                state.monitor_after_mode = Some(monitor);
             }
-            let mut ack = vd.request_in("client", 1, req.mode, req.layout, Instant::now());
+            assert_eq!(req.layout, layout);
+            // Current Hosts can still extend a headless mirror. Older Hosts
+            // also extended an explicit replacement and echoed the request.
+            let mut ack = if layout == ReplaceOnly {
+                let mut status = vd.request_in("client", 1, req.mode, Extend, Instant::now());
+                status.requested_layout = Some(layout);
+                status
+            } else {
+                vd.request_in("client", 1, req.mode, req.layout, Instant::now())
+            };
+            assert_eq!(ack.state, deskpane_protocol::VirtualDisplayState::Active, "{ack:?}");
             // The old and new reports have identical modes and final layouts.
             assert_eq!(ack.requested, old.requested);
             assert_eq!(ack.layout, Some(Extend));
             assert_eq!(old.requested_layout, (!legacy).then_some(Extend));
-            assert_eq!(ack.requested_layout, Some(ReplaceOnly));
+            assert_eq!(ack.requested_layout, Some(layout));
             assert!(!ack.alone);
             if legacy { ack.requested_layout = None; }
             c.handle_host_event(event(ack.clone()), cx);
@@ -912,7 +943,8 @@ fn reconnecting_repeats_a_local_close_before_control() {
                 let frames = link.take_control_in_silence(&what);
                 assert_eq!(frames[0], off(), "{what}");
                 assert_eq!(frames.iter().filter(|f| matches!(f, MessageBody::ClipboardToggle(_))).count(), 1);
-                assert!(!link.saved_on_host() && !c.access.lease.permitted(), "{what}");
+                assert!(!c.access.lease.permitted(), "{what}");
+                link.wire.assert_withdrawn();
 
                 // Turning it on here is what brings text back. The open one
                 // needs no further policy exchange.
@@ -920,7 +952,8 @@ fn reconnecting_repeats_a_local_close_before_control() {
                     c.set_clipboard_sync("host", true);
                     let on = link.next();
                     assert_eq!(on, MessageBody::ClipboardToggle(ClipboardToggle { enabled: true }));
-                    link.wire.exchange([on]);
+                    assert!(link.wire.exchange([on]).is_empty());
+                    link.wire.wait_for_grant();
                     assert!(link.saved_on_host() && c.access.lease.permitted(), "{what}");
                     assert_eq!(link.copy_on_host("wanted"), ["wanted"], "{what}");
                     c.set_clipboard_sync("host", false);
@@ -965,7 +998,7 @@ fn a_close_that_could_not_be_saved_survives_a_reconnect() {
         let (mut link, welcome) = net.accept(c, cx, Host::new(), 120_000);
         assert!(welcome.clipboard_enabled && link.saved_on_host());
         assert_eq!(link.take_control_in_silence("unsaved close")[0], off());
-        assert!(!link.saved_on_host());
+        link.wire.assert_withdrawn();
 
         // Only the unsaved close is remembered, not a later choice.
         let saved = || PairingStore::new(folder.join("hosts")).load().hosts[0].clipboard_enabled;
@@ -1173,6 +1206,225 @@ fn disconnected(c: &mut AppController, cx: &mut Cx<AppController>, net: &Net) {
 fn advance_retry(c: &mut AppController, seconds: u64) {
     c.last_disconnect_at = Some(Instant::now() - Duration::from_secs(seconds));
     c.on_periodic_tick(1);
+}
+
+#[test]
+fn remote_cursor_owner_survives_late_blur_desktop_exit_and_reactivation() {
+    offline(|c, cx, _| {
+        use crate::ui::controller::RemoteCursor;
+        use std::rc::Rc;
+        let (first, second) = (Rc::new(RemoteCursor::default()), Rc::new(RemoteCursor::default()));
+        let check_cursor = |c: &AppController, hidden: bool| {
+            assert_eq!(c.should_hide_cursor(), hidden);
+            #[cfg(deskpane_isolated_tests)]
+            assert_eq!(c.bridge.test_cursor_hidden(), hidden, "Swift cursor state");
+        };
+        first.moved_inside();
+        first.hidden.set(true);
+        c.set_remote_cursor_hidden(&first, "host", true);
+        check_cursor(c, true);
+        let old = c.cursor_visibility.generation();
+        second.moved_inside();
+        second.hidden.set(true);
+        c.set_remote_cursor_hidden(&second, "host", true);
+        let current = c.cursor_visibility.generation();
+        assert!(current > old);
+        assert!(!first.over_frame.get() && !first.hidden.get());
+        c.native_cursor_restored_outside_window(old);
+        c.set_remote_cursor_hidden(&first, "host", false);
+        c.set_session_window_focused(false);
+        check_cursor(c, true);
+        c.bridge.set_window_active(false); // A late main-window blur.
+        check_cursor(c, true);
+        c.set_session_window_focused(true);
+        check_cursor(c, true);
+        c.exit_desktop_session("test", cx);
+        check_cursor(c, true);
+        assert_eq!(c.cursor_visibility.generation(), current);
+        for event in [format!("cursor_restored_outside_window:{current}"), "resign_active".into()] {
+            // Both notifications arrive after the native side restored the arrow.
+            c.bridge.set_cursor_hidden(false, c.cursor_visibility.generation());
+            c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent(event.clone()), cx);
+            check_cursor(c, false);
+            assert!(!second.hidden.get());
+            if event == "resign_active" {
+                c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent("become_active".into()), cx);
+            }
+            second.hover(true);
+            assert!(!second.over_frame.get(), "a stale hover cannot reclaim the native cursor");
+            assert!(second.moved_inside());
+            second.hidden.set(true);
+            c.set_remote_cursor_hidden(&second, "host", true);
+            check_cursor(c, true);
+        }
+        c.set_remote_cursor_hidden(&second, "host", false);
+        check_cursor(c, false);
+    });
+}
+
+#[test]
+fn cursor_handoffs_between_desktop_and_app_keep_the_displayed_mode() {
+    use crate::transport::media::EMBEDDED_CURSOR_TAG;
+    use crate::ui::controller::RemoteCursor;
+    use std::rc::Rc;
+    offline(|c, _, _| {
+        let _client = display_client(c);
+        c.input_controller.set_host_state(true, true);
+        c.set_control_state(Mode::Controlling);
+        c.host_local_synced_cursor = true;
+        c.video_router.network_video_active = true;
+        c.stream.legacy = false;
+        c.hud_visible = false;
+        c.set_session_window_focused(true);
+        c.stream.update(deskpane_protocol::VideoHealth {
+            epoch: 7, latest: Some(1), input_epoch: Some(55), ordinary: Some(true),
+            repair: false, preview: None, window: None,
+        }, Instant::now(), 0);
+        c.stream.draw_without_window(EMBEDDED_CURSOR_TAG | (7 << 16) | 1);
+        c.update_pointer_state(true, false);
+        let desktop = c.cursor_visibility.generation();
+        assert!(c.bridge.test_cursor_hidden());
+        let app = Rc::new(RemoteCursor::default());
+        app.moved_inside();
+        app.hidden.set(true);
+        c.set_remote_cursor_hidden(&app, "host", true);
+        assert_eq!(c.cursor_visibility.generation(), desktop + 1);
+        c.native_cursor_restored_outside_window(desktop);
+        assert!(app.hidden.get() && c.bridge.test_cursor_hidden());
+        c.set_pointer_in_video(true);
+        assert_eq!(c.cursor_visibility.generation(), desktop + 2);
+        assert!(!app.hidden.get() && !app.over_frame.get());
+        c.set_remote_cursor_hidden(&app, "host", false);
+        c.native_cursor_restored_outside_window(desktop + 1);
+        c.force_cursor_visibility();
+        assert!(c.bridge.test_cursor_hidden());
+        c.stream.draw_without_window((7 << 16) | 2);
+        c.force_cursor_visibility();
+        assert!(!c.bridge.test_cursor_hidden());
+    });
+}
+
+#[test]
+fn cursor_handoff_rejects_an_outside_hide_and_consumes_restore_before_reentry() {
+    use crate::ui::controller::RemoteCursor;
+    use std::rc::Rc;
+    offline(|c, cx, _| {
+        let a = Rc::new(RemoteCursor::default());
+        let b = Rc::new(RemoteCursor::default());
+        let claim = |c: &mut AppController, cursor: &Rc<RemoteCursor>| {
+            c.consume_pending_cursor_restore();
+            if cursor.moved_inside() {
+                assert!(!cursor.hidden.replace(true));
+                c.set_remote_cursor_hidden(cursor, "host", true);
+            }
+        };
+        claim(c, &a);
+        let first = c.cursor_visibility.generation();
+        assert_eq!(c.bridge.test_cursor_position(true), 2);
+        claim(c, &b);
+        let second = c.cursor_visibility.generation();
+        assert_eq!(second, first + 1);
+        assert!(c.bridge.test_cursor_hidden());
+        c.native_cursor_restored_outside_window(first);
+        assert!(b.hidden.get() && c.bridge.test_cursor_hidden());
+
+        // Lose all exit events, then reassert a hide while outside. Even
+        // though Swift was already hidden it must remove both monitors.
+        assert_eq!(c.bridge.test_cursor_position(false), 2);
+        c.force_cursor_visibility();
+        assert!(!c.bridge.test_cursor_hidden());
+        assert_eq!(c.bridge.test_cursor_position(true), 0);
+        assert_eq!(*c.bridge.shared().cursor_restore_pending.lock(), Some(second));
+        // Re-enter before the queued event. No extra motion is needed.
+        claim(c, &b);
+        let third = c.cursor_visibility.generation();
+        assert_eq!(third, second + 1);
+        assert_eq!(c.bridge.test_cursor_position(true), 2);
+        c.handle_bridge_event(crate::bridge::BridgeEvent::WindowEvent(
+            format!("cursor_restored_outside_window:{second}"),
+        ), cx);
+        claim(c, &b);
+        assert_eq!(c.cursor_visibility.generation(), third);
+        assert!(c.bridge.test_cursor_hidden());
+
+        c.bridge.test_cursor_position(false);
+        c.force_cursor_visibility();
+        c.consume_pending_cursor_restore();
+        assert!(!b.hidden.get() && !b.over_frame.get());
+        // A cursor update over chrome or a stale hover is not a video hit.
+        use crate::model::viewport::{PointF, SizeF, window_point_in_video_rect};
+        use crate::model::state::ScaleMode;
+        for y in [20., 94., 790.] {
+            let hit = window_point_in_video_rect(
+                PointF { x: 500., y }, 44., SizeF { width: 1000., height: 800. },
+                1920, 1080, ScaleMode::FitWindow,
+            );
+            assert!(!hit);
+            assert_eq!(c.bridge.test_cursor_position(true), 0);
+            c.set_pointer_in_video(hit);
+            b.hover(true);
+            c.sync_cursor_visibility();
+            assert!(!b.over_frame.get() && !c.bridge.test_cursor_hidden());
+            assert_eq!(c.cursor_visibility.generation(), third);
+            assert!(c.bridge.shared().take_pending_cursor_restore().is_none());
+        }
+        // Reject a fresh hide too. Its callback must not trigger another
+        // hide while the window's old hover decision is cached.
+        c.bridge.test_cursor_position(false);
+        claim(c, &b);
+        let rejected = c.cursor_visibility.generation();
+        assert_eq!(rejected, third + 1);
+        assert!(!c.bridge.test_cursor_hidden());
+        c.native_cursor_restored_outside_window(rejected);
+        for _ in 0..3 {
+            c.sync_cursor_visibility();
+            assert_eq!(c.cursor_visibility.generation(), rejected);
+            assert!(c.bridge.shared().take_pending_cursor_restore().is_none());
+        }
+        assert_eq!(c.bridge.test_cursor_position(true), 0);
+        claim(c, &b);
+        assert_eq!(c.cursor_visibility.generation(), rejected + 1);
+        assert!(c.bridge.test_cursor_hidden());
+    });
+}
+
+#[test]
+fn automatic_redial_keeps_a_hotplugged_card_cursor_independent_of_network_video() {
+    use crate::model::state::{CursorMode, VideoSourcePreference};
+    offline(|c, cx, net| {
+        c.auto_reconnect = true;
+        c.retry_host_connection();
+        let (link, _) = net.accept(c, cx, Host::new(), 120_000);
+        c.video_router.preference = VideoSourcePreference::Auto;
+        c.video_router.network_video_active = true;
+        c.host_local_synced_cursor = true;
+        c.stream_cursor_mode = Some(deskpane_protocol::StreamCursorMode::LocalSynced);
+        c.cursor_state.mode = CursorMode::LocalSynced;
+        drop(link);
+        disconnected(c, cx, net);
+        assert_eq!(c.stream_cursor_mode, None);
+        assert_eq!(c.cursor_state.mode, CursorMode::RemoteOnly);
+        c.update_video_devices(vec![crate::bridge::VideoDeviceInfo {
+            id: "card".into(), is_external: true, ..Default::default()
+        }]);
+        // The guarded bridge cannot open real devices. Supply the accepted
+        // card selection and first frame that native capture would report.
+        assert_eq!(c.external_capture_card_count(), 1);
+        c.video_router.active_video_device_id = Some("card".into());
+        c.apply_video_signal_snapshot(VideoSignalSnapshot {
+            kind: "active".into(), device_id: Some("card".into()), ..Default::default()
+        });
+        assert!(matches!(c.video_router.on_host_connected(
+            TransportKind::Iroh, true, false, c.external_capture_card_count(),
+        ), crate::model::state::HostConnectedVideoAction::KeepLocal));
+        assert!(net.peers.is_empty());
+        advance_retry(c, 4);
+        let (_link, _) = net.accept(c, cx, Host::new(), 120_000);
+        assert_eq!(c.active_video_device_id(), Some("card"));
+        assert!(!c.network_video_active());
+        assert_eq!(c.stream_cursor_mode, None);
+        assert_eq!(c.cursor_state.mode, CursorMode::RemoteOnly);
+    });
 }
 
 #[test]

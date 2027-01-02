@@ -66,6 +66,7 @@ impl VideoStreamProvider for TestPicture {
         let stopped = stop.clone();
         std::thread::spawn(move || {
             let mut open = sink.push(StreamPipelineEvent::Started {
+                cursor_mode: config.cursor_mode,
                 stream_id: config.stream_id,
                 codec,
                 tier: EncoderTier::MediaFoundationSw,

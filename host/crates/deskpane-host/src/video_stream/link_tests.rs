@@ -213,6 +213,7 @@ impl VideoStreamProvider for Encoder {
             let mut sampler = Sampler::new(cadence.fps());
             let mut update = 0u64;
             sink.push(StreamPipelineEvent::Started {
+                cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                 stream_id: 0,
                 codec: VideoCodec::Hevc,
                 tier,
@@ -486,6 +487,7 @@ fn amf_mft_round_trip_preserves_the_live_path_and_frame_rate_targets() {
             width: 1920,
             height: 1080,
             fps: 120,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         }));
         if i == 0 {
             let mut g = sink.gate.lock().unwrap();

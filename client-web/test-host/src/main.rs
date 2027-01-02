@@ -126,6 +126,7 @@ impl VideoStreamProvider for Scene {
             let (width, height) = stage.size;
             let fps = config.max_fps.min(60);
             let started = || sink.push(StreamPipelineEvent::Started {
+                cursor_mode: config.cursor_mode,
                 stream_id: config.stream_id,
                 codec,
                 tier: EncoderTier::Nvenc,

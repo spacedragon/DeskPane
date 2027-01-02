@@ -360,6 +360,9 @@ async fn negotiation_fences_focus_and_write_failure_or_legacy_welcome_ends_once(
                     panic!()
                 };
                 assert_eq!(hello.client_id, "mac");
+                // The single-window stream depends on this to negotiate
+                // Host cursor suppression instead of a double cursor.
+                assert!(hello.capabilities.local_synced_cursor);
                 if mode.ends_with("_revoked") {
                     write_message(
                         &mut to_client,
@@ -899,6 +902,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
             let producer = Producer(stop.clone());
             tokio::spawn(async move {
                 sink.push(StreamPipelineEvent::Started {
+                    cursor_mode: cfg.cursor_mode,
                     stream_id: cfg.stream_id,
                     codec,
                     tier: EncoderTier::Nvenc,
@@ -1586,6 +1590,7 @@ async fn two_iroh_windows_decode_reassigned_video_and_only_isolated_process_audi
     desktop.clear_recorded_inputs();
     assert!(b.send_frame_input(epoch, gesture()).is_err());
     assert!(sink.push(StreamPipelineEvent::Started {
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         stream_id: sb.stream_id,
         codec: VideoCodec::H264,
         tier: EncoderTier::Nvenc,

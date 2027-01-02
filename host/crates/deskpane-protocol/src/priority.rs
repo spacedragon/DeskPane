@@ -58,6 +58,7 @@ impl MessagePriority {
             | MessageBody::ClipboardPolicy { .. }
             | MessageBody::ReleaseAllInput(_)
             | MessageBody::StartStream(_)
+            | MessageBody::SetCursorMode { .. }
             | MessageBody::SetVideoPolicy(_)
             | MessageBody::StopStream(_)
             | MessageBody::RequestIdr(_)
