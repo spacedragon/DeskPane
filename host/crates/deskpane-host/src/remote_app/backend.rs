@@ -94,6 +94,12 @@ pub trait RemoteAppBackend: Send + Sync {
     fn has_pending_geometry(&self, _window_id: &str) -> bool {
         false
     }
+    /// Probes responsiveness and advances the bounded probe budget **outside**
+    /// `handoff_mu`. Returns `true` when ready to call `apply_pending_size_correction`
+    /// under `with_app_control`.
+    fn prepare_pending_geometry(&self, window_id: &str) -> bool {
+        self.has_pending_geometry(window_id)
+    }
     /// Applies a bounded post-settle corrective resize if a mixed-DPI move changed
     /// actual frame insets from the estimate used to issue the resize. Callers must
     /// hold app control (`with_app_control`) before invoking.

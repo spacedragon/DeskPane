@@ -211,9 +211,27 @@ struct GeometryState {
     pending_submitter: HashMap<String, String>,
     move_submitters: HashMap<String, String>,
     resize_submitters: HashMap<String, String>,
+    probe_budgets: HashMap<String, u8>,
 }
 
 impl GeometryState {
+    fn reset_probe_budget(&mut self, window_id: &str) {
+        self.probe_budgets.insert(window_id.to_string(), 4);
+    }
+
+    fn consume_probe_budget(&mut self, window_id: &str) -> bool {
+        match self.probe_budgets.get_mut(window_id) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.probe_budgets.insert(window_id.to_string(), 3);
+                true
+            }
+        }
+    }
     fn bump_move_seq(&mut self, window_id: &str) -> u64 {
         let seq = self
             .move_request_seqs
@@ -285,6 +303,7 @@ impl GeometryState {
         self.cancel_move_state(window_id);
         self.cancel_resize_state(window_id);
         self.pending_submitter.remove(window_id);
+        self.probe_budgets.remove(window_id);
     }
 
     fn clear_window(&mut self, window_id: &str) {
@@ -740,26 +759,13 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     .map(|i| i.info)
                     .ok_or_else(|| "deskpane:app_window_closed".into());
             }
-            let Some((raw_rect, vis_rect)) = read_window_rects(raw_hwnd) else {
-                return Err("GetWindowRect failed".into());
-            };
-            let responsive = is_window_responsive(raw_hwnd, 100);
-            let seq = {
+            // Supersede any older queued resize and retain the original un-clamped
+            // dimensions BEFORE any fallible read/probe so a transient failure
+            // never drops the final resize request.
+            let (seq, move_pending) = {
                 let mut g = self.geometry.lock().unwrap();
                 let seq = g.bump_resize_seq(window_id);
-                let pending_raw_origin = g.pending_moves.target_for(window_id);
-                let (source_dpi_scale, dest_dpi_scale, work_area) =
-                    query_resize_monitor_info(raw_hwnd, pending_raw_origin);
-                let plan = compute_compensated_resize_rect(ResizeContext {
-                    raw: rect_to_bounds(raw_rect),
-                    vis: rect_to_bounds(vis_rect),
-                    work_area: work_area.map(rect_to_bounds),
-                    req_width: width,
-                    req_height: height,
-                    source_dpi_scale,
-                    dest_dpi_scale,
-                    pending_raw_origin,
-                });
+                g.reset_probe_budget(window_id);
                 if let Some(sub) = g.pending_submitter.remove(window_id) {
                     g.resize_submitters.insert(window_id.to_string(), sub);
                 }
@@ -767,28 +773,72 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     window_id.to_string(),
                     PendingSizeCorrection {
                         request_seq: seq,
-                        // Preserve original un-clamped request size so retries after moving
-                        // to a larger display do not stay stuck at the first display's clamp.
                         desired_vis: (width, height),
-                        effective_target: (plan.target_vis_w, plan.target_vis_h),
-                        issued_outer: (plan.width, plan.height),
-                        issued_insets: plan.used_insets,
-                        deferred_apply: !responsive,
+                        effective_target: (width, height),
+                        issued_outer: (0, 0),
+                        issued_insets: (0, 0, 0, 0),
+                        deferred_apply: true,
                         retries_left: 3,
                         stable_polls_left: 2,
                     },
                 );
-                seq
+                let move_pending = !g.pending_moves.is_destination_settled(window_id)
+                    || g.deferred_moves.contains_key(window_id);
+                (seq, move_pending)
             };
-            // Preserve the latest intent even if the responsiveness probe failed so
-            // recovery retries it without needing another user resize; cancel any
-            // older queued resize so it cannot race ahead of this intent.
+            // If a move is still pending/deferred, wait for it to finish or exhaust
+            // retries before computing/settling against the destination monitor.
+            if move_pending {
+                self.geometry_runner.cancel_resize(window_id);
+                return self
+                    .inspect_window(window_id)
+                    .map(|i| i.info)
+                    .ok_or_else(|| "deskpane:app_window_closed".into());
+            }
+            let Some((raw_rect, vis_rect)) = read_window_rects(raw_hwnd) else {
+                self.geometry_runner.cancel_resize(window_id);
+                return self
+                    .inspect_window(window_id)
+                    .map(|i| i.info)
+                    .ok_or_else(|| "deskpane:app_window_closed".into());
+            };
+            let responsive = is_window_responsive(raw_hwnd, 100);
             if !responsive {
                 self.geometry_runner.cancel_resize(window_id);
                 return self
                     .inspect_window(window_id)
                     .map(|i| i.info)
                     .ok_or_else(|| "deskpane:app_window_closed".into());
+            }
+            {
+                let mut g = self.geometry.lock().unwrap();
+                if g.current_resize_seq(window_id) == seq {
+                    let (source_dpi_scale, dest_dpi_scale, work_area) =
+                        query_resize_monitor_info(raw_hwnd, None);
+                    let plan = compute_compensated_resize_rect(ResizeContext {
+                        raw: rect_to_bounds(raw_rect),
+                        vis: rect_to_bounds(vis_rect),
+                        work_area: work_area.map(rect_to_bounds),
+                        req_width: width,
+                        req_height: height,
+                        source_dpi_scale,
+                        dest_dpi_scale,
+                        pending_raw_origin: None,
+                    });
+                    g.pending_size_corrections.insert(
+                        window_id.to_string(),
+                        PendingSizeCorrection {
+                            request_seq: seq,
+                            desired_vis: (width, height),
+                            effective_target: (plan.target_vis_w, plan.target_vis_h),
+                            issued_outer: (plan.width, plan.height),
+                            issued_insets: plan.used_insets,
+                            deferred_apply: false,
+                            retries_left: 3,
+                            stable_polls_left: 2,
+                        },
+                    );
+                }
             }
             let geom = self.geometry.clone();
             let wid = window_id.to_string();
@@ -946,9 +996,34 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             || g.pending_size_corrections.contains_key(window_id)
     }
 
+    fn prepare_pending_geometry(&self, window_id: &str) -> bool {
+        if !self.has_pending_geometry(window_id) {
+            return false;
+        }
+        let Some((hwnd, expected_pid, expected_ctime)) = parse_window_id(window_id) else {
+            self.clear_window_pending(window_id);
+            return false;
+        };
+        if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err() {
+            self.clear_window_pending(window_id);
+            return false;
+        }
+        let has_budget = self.geometry.lock().unwrap().consume_probe_budget(window_id);
+        if !has_budget {
+            self.cancel_pending_geometry(window_id);
+            return false;
+        }
+        let raw_hwnd = hwnd as usize as HWND;
+        if unsafe { IsIconic(raw_hwnd) != 0 || IsZoomed(raw_hwnd) != 0 } {
+            return false;
+        }
+        // Probe responsiveness strictly OUTSIDE `handoff_mu` so an unresponsive
+        // window never stalls other windows' input or handoffs.
+        unsafe { is_window_responsive(raw_hwnd, 100) }
+    }
+
     fn apply_pending_size_correction(&self, window_id: &str) -> Option<RemoteWindowInfo> {
-        // Fast check before any Win32 calls or responsiveness probes so idle
-        // stalled windows never contend on `handoff_mu`.
+        // Fast check before any Win32 calls so idle windows never contend on `handoff_mu`.
         if !self.has_pending_geometry(window_id) {
             return None;
         }
@@ -959,9 +1034,6 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         }
         let raw_hwnd = hwnd as usize as HWND;
         if unsafe { IsIconic(raw_hwnd) != 0 || IsZoomed(raw_hwnd) != 0 } {
-            return None;
-        }
-        if unsafe { !is_window_responsive(raw_hwnd, 100) } {
             return None;
         }
 
@@ -1043,7 +1115,9 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 g.pending_size_corrections.remove(window_id);
                 return None;
             }
-            if !pending.deferred_apply && !g.pending_moves.is_destination_settled(window_id) {
+            if !g.pending_moves.is_destination_settled(window_id)
+                || g.deferred_moves.contains_key(window_id)
+            {
                 return None;
             }
             let completed_seq = g.completed_resize_seq(window_id);
@@ -1240,6 +1314,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let seq = {
             let mut g = self.geometry.lock().unwrap();
             let seq = g.bump_move_seq(window_id);
+            g.reset_probe_budget(window_id);
             if let Some(sub) = g.pending_submitter.remove(window_id) {
                 g.move_submitters.insert(window_id.to_string(), sub);
             }
