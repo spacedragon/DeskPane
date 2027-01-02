@@ -1,7 +1,7 @@
 use deskpane_i18n as tr;
 use std::time::Instant;
 
-use deskpane_protocol::DisplayInfo;
+use deskpane_protocol::{DisplayInfo, StreamCursorMode};
 use serde::{Deserialize, Serialize};
 
 /// Canonical pseudo-device ID for the primary iroh network video stream (`stream_id = 0`).
@@ -175,10 +175,46 @@ pub enum ScaleMode {
 /// Local cursor presentation strategy (Plan 1 `.remoteOnly` + Plan 2 `.localSynced` reservation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorMode {
-    /// Plan 1: hide local macOS cursor inside active `videoDisplayRect` while controlling.
+    /// Plan 1: hide local cursor inside active `videoDisplayRect` while controlling,
+    /// because the Host cursor is composited into the streamed frame.
     RemoteOnly,
-    /// Plan 2 (reserved): render synced remote cursor shape locally.
+    /// Plan 2: the Host suppresses its cursor in the streamed frame, so the
+    /// local cursor is the only cursor and must never be hidden. Host cursor
+    /// shape sync is reserved; the system cursor is shown where shape sync
+    /// is not supported.
     LocalSynced,
+}
+
+/// Cursor mode to request when starting or rebuilding the network video
+/// stream. `game` is the classifier's effective mode and `relative` is the
+/// raw relative-mouse toggle: either one keeps the Host cursor, because
+/// classification alone can report Office or Media while relative input
+/// is on. Only a controlling stream whose Host still grants control may
+/// suppress the Host cursor, because a viewer (or a paused/reassigned
+/// controller) sends no pointer positions and would otherwise see no
+/// cursor. `host_supports_local_synced` is the negotiated
+/// `Capabilities::local_synced_cursor` flag.
+pub fn desired_stream_cursor_mode(
+    game: bool,
+    relative: bool,
+    desired: ControlState,
+    host_control_enabled: bool,
+    host_supports_local_synced: bool,
+) -> StreamCursorMode {
+    StreamCursorMode::default_for(
+        game || relative,
+        desired == ControlState::Controlling && host_control_enabled,
+        host_supports_local_synced,
+    )
+}
+
+impl From<StreamCursorMode> for CursorMode {
+    fn from(mode: StreamCursorMode) -> Self {
+        match mode {
+            StreamCursorMode::RemoteOnly => Self::RemoteOnly,
+            StreamCursorMode::LocalSynced => Self::LocalSynced,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +274,9 @@ impl CursorPresentationState {
                     LocalCursorAppearance::SystemDefault
                 }
             }
+            // The Host cursor is suppressed in the frame, so hiding the
+            // local cursor here would leave no cursor at all. The debug
+            // hide toggle only applies to RemoteOnly.
             CursorMode::LocalSynced => LocalCursorAppearance::SystemDefault,
         }
     }
@@ -308,7 +347,8 @@ impl CursorPresentationState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CursorVisibilityTracker {
     last_hidden: bool,
-    /// Incremented on every visible-to-hidden transition. Rust assigns it,
+    owner_changed: bool,
+    /// Incremented on every hide transition or handoff. Rust assigns it,
     /// passes it to the native side, and the native fallback echoes it back
     /// so stale restores can be recognised.
     generation: u64,
@@ -319,6 +359,16 @@ pub struct CursorVisibilityTracker {
 impl CursorVisibilityTracker {
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn owns_hide(&self, generation: u64) -> bool {
+        self.last_hidden && self.generation == generation
+    }
+
+    /// A direct handoff must supersede restores from the previous window
+    /// without flashing the arrow between two hidden pictures.
+    pub fn change_owner(&mut self) {
+        self.owner_changed = true;
     }
 
     pub fn epoch_at_hide(&self) -> u64 {
@@ -333,7 +383,8 @@ impl CursorVisibilityTracker {
 
     /// Returns `Some((hidden, generation))` only when the desired state changed.
     pub fn update(&mut self, hidden: bool, epoch: u64) -> Option<(bool, u64)> {
-        if hidden == self.last_hidden {
+        let handoff = std::mem::take(&mut self.owner_changed);
+        if hidden == self.last_hidden && !(hidden && handoff) {
             return None;
         }
         if hidden {
@@ -349,7 +400,8 @@ impl CursorVisibilityTracker {
     /// A visible-to-hidden force starts a new generation; re-asserting an
     /// already-hidden state keeps the current one.
     pub fn force(&mut self, hidden: bool, epoch: u64) -> (bool, u64) {
-        if hidden && !self.last_hidden {
+        let handoff = std::mem::take(&mut self.owner_changed);
+        if hidden && (!self.last_hidden || handoff) {
             self.apply_hide(epoch);
         } else {
             self.last_hidden = hidden;

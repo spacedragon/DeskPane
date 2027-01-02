@@ -56,7 +56,15 @@ impl Visit {
             client_id: "client".into(), client_name: "client".into(), auth_token: "fixture".into(),
             capabilities: caps.clone(), session: None,
         })]).await;
-        let [MessageBody::Welcome(welcome)] = &messages[..] else { panic!("{messages:?}") };
+        let [MessageBody::Welcome(welcome), rest @ ..] = &messages[..] else { panic!("{messages:?}") };
+        // This desktop reserves the vacant slot even during a Host pause.
+        if !enabled && caps.control_state {
+            assert_eq!(rest, [MessageBody::ControlState(ControlState {
+                active: false, reason: "host_paused".into(), text_control_epoch: None,
+            })]);
+        } else {
+            assert!(rest.is_empty(), "unexpected messages after Welcome: {rest:?}");
+        }
         assert!(welcome.clipboard_enabled);
         assert_eq!(welcome.control_enabled, enabled);
         assert_eq!(welcome.capabilities.text_control_epoch,
@@ -72,6 +80,14 @@ impl Visit {
         assert!(self.session.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
     }
 
+    // Opening the desktop or saving a toggle may still need the Host's disk worker.
+    async fn next(&mut self) -> MessageBody {
+        tokio::select! {
+            result = read_message(&mut self.peer) => result.unwrap().unwrap().body,
+            _ = &mut self.session => panic!("Host closed during exchange {}", self.marker),
+        }
+    }
+
     async fn exchange(&mut self, frames: impl IntoIterator<Item = MessageBody>) -> Vec<MessageBody> {
         for body in frames {
             write_message(&mut self.peer, &WireMessage::v1(body)).await.unwrap();
@@ -84,7 +100,7 @@ impl Visit {
         self.pump();
         let mut seen = Vec::new();
         loop {
-            match read_message(&mut self.peer).await.unwrap().unwrap().body {
+            match self.next().await {
                 MessageBody::Pong(p) if p.seq == self.marker => return seen,
                 other => seen.push(other),
             }
@@ -96,13 +112,26 @@ impl Visit {
         assert!(seen.is_empty(), "unexpected wire traffic: {seen:?}");
     }
 
+    async fn reopen(&mut self) {
+        self.quiet([toggle(true)]).await;
+        crate::ui::controller::tests::wait_for_clipboard_grant(&self.host, &mut self.session).await;
+        // Let the session subscribe to new copies before making the next one.
+        self.quiet([]).await;
+    }
+
     async fn upload(&mut self, text: &str, applied: bool, seq: u64) {
         let before = self.desktop.get_clipboard_text().unwrap();
         assert_ne!(before.as_deref(), Some(text), "a write must be observable");
         let update_id = format!("probe-{}", self.marker);
-        let seen = self.exchange([MessageBody::ClipboardUpdate(ClipboardUpdate {
+        let mut seen = self.exchange([MessageBody::ClipboardUpdate(ClipboardUpdate {
             source_device_id: "client".into(), text: text.into(), update_id: update_id.clone(), host_seq: None,
         })]).await;
+        // A copy deferred behind a toggle can be acknowledged after Pong.
+        // Wait for that original reply and fence it without resending the copy.
+        if seen.is_empty() {
+            seen.push(self.next().await);
+            seen.extend(self.exchange([]).await);
+        }
         assert_eq!(seen, [MessageBody::ClipboardAck(ClipboardAck {
             update_id, host_seq: seq, applied,
             reason: (!applied).then(|| "clipboard_sync_disabled".into()),
@@ -196,7 +225,7 @@ async fn direct() {
     v.desktop.simulate_local_clipboard_copy("device off");
     v.quiet([]).await;
     v.upload("device off upload", false, 4).await;
-    v.quiet([toggle(true)]).await;
+    v.reopen().await;
     v.host.set_clipboard_allowed(false).await.unwrap();
     assert_eq!(v.exchange([]).await, [MessageBody::ClipboardPolicy { generation: 0 }]);
     v.quiet([control(false), control(true)]).await;
@@ -303,6 +332,8 @@ async fn only_non_reporting_peers_retain_implicit_text_control() {
             Capabilities::default(),
         ] {
             let legacy = !caps.control_state && !caps.desktop_input;
+            // desktop_input alone does not opt in to an initial pause notice.
+            drop(Visit::with_control(caps.clone(), false, false).await);
             let mut v = Visit::open(caps.clone(), false).await;
             let waiting = || MessageBody::ControlState(ControlState {
                 text_control_epoch: None,
@@ -400,7 +431,7 @@ async fn only_current_visible_control_reopens_text_after_an_initial_pause() {
             v.quiet([toggle(false)]).await;
             v.desktop.simulate_local_clipboard_copy("device private");
             v.quiet([]).await;
-            v.quiet([toggle(true)]).await;
+            v.reopen().await;
             v.download("after device", 3).await;
             v.host.set_clipboard_allowed(false).await.unwrap();
             assert_eq!(v.exchange([]).await, [MessageBody::ClipboardPolicy { generation: 0 }]);

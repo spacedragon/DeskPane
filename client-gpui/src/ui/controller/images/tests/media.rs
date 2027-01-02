@@ -4,7 +4,7 @@ use super::*;
 use crate::bridge::{NativeBridge, VideoDeviceInfo, VideoSignalSnapshot};
 use crate::model::{
     state::{ControlState as Mode, HostLink, VideoSignal, VideoSourcePreference, VideoSourceRouter},
-    store::{ClientPrefsStore, PairingStore},
+    store::PairingStore,
 };
 use crate::transport::client::shared_runtime;
 use crate::ui::{controller::{AppController, TextEvents}, preferences::Surface};
@@ -44,7 +44,13 @@ impl Wire {
                 self.pump();
                 let mut seen = Vec::new();
                 loop {
-                    match read_message(&mut self.peer).await.unwrap().unwrap().body {
+                    // A Host operation can finish asynchronously (including
+                    // opening the desktop). Keep polling it until the barrier.
+                    let message = tokio::select! {
+                        result = read_message(&mut self.peer) => result.unwrap().unwrap(),
+                        _ = &mut self.session => panic!("Host closed before the barrier"),
+                    };
+                    match message.body {
                         MessageBody::Pong(p) if p.seq == self.marker => return seen,
                         other => seen.push(other),
                     }
@@ -74,6 +80,38 @@ impl Wire {
     fn toggle(&mut self, c: &mut AppController, enabled: bool) {
         c.set_clipboard_sync("host", enabled);
         assert_eq!(self.flush(c), [MessageBody::ClipboardToggle(ClipboardToggle { enabled })]);
+        if enabled {
+            self.wait_for_grant();
+        }
+    }
+
+    fn wait_for_grant(&mut self) {
+        shared_runtime().block_on(crate::ui::controller::tests::wait_for_clipboard_grant(
+            &self.host.runtime, &mut self.session,
+        ));
+        assert!(self.exchange([]).is_empty(), "reopening replayed an old copy");
+    }
+
+    fn saved_on_host(&self) -> bool {
+        let state = self.host.runtime.store.load_state().unwrap();
+        assert!(state.control_enabled && !state.clipboard_blocked);
+        state.paired_clients[0].clipboard_enabled
+    }
+
+    #[track_caller]
+    fn assert_withdrawn(&self) {
+        // The FIFO barrier proves delivery. Revocation must already be effective,
+        // but the Host saves it on a separate task, even after the session closes.
+        shared_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                assert!(!self.host.runtime.state.lock().await.paired_clients[0].clipboard_enabled);
+                let mut poll = tokio::time::interval(Duration::from_millis(5));
+                loop {
+                    poll.tick().await;
+                    if !self.saved_on_host() { break; }
+                }
+            }).await.expect("Host did not persist the device withdrawal");
+        });
     }
 
     fn event(&self, c: &AppController, frame: MessageBody) -> HostClientEvent {

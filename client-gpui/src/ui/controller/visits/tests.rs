@@ -675,6 +675,11 @@ impl SlowDisk {
 
     /// The answer of the Host has arrived, but the pairing is not saved.
     fn code_accepted(&mut self, host: &Host) {
+        // Leaving the first desktop starts asynchronous Host cleanup. A Host
+        // still releasing that session cannot issue another long-term code.
+        self.app.until("the Host to release the previous desktop", |_| {
+            host.rt.active_session_client_id.try_lock().is_ok_and(|active| active.is_none())
+        });
         let (way, code) = (host.way(), Zeroizing::new(code(host, Purpose::LongTerm)));
         let before = self.app.act(|ctrl, _| {
             ctrl.connect_with_code(Plan::New(way), code);
@@ -1651,6 +1656,10 @@ impl Loss {
         app.enter(host.way(), &code(&host, Purpose::LongTerm));
         app.connected();
         app.act(|ctrl, cx| ctrl.exit_desktop_session("test", cx));
+        // The paired connection must be gone at the Host before opening
+        // the one through the cable. Otherwise it can refuse our own dial
+        // as busy before the loss under test has even begun.
+        app.freed(&host);
         let cable = Cable::new(host.quic());
         let address = host.behind(cable.near);
         let id = app.act(|ctrl, cx| {
@@ -2036,6 +2045,26 @@ fn lose_until(back: Back) {
 }
 
 #[test]
+fn releasing_the_previous_window_cannot_disconnect_a_reopened_desktop() {
+    let (host, mut app) = (host("Office"), App::new());
+    app.enter(host.way(), &code(&host, Purpose::LongTerm));
+    app.connected();
+    let old = app.act(|ctrl, cx| {
+        let old = ctrl.session_window.unwrap();
+        ctrl.exit_desktop_session("test", cx);
+        old
+    });
+    app.freed(&host);
+    app.act(|ctrl, cx| ctrl.open_or_focus_session_window(ControlState::Controlling, cx));
+    // Delayed GPUI disposal can arrive after the next dial has begun.
+    app.app.update(|cx| {
+        old.update(cx, |_, window, _| window.remove_window()).unwrap();
+    });
+    app.act(|ctrl, _| assert!(ctrl.is_session_open(), "{:?}", ctrl.host_link()));
+    app.connected();
+}
+
+#[test]
 fn a_real_loss_before_anyone_notices() {
     lose_until(Back::BeforeAnyoneNotices);
 }
@@ -2322,4 +2351,83 @@ fn a_visitor_returns_after_a_short_loss_of_the_network() {
     assert!(matches!(&panel, Panel::Visit { over: false, problem: None, .. }), "{panel:?}");
     test.cable.set(false);
     test.app.connected();
+}
+
+#[cfg(windows)]
+#[test]
+fn dxgi_static_desktop_waits_for_the_ninth_sample_before_enabling_input() {
+    use crate::transport::media::EMBEDDED_CURSOR_TAG;
+    use gpui_d3d11::video::PresentQueue;
+    use std::{cell::Cell, rc::Rc};
+
+    struct Viewer {
+        ctrl: Entity<AppController>,
+        redraws: Rc<Cell<u32>>,
+    }
+    impl gpui_kit::Render for Viewer {
+        fn render(
+            &mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            // Track controller changes just like SessionWindowView. Count
+            // software redraws without generating any more DXGI submissions.
+            let _ = self.ctrl.read(cx);
+            self.redraws.set(self.redraws.get() + 1);
+            gpui_kit::div()
+        }
+    }
+
+    let mut app = App::new();
+    let mut queue = PresentQueue::default();
+    let redraws = Rc::new(Cell::new(0));
+    let _viewer = app.app.add_window(|_, _| Viewer {
+        ctrl: app.ctrl.clone(),
+        redraws: redraws.clone(),
+    });
+    let health = deskpane_protocol::VideoHealth {
+        epoch: 7,
+        latest: Some(1),
+        ordinary: Some(true),
+        input_epoch: Some(55),
+        repair: false,
+        preview: None,
+        window: None,
+    };
+    app.act(|ctrl, _| {
+        ctrl.video_router.network_video_active = true;
+        ctrl.stream.legacy = false;
+        ctrl.stream.desktop_input = true;
+        ctrl.hud_visible = true; // Keep native keyboard capture off in this headless test.
+        ctrl.input_controller.set_host_state(true, true);
+        ctrl.input_controller.set_user_control_enabled(true);
+        ctrl.input_controller.set_window_focused(true);
+        ctrl.input_controller.set_video_signal_active(false);
+        ctrl.stream.update(health, Instant::now(), 0);
+        ctrl.stream.picked(1);
+        let trace = ctrl.stream.surface_trace(
+            EMBEDDED_CURSOR_TAG | (7 << 16) | 1, 0, 0.,
+            &ctrl.host_client, &ctrl.av_sync, &ctrl.bridge,
+            ctrl.shared_video.frame_wakeup_tx.clone(),
+        ).unwrap();
+        queue.submitted(Some(8), trace);
+    });
+    // Exercise the controller's real 200 ms timer and UI notification.
+    // The host renews health but sends no new picture.
+    for sample in 1..=9 {
+        app.act(|ctrl, _| ctrl.stream.update(health, Instant::now(), 0));
+        let matched = sample == 9;
+        assert_eq!(queue.displayed(matched.then_some(8), sample as f64), !matched);
+        let before = redraws.get();
+        app.app.executor().advance_clock(Duration::from_millis(200));
+        app.app.run_until_parked();
+        assert!(redraws.get() > before);
+        app.act(|ctrl, _| {
+            assert!(ctrl.stream.caught_up());
+            assert_eq!(ctrl.stream.presentation_delayed(), sample == 8);
+            assert_eq!(ctrl.stream.receipt().map(|f| (f.epoch, f.seq)), matched.then_some((7, 1)));
+            assert_eq!(ctrl.stream.presented_cursor(), matched);
+            assert_eq!(ctrl.input_controller.video_epoch, matched.then_some(55));
+            assert_eq!(ctrl.input_controller.video_signal_active, matched);
+            assert_eq!(ctrl.input_controller.is_forwarding_active(), matched);
+        });
+    }
 }

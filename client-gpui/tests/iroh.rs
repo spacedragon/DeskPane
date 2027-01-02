@@ -300,6 +300,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
             tokio::spawn(async move {
                 let _ = event_tx
                     .push(StreamPipelineEvent::Started {
+                        cursor_mode: config.cursor_mode,
                         stream_id: config.stream_id,
                         codec,
                         tier: EncoderTier::Nvenc,

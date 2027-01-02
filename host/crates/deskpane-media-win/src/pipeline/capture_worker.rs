@@ -191,7 +191,6 @@ struct Source {
     dxgi: DxgiCaptureBackend,
     control: Option<Arc<RecoveryControl>>,
     masked: bool,
-    cursor: bool,
     initial_fps: u32,
 }
 
@@ -239,10 +238,7 @@ impl Source {
             capture_ts_us: frame.capture_ts_us,
             present_at: frame.present_at,
             force_idr: frame.force_idr,
-            overlay: self
-                .cursor
-                .then(|| capture.plan1_cursor_overlay())
-                .flatten(),
+            overlay: capture.plan1_cursor_overlay(),
         });
         Ok(update)
     }
@@ -368,14 +364,12 @@ impl Capture {
         let id = config.stream_id;
         let initial_fps = config.max_fps;
         let control = config.recovery.clone();
-        let cursor = config.cursor_mode == deskpane_protocol::StreamCursorMode::RemoteOnly;
         let open = move |display| -> Result<Source, String> {
             Ok(Source {
                 generation: CaptureGeneration::default(),
                 dxgi: DxgiCaptureBackend::new(id, display)?,
                 control: control.clone(),
                 masked,
-                cursor,
                 initial_fps,
             })
         };

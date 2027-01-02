@@ -32,17 +32,12 @@ fn fill(c: &AppController, count: usize) -> Vec<MessageBody> {
     frames
 }
 
-fn saved(w: &Wire) -> bool {
-    let state = w.host.runtime.store.load_state().unwrap();
-    assert!(state.control_enabled && !state.clipboard_blocked);
-    state.paired_clients[0].clipboard_enabled
-}
-
 fn reopen(c: &mut AppController, w: &mut Wire) {
-    assert!(!saved(w) && !c.access.lease.permitted());
+    assert!(!c.access.lease.permitted());
+    w.assert_withdrawn();
     w.denied(c);
     w.toggle(c, true);
-    assert!(saved(w) && c.access.lease.permitted());
+    assert!(w.saved_on_host() && c.access.lease.permitted());
     w.works(c, "new host text", "new client text");
     assert!(c.host_client.memory_sent().is_empty() && w.exchange([]).is_empty());
 }
@@ -55,12 +50,12 @@ fn ready_cannot_overtake_device_off() {
         w.host_switch(c, true);
         let frames = c.host_client.memory_sent();
         assert_eq!(frames.len(), 2);
-        assert!(saved(w), "dequeue is not delivery");
+        assert!(w.saved_on_host(), "dequeue is not delivery");
         assert!(w.exchange([frames[0].clone()]).is_empty());
         w.host.desktop.simulate_local_clipboard_copy("between frames");
         let seen = w.exchange([]);
         assert!(seen.is_empty(), "Host sent before the second frame: {seen:?}");
-        assert!(!saved(w));
+        w.assert_withdrawn();
         assert_eq!(frames, [off(), ready(w)]);
         assert!(w.exchange([frames[1].clone()]).is_empty());
         reopen(c, w);
@@ -94,7 +89,7 @@ fn ready_cannot_evict_device_off() {
 fn delivered_off_survives_rejected_enable() {
     controlled(|c, w| {
         w.toggle(c, false);
-        assert!(!saved(w));
+        w.assert_withdrawn();
         pause(c, w);
         let filler = fill(c, N);
         c.set_clipboard_sync("host", true);
@@ -119,7 +114,7 @@ fn device_off_survives_a_full_queue_and_failed_reopen() {
         c.set_clipboard_sync("host", true);
         assert!(!old.is_live() && !c.access.lease.permitted());
         let frames = c.host_client.memory_sent();
-        assert!(saved(w));
+        assert!(w.saved_on_host());
         assert_eq!(frames.len(), N);
         assert_eq!(frames[0], off());
         assert_eq!(frames[1..], filler[..]);
@@ -140,7 +135,11 @@ fn agree(c: &AppController, w: &Wire, on: bool) {
     assert_eq!(ours(&c.pairings.store().load().hosts), on, "saved");
     assert_eq!(c.clipboard_controller.enabled, on, "used by a paste");
     assert_eq!(c.access.lease.permitted(), on, "shared");
-    assert_eq!(saved(w), on, "on the Host");
+    if on {
+        assert!(w.saved_on_host(), "on the Host");
+    } else {
+        w.assert_withdrawn();
+    }
 }
 
 fn deliver(w: &mut Wire, frames: &[MessageBody]) {
@@ -331,7 +330,7 @@ fn an_unsendable_key_up_ends_the_session_and_releases_it() {
         // The network task drops its stream now, and so does the Host.
         w.session = Box::pin(std::future::pending());
         assert_eq!(typed(w), [true, false]);
-        assert!(!saved(w));
+        w.assert_withdrawn();
     });
 }
 

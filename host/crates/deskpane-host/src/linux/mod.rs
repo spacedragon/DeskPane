@@ -724,6 +724,7 @@ impl Routes {
                         self.pending_video = Some(StreamPipelineEvent::Started {
                             stream_id: self.video_id, codec: VideoCodec::H264,
                             tier: EncoderTier::X264, width, height, fps,
+                            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                         });
                     }
                 }
@@ -776,6 +777,7 @@ impl Routes {
                         stream_id: self.video_id, codec: VideoCodec::H264,
                         tier,
                         width, height, fps,
+                        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                     });
                 }
                 let size = self.coded_size.or(self.native_size).or(self.software_size).unwrap_or(size);
@@ -874,6 +876,13 @@ impl AudioStreamProducerHandle for Producer {
 }
 
 impl VideoStreamProvider for Portal {
+    fn supports_local_synced_cursor(&self) -> bool {
+        // The portal child is started before any StartStream arrives and
+        // always requests the same cursor mode, so suppression cannot be
+        // selected per stream. Never advertise LocalSynced support.
+        false
+    }
+
     fn start_stream(
         &self,
         config: StreamPipelineConfig,
@@ -920,6 +929,7 @@ impl VideoStreamProvider for Portal {
             width: size.0,
             height: size.1,
             fps,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         });
         routes.video = Some((id, sink));
         Ok(Box::new(Producer(self.clone(), id)))

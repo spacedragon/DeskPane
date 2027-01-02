@@ -264,6 +264,7 @@ async fn start_video(
     .unwrap();
     let (sink, ctrl) = sinks.recv().await.unwrap();
     sink.push(StreamPipelineEvent::Started {
+        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         stream_id: 0,
         codec: VideoCodec::Hevc,
         tier: EncoderTier::MediaFoundationHw,

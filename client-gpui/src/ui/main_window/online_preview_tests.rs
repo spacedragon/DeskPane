@@ -28,29 +28,41 @@ const PHASE: &str = "DESKPANE_TEST_PREVIEW_PHASE";
 #[derive(Default)]
 struct Video {
     starts: AtomicUsize,
+    modes: Arc<std::sync::Mutex<Vec<deskpane_protocol::StreamCursorMode>>>,
     stops: Arc<AtomicUsize>,
 }
 
 struct Producer {
+    modes: Arc<std::sync::Mutex<Vec<deskpane_protocol::StreamCursorMode>>>,
     stops: Arc<AtomicUsize>,
-    _sink: deskpane_host::video_stream::VideoSink,
+    sink: deskpane_host::video_stream::VideoSink,
 }
 
 impl deskpane_host::video_stream::VideoStreamProducerHandle for Producer {
     fn request_idr(&self) {}
+    fn set_cursor_mode(&self, mode: deskpane_protocol::StreamCursorMode) {
+        self.modes.lock().unwrap().push(mode);
+        self.sink.push(deskpane_media_win::StreamPipelineEvent::CursorMode(mode));
+    }
     fn stop(&self) {
         self.stops.fetch_add(1, SeqCst);
     }
 }
 
 impl deskpane_host::video_stream::VideoStreamProvider for Video {
+    fn supports_local_synced_cursor(&self) -> bool {
+        true
+    }
+
     fn start_stream(
         &self,
         config: deskpane_media_win::StreamPipelineConfig,
         sink: deskpane_host::video_stream::VideoSink,
     ) -> Result<Box<dyn deskpane_host::video_stream::VideoStreamProducerHandle>, String> {
+        self.modes.lock().unwrap().push(config.cursor_mode);
         self.starts.fetch_add(1, SeqCst);
         sink.push(deskpane_media_win::StreamPipelineEvent::Started {
+            cursor_mode: config.cursor_mode,
             stream_id: config.stream_id,
             codec: deskpane_protocol::VideoCodec::Hevc,
             tier: deskpane_media_win::EncoderTier::Nvenc,
@@ -58,7 +70,7 @@ impl deskpane_host::video_stream::VideoStreamProvider for Video {
             height: 720,
             fps: 30,
         });
-        Ok(Box::new(Producer { stops: self.stops.clone(), _sink: sink }))
+        Ok(Box::new(Producer { modes: self.modes.clone(), stops: self.stops.clone(), sink }))
     }
 }
 
@@ -220,6 +232,7 @@ fn a_paired_host_shows_one_preview_each_time_it_is_online() {
     // The client is a new process each time, with the same profile.
     for phase in [
         "first",
+        "cursor",
         "headless",
         "legacy",
         "desktop-live",
@@ -289,6 +302,7 @@ fn client() {
 
     match phase.as_str() {
         "first" => first(&mut page, &mut host),
+        "cursor" => cursor_handoffs(&mut page, &mut host),
         "headless" => headless(&mut page, &mut host),
         "legacy" => legacy(&mut page, &mut host),
         "settings" => settings(&mut page, &profile),
@@ -413,6 +427,106 @@ fn again(page: &mut Page, host: &mut Host) {
     wait(page, Duration::from_secs(3));
     assert!(page.preview().is_none());
     assert_eq!(host.taken.load(SeqCst), 1);
+}
+
+/// Capture requests observed by the Host after main-window actions.
+fn cursor_handoffs(page: &mut Page, host: &mut Host) {
+    use crate::{bridge::VideoDeviceInfo, model::state::CursorMode, ui::preferences::Surface};
+    use deskpane_protocol::StreamCursorMode::{LocalSynced, RemoteOnly};
+
+    let video = Arc::new(Video::default());
+    host.video = Some(video.clone());
+    page.moved(host.start());
+    page.check();
+    let expect = |page: &mut Page, modes: &[_]| {
+        let stage = format!("cursor handoff {} to {:?}", modes.len(), modes.last().unwrap());
+        page.until(&stage, |_| video.modes.lock().unwrap().len() >= modes.len());
+        assert_eq!(video.modes.lock().unwrap().as_slice(), modes);
+        page.ctrl.read_with(page.cx, |c, _| {
+            // This mock sends statuses without pictures. No request or
+            // acknowledgement proves a Host cursor has been displayed.
+            assert_eq!(c.cursor_state.mode, CursorMode::LocalSynced);
+        });
+    };
+    let open = |page: &mut Page, mode| {
+        page.ctrl.update(page.cx, |c, cx| c.open_or_focus_session_window(mode, cx));
+    };
+    open(page, ControlState::ViewOnly);
+    page.until("connected", |p| p.ctrl.read_with(p.cx, |c, _| c.host_link().is_connected()));
+    page.ctrl.update(page.cx, |c, _| c.set_display_hz(60, true));
+    expect(page, &[RemoteOnly]);
+    open(page, ControlState::Controlling);
+    expect(page, &[RemoteOnly, LocalSynced]);
+    open(page, ControlState::ViewOnly);
+    expect(page, &[RemoteOnly, LocalSynced, RemoteOnly]);
+    open(page, ControlState::Controlling);
+    expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced]);
+    // Register a competing single window on this same Host. The desktop
+    // receives the actual revocation over QUIC and changes the live cursor.
+    let registry = &host.runtime().remote_apps;
+    let (_app, grant, _cancel) = registry.register_app(
+        "window".into(), "other".into(), "win:2".into(), Some(29),
+    ).unwrap();
+    assert!(grant.borrow().read_only);
+    registry.takeover("other").unwrap();
+    expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, RemoteOnly]);
+    page.ctrl.read_with(page.cx, |c, _| {
+        assert!(!c.host_control_enabled && c.input_controller.user_control_enabled);
+    });
+    open(page, ControlState::ViewOnly);
+    let viewer = page.ctrl.read_with(page.cx, |c, _| c.session_window.unwrap().window_id());
+    open(page, ControlState::Controlling);
+    page.ctrl.update(page.cx, |c, _| {
+        assert_eq!(c.session_window.unwrap().window_id(), viewer);
+        assert_eq!(c.desired_control_state(), ControlState::ViewOnly);
+        assert!(!c.input_controller.user_control_enabled && !c.input_controller.video_signal_active);
+        assert_eq!(c.session_toast.as_ref().unwrap().message, deskpane_i18n::waiting_frame());
+    });
+    // The first health report establishes the video epoch and invalidates
+    // earlier signals. This producer sends no pictures, so model one only
+    // after the controller has processed that boundary.
+    page.until("initial video epoch", |p| p.ctrl.read_with(p.cx, |c, _| c.stream.health.is_some()));
+    page.ctrl.update(page.cx, |c, _| {
+        assert!(c.start_control_waits_for_picture());
+        assert!(c.input_controller.set_video_signal_active(true).is_empty());
+        c.sync_native_control_hooks();
+    });
+    // A subsequent health report must leave the picture usable without
+    // transferring control to this viewer.
+    let presented = Instant::now();
+    page.until("video health after presentation", |p| {
+        p.ctrl.read_with(p.cx, |c, _| c.stream.health.is_some_and(|(_, at)| at > presented))
+    });
+    page.ctrl.read_with(page.cx, |c, _| {
+        assert!(c.input_controller.video_signal_active);
+        assert_eq!(c.desired_control_state(), ControlState::ViewOnly);
+        assert!(!c.host_control_enabled && !c.input_controller.user_control_enabled);
+        assert!(c.session_toast.is_none(), "{:?}", c.session_toast);
+    });
+    assert!(!grant.borrow().read_only);
+    assert_eq!(registry.controller_client_id().as_deref(), Some("other"));
+    open(page, ControlState::Controlling);
+    expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, RemoteOnly, LocalSynced]);
+    assert!(grant.borrow().read_only);
+    page.ctrl.read_with(page.cx, |c, _| {
+        assert!(c.host_control_enabled);
+        assert!(c.session_toast.is_none(), "{:?}", c.session_toast);
+    });
+    assert_eq!(video.starts.load(SeqCst), 1);
+    assert_eq!(video.stops.load(SeqCst), 0);
+
+    page.ctrl.update(page.cx, |c, cx| {
+        c.update_video_devices(vec![VideoDeviceInfo { id: "card".into(), ..Default::default() }]);
+        c.choose_source(Surface::Session, Some("card"));
+        assert!(!c.network_video_active());
+        assert_eq!(c.cursor_state.mode, CursorMode::RemoteOnly);
+        c.set_relative_mouse_mode(true, cx);
+        c.set_relative_mouse_mode(false, cx);
+        assert_eq!(c.cursor_state.mode, CursorMode::RemoteOnly);
+        c.choose_source(Surface::Session, None);
+    });
+    expect(page, &[RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, RemoteOnly, LocalSynced, LocalSynced]);
+    page.ctrl.update(page.cx, |c, cx| c.exit_desktop_session("test", cx));
 }
 
 /// No display at startup. A session makes one available, then hides
@@ -553,6 +667,7 @@ fn legacy(page: &mut Page, host: &mut Host) {
                 chroma: None,
                 chroma_reason: None,
                 encoder_diagnostics: None,
+                cursor_mode: None,
             };
             c.handle_host_event(HostClientEvent::VideoStreamStatus(status), cx);
             assert!(c.home_preview().is_none() && c.desktop_access.frosted_preview);

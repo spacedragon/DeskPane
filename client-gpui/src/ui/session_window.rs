@@ -52,6 +52,44 @@ const HUD_MARGIN: f64 = 16.0;
 const BANNER_TOP: f32 = 16.0;
 const BANNER_HEIGHT: f32 = 36.0;
 
+pub(super) fn control_action(ctrl: &AppController) -> (&'static str, Option<ControlState>) {
+    let controlling = ctrl.desired_control_state() == ControlState::Controlling;
+    // A Host pause reserves the controller's place. Let them opt out of
+    // resuming even while the picture is unavailable.
+    if controlling && (ctrl.host_control_paused || !ctrl.needs_control_grant()) {
+        (tr::switch_view(), Some(ControlState::ViewOnly))
+    } else if ctrl.start_control_waits_for_picture() {
+        (tr::waiting_frame(), None)
+    } else if controlling {
+        // A first connection or reconnect can preserve intent without a grant.
+        (tr::remote_app_takeover(), Some(ControlState::Controlling))
+    } else {
+        (tr::start_control(), Some(ControlState::Controlling))
+    }
+}
+
+fn picture_hint(holding: bool, delayed: bool) -> Option<&'static str> {
+    if delayed {
+        Some(tr::waiting_for_display())
+    } else {
+        holding.then(tr::picture_stalled)
+    }
+}
+
+fn render_picture_hint(message: &'static str) -> Div {
+    div()
+        .absolute()
+        .left(px(16.))
+        .top(px(BANNER_TOP))
+        .bg(tokens::hud_bg())
+        .text_color(rgb(0xf8fafc))
+        .rounded(px(12.))
+        .px(px(12.))
+        .py(px(6.))
+        .text_size(px(13.))
+        .child(message)
+}
+
 /// Centers a connection or notice capsule at the top of the canvas.
 fn top_banner(capsule: Div) -> Div {
     div()
@@ -373,14 +411,19 @@ impl SessionWindowView {
             });
         });
 
-        let visibility_sub = cx.observe_window_visibility(window, |this, visibility, _, cx| {
+        // GPUI can dispose of a previous viewer after the next dial has started.
+        // Only the current window owns desktop focus, visibility and teardown.
+        let owner = window.window_handle();
+        let visibility_sub = cx.observe_window_visibility(window, move |this, visibility, _, cx| {
             this.controller.update(cx, |ctrl, cx| {
+                if ctrl.session_window != Some(owner) { return; }
                 ctrl.set_session_visible(visibility.is_visible());
                 cx.notify();
             });
         });
 
-        let act_sub = cx.observe_window_activation(window, |this, window, cx| {
+        let act_sub = cx.observe_window_activation(window, move |this, window, cx| {
+            if this.controller.read(cx).session_window != Some(owner) { return; }
             let active = window.is_window_active();
             if !active {
                 this.corner.cancel_press();
@@ -403,6 +446,7 @@ impl SessionWindowView {
         let ctrl_close = controller.clone();
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            if ctrl_close.read(cx).session_window != Some(owner) { return true; }
             let _ = view.update(cx, |this, cx| this.finish_custom_fps(window, false, cx));
             ctrl_close.update(cx, |ctrl, cx| {
                 ctrl.exit_desktop_session("session_window_closed", cx);
@@ -414,7 +458,9 @@ impl SessionWindowView {
         let ctrl_release = controller.clone();
         let release_sub = cx.on_release(move |_this, cx| {
             ctrl_release.update(cx, |ctrl, cx| {
-                ctrl.exit_desktop_session("session_window_released", cx);
+                if ctrl.session_window == Some(owner) {
+                    ctrl.exit_desktop_session("session_window_released", cx);
+                }
             });
         });
 
@@ -1009,6 +1055,30 @@ impl SessionWindowView {
         cx.notify();
     }
 
+    fn control_button(ctrl: &AppController, fullscreen: bool, cx: &Context<Self>) -> Button {
+        let retry = matches!(ctrl.host_link(), HostLink::Error(_));
+        let (label, target) = control_action(ctrl);
+        Button::new(if fullscreen { "fullscreen-control" } else { "session-control" })
+            .label(if retry { tr::retry_connection() } else { label })
+            .outline()
+            .when(fullscreen, |button| button.w_full())
+            .when(!fullscreen, |button| button.small())
+            .disabled(ctrl.host_link().is_connecting() || target.is_none())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.controller.update(cx, |c, cx| {
+                    if retry {
+                        c.retry_host_connection();
+                    } else if !c.host_link().is_connecting() && let Some(target) = target {
+                        c.set_control_state(target);
+                    }
+                    cx.notify();
+                });
+                if !fullscreen {
+                    this.dismiss_status(cx);
+                }
+            }))
+    }
+
     fn connection_details(&self, cx: &Context<Self>) -> impl IntoElement {
         let c = self.controller.read(cx);
         let (label, color, _) = link_summary(c);
@@ -1088,13 +1158,6 @@ impl SessionWindowView {
                 (!stats.is_empty()).then(|| stats.join("  ·  "))
             }
             _ => None,
-        };
-        let action = if matches!(c.host_link(), HostLink::Error(_)) {
-            tr::retry_connection()
-        } else if c.desired_control_state() == ControlState::Controlling {
-            tr::switch_view()
-        } else {
-            tr::start_control()
         };
         let input_unavailable = c.host_link().is_connected() && !c.desktop_access.input;
         let input = match c.effective_control_state() {
@@ -1192,31 +1255,7 @@ impl SessionWindowView {
             )
             .child(
                 row(tr::input_devices(), input.into(), String::new()).when(host.is_some() && !input_unavailable, |r| {
-                    r.child(
-                        Button::new("session-control")
-                            .label(action)
-                            .outline()
-                            .small()
-                            .disabled(c.host_link().is_connecting())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.update(cx, |ctrl, cx| {
-                                    if matches!(ctrl.host_link(), HostLink::Error(_)) {
-                                        ctrl.retry_host_connection();
-                                    } else if !ctrl.host_link().is_connecting() {
-                                        let next = if ctrl.desired_control_state()
-                                            == ControlState::Controlling
-                                        {
-                                            ControlState::ViewOnly
-                                        } else {
-                                            ControlState::Controlling
-                                        };
-                                        ctrl.set_control_state(next);
-                                    }
-                                    cx.notify();
-                                });
-                                this.dismiss_status(cx);
-                            })),
-                    )
+                    r.child(Self::control_button(c, false, cx))
                 }),
             )
             .child(row(
@@ -2289,37 +2328,7 @@ impl SessionWindowView {
             .when(
                 ctrl.fullscreen_chrome.is_fullscreen && ctrl.session_host().is_some()
                     && (!host_connected || ctrl.desktop_access.input),
-                |panel| {
-                    let retry = matches!(ctrl.host_link(), HostLink::Error(_));
-                    let controlling = ctrl.desired_control_state() == ControlState::Controlling;
-                    panel.child(
-                        Button::new("fullscreen-control")
-                            .w_full()
-                            .outline()
-                            .label(if retry {
-                                tr::retry_connection()
-                            } else if controlling {
-                                tr::switch_view()
-                            } else {
-                                tr::start_control()
-                            })
-                            .disabled(host_connecting)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.controller.update(cx, |c, cx| {
-                                    if retry {
-                                        c.retry_host_connection();
-                                    } else {
-                                        c.set_control_state(if controlling {
-                                            ControlState::ViewOnly
-                                        } else {
-                                            ControlState::Controlling
-                                        });
-                                    }
-                                    cx.notify();
-                                });
-                            })),
-                    )
-                },
+                |panel| panel.child(Self::control_button(ctrl, true, cx)),
             )
     }
 
@@ -2417,6 +2426,7 @@ impl Render for SessionWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_fullscreen(window, cx);
         let ctrl = self.controller.read(cx);
+        let current_viewer = ctrl.session_window == Some(window.window_handle());
         if ctrl.hud_visible {
             if !self.fps.visible || self.fps.host.as_deref() != ctrl.session_host_id() {
                 let host = ctrl.session_host_id().map(str::to_owned);
@@ -2425,8 +2435,9 @@ impl Render for SessionWindowView {
         } else if self.fps.visible {
             self.finish_custom_fps(window, true, cx);
         }
-        self.controller
-            .update(cx, |ctrl, _| ctrl.draw_paced_frame(window));
+        if current_viewer {
+            self.controller.update(cx, |ctrl, _| ctrl.draw_paced_frame(window));
+        }
         let ctrl = self.controller.read(cx);
         let is_fs = ctrl.fullscreen_chrome.is_fullscreen;
         let titlebar_visible = ctrl.fullscreen_chrome.titlebar_visible();
@@ -2455,10 +2466,14 @@ impl Render for SessionWindowView {
         let frame_pb = ctrl
             .current_frame
             .as_ref()
+            .filter(|_| current_viewer)
             .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
         let network_selected = ctrl.is_network_video_selected();
         let network_active = ctrl.network_video_active();
-        let holding = network_active && ctrl.stream.holding;
+        let hint = picture_hint(
+            network_active && ctrl.stream.holding,
+            current_viewer && network_active && ctrl.stream.presentation_delayed(),
+        );
         let stats_profile = ctrl.profile(Surface::Session);
         let stats_state = network_active
             .then(|| stats_profile.stats_mode().detail())
@@ -2476,16 +2491,22 @@ impl Render for SessionWindowView {
                 }
                 (snapshot, detail, stats_profile.stats_position())
             });
-        if network_active && let Some(f) = &ctrl.current_frame {
-            ctrl.stream.observe(
-                crate::bridge::display::frame_id(&f.pixel_buffer),
+        if current_viewer && network_active
+            && let Some(f) = &ctrl.current_frame
+            && let Some(trace) = ctrl.stream.surface_trace(
                 f.sequence,
                 f.pts_us,
                 f.hold_ms,
                 &ctrl.host_client,
                 &ctrl.av_sync,
                 &ctrl.bridge,
-            );
+                ctrl.shared_video.frame_wakeup_tx.clone(),
+            )
+        {
+            crate::bridge::display::trace_surface(Some((
+                crate::bridge::display::frame_id(&f.pixel_buffer),
+                trace,
+            )));
         }
         let no_desktop = ctrl.host_link().is_connected() && !ctrl.desktop_access.available;
         let signal_desc = if no_desktop {
@@ -2755,7 +2776,7 @@ impl Render for SessionWindowView {
                                 titlebar_offset,
                                 is_fullscreen: is_fs,
                                 banner,
-                                stalled: holding,
+                                picture_hint: hint,
                                 obstacle,
                             },
                             &mut self.stats_cache,
@@ -2763,21 +2784,7 @@ impl Render for SessionWindowView {
                         ))
                     })
                     .child(file_drop_hint(drop_hint))
-                    .when(holding, |canvas| {
-                        canvas.child(
-                            div()
-                                .absolute()
-                                .left(px(16.))
-                                .top(px(16.))
-                                .bg(tokens::hud_bg())
-                                .text_color(rgb(0xf8fafc))
-                                .rounded(px(12.))
-                                .px(px(12.))
-                                .py(px(6.))
-                                .text_size(px(13.))
-                                .child(tr::picture_stalled()),
-                        )
-                    })
+                    .children(hint.map(render_picture_hint))
                     // 3a. Live connecting status banner (visible EVEN in fullscreen pure mode!)
                     .when_some(connecting, |canvas, message| {
                         canvas.child(top_banner(

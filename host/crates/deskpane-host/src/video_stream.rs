@@ -54,6 +54,7 @@ pub trait VideoStreamProducerHandle: Send + Sync {
     fn sender_lifetime(&self) -> Option<Box<dyn Send>> { None }
     fn request_idr(&self);
     fn set_fps(&self, _fps: Option<u16>) {}
+    fn set_cursor_mode(&self, _mode: deskpane_protocol::StreamCursorMode) {}
     fn stop(&self);
 }
 
@@ -68,6 +69,20 @@ pub trait VideoStreamProvider: Send + Sync {
         config: StreamPipelineConfig,
         event_tx: VideoSink,
     ) -> Result<Box<dyn VideoStreamProducerHandle>, String>;
+
+    /// Whether this backend can suppress the Host cursor in captured
+    /// frames for `StreamCursorMode::LocalSynced` (DXGI overlay off, WGC
+    /// cursor capture off). Backends that always embed the cursor, such as
+    /// the Linux portal, must keep returning false so Hosts do not
+    /// advertise a capability they cannot honor.
+    fn supports_local_synced_cursor(&self) -> bool {
+        false
+    }
+
+    /// Window and display capture may use different backends.
+    fn supports_window_cursor_suppression(&self) -> bool {
+        self.supports_local_synced_cursor()
+    }
 }
 
 #[cfg(windows)]
@@ -81,6 +96,14 @@ impl VideoStreamProducerHandle for WindowsProducerHandle {
         if let Ok(guard) = self.inner.lock() {
             if let Some(handle) = guard.as_ref() {
                 handle.request_idr();
+            }
+        }
+    }
+
+    fn set_cursor_mode(&self, mode: deskpane_protocol::StreamCursorMode) {
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(handle) = guard.as_ref() {
+                handle.set_cursor_mode(mode);
             }
         }
     }
@@ -99,6 +122,15 @@ pub struct WindowsVideoStreamProvider;
 
 #[cfg(windows)]
 impl VideoStreamProvider for WindowsVideoStreamProvider {
+    fn supports_local_synced_cursor(&self) -> bool {
+        // DXGI omits the Plan1 overlay.
+        true
+    }
+
+    fn supports_window_cursor_suppression(&self) -> bool {
+        deskpane_media_win::capture::wgc::WgcCaptureBackend::supports_cursor_suppression()
+    }
+
     fn start_stream(
         &self,
         config: StreamPipelineConfig,
@@ -354,6 +386,7 @@ struct Gate {
     ticket: u32,
     sent: std::collections::VecDeque<u16>,
     presented: Option<(u16, Instant)>,
+    presented_index: Option<usize>,
     preview_presented: bool,
     preview_generation: u64,
     scene_frames: crate::scene::Frames,
@@ -426,6 +459,7 @@ impl Gate {
             ticket: 0,
             sent: Default::default(),
             presented: None,
+            presented_index: None,
             preview_presented: false,
             preview_generation: 0,
             scene_frames: Default::default(),
@@ -1113,6 +1147,24 @@ impl Gate {
         }
     }
 
+    fn report_cursor_mode(&mut self, mode: deskpane_protocol::StreamCursorMode) {
+        // Only a sent keyframe can open input. Update a pending format
+        // in place, or repeat Running with the already displayed epoch.
+        let Some(format) = self.format.as_mut() else { return };
+        format.cursor_mode = Some(mode);
+        let mut status = format.clone();
+        if let Some((token, tx)) = &self.window_status_tx {
+            if self.window_ready {
+                status.window_epoch = Some(self.epoch);
+                let _ = tx.send((*token, self.window_generation, status));
+            }
+        } else if !self.sent.is_empty() {
+            if let Some((token, tx)) = &self.status_notify {
+                let _ = tx.send((*token, status));
+            }
+        }
+    }
+
     fn complete_window_send(&mut self, stream_id: u16, epoch: u32, generation: u64, idr: bool, sent: bool) {
         if self.epoch != epoch || self.window_generation != generation {
             return;
@@ -1155,6 +1207,7 @@ impl Gate {
         self.awaiting_key = true;
         self.presented = None;
         self.sent.clear();
+        self.presented_index = None;
         self.planned_ms.clear();
         self.rate.reset(Instant::now());
         self.due.clear();
@@ -1205,16 +1258,27 @@ impl Gate {
         }
     }
 
+    fn record_sent(&mut self, seq: u16) {
+        if self.sent.len() == 256 {
+            self.sent.pop_front();
+            self.presented_index = self.presented_index.and_then(|i| i.checked_sub(1));
+        }
+        self.sent.push_back(seq);
+    }
+
     fn ack(&mut self, ack: VideoPresented) {
-        if self.epoch != ack.epoch || !self.sent.contains(&ack.seq) {
+        if self.epoch != ack.epoch {
             return;
         }
-        if let Some((prev, _)) = self.presented {
-            let d = ack.seq.wrapping_sub(prev);
-            if d >= 0x8000 || (d == 0 && self.sent.back() != Some(&prev)) {
-                return;
-            }
+        // Once the previous presentation ages out, every retained send is
+        // newer, even if its wire sequence has advanced half a cycle or more.
+        let Some(index) = self.sent.iter().rposition(|&seq| seq == ack.seq) else { return };
+        if self.presented_index.is_some_and(|prev| {
+            index < prev || (index == prev && index + 1 != self.sent.len())
+        }) {
+            return;
         }
+        self.presented_index = Some(index);
         if self.retry_at.is_none() && self.repair.is_none_or(|r| r.seq == Some(ack.seq)) {
             self.failures = 0;
         }
@@ -1453,6 +1517,7 @@ impl Drop for Release {
 }
 
 struct Queued {
+    embedded_cursor: bool,
     _release: Option<Release>,
     generation: Option<CaptureGeneration>,
     ticket: u32,
@@ -1542,6 +1607,7 @@ fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> Vi
         chroma: None,
         chroma_reason: None,
         encoder_diagnostics: None,
+        cursor_mode: None,
     }
 }
 
@@ -1601,9 +1667,10 @@ impl VideoSink {
     }
 
     pub fn push(&self, event: StreamPipelineEvent) -> bool {
-        let generation = match &event {
-            StreamPipelineEvent::CapturedFrame(_, generation) => Some(generation.clone()),
-            _ => None,
+        let (generation, frame_mode) = match &event {
+            StreamPipelineEvent::CapturedFrame(_, generation) => (Some(generation.clone()), None),
+            StreamPipelineEvent::CursorFrame(_, generation, mode) => (Some(generation.clone()), *mode),
+            _ => (None, None),
         };
         let release = (generation.is_some() || matches!(event, StreamPipelineEvent::Frame(_)))
             .then(|| self.release.clone().map(Release))
@@ -1613,13 +1680,18 @@ impl VideoSink {
         }
         let site = match &event {
             StreamPipelineEvent::Capture { .. } => "capture",
-            StreamPipelineEvent::Frame(_) | StreamPipelineEvent::CapturedFrame(..) => "frame",
+            StreamPipelineEvent::Frame(_) | StreamPipelineEvent::CapturedFrame(..)
+            | StreamPipelineEvent::CursorFrame(..) => "frame",
             _ => "pipeline",
         };
         let mut g = lock_gate(&self.gate, site);
         let win_notify = g.window_status_tx.clone();
         let boundary = matches!(event, StreamPipelineEvent::SecureDesktopProtected { .. });
         let (update, win_gen) = match event {
+            StreamPipelineEvent::CursorMode(mode) => {
+                g.report_cursor_mode(mode);
+                return true;
+            }
             StreamPipelineEvent::Started {
                 stream_id,
                 codec,
@@ -1627,6 +1699,7 @@ impl VideoSink {
                 width,
                 height,
                 fps,
+                cursor_mode,
             } => {
                 if let Some((token, tx)) = &win_notify {
                     if g.window_started {
@@ -1682,6 +1755,7 @@ impl VideoSink {
                     encoder_diagnostics: g.last_diagnostics.clone(),
                     chroma: Some(chroma),
                     chroma_reason,
+                    cursor_mode: Some(cursor_mode),
                 });
                 return true;
             }
@@ -1817,7 +1891,8 @@ impl VideoSink {
                 }
                 return true;
             }
-            StreamPipelineEvent::Frame(frame) | StreamPipelineEvent::CapturedFrame(frame, _) => {
+            StreamPipelineEvent::Frame(frame) | StreamPipelineEvent::CapturedFrame(frame, _)
+            | StreamPipelineEvent::CursorFrame(frame, _, _) => {
                 if generation.as_ref().is_some_and(|g| !g.current())
                     || g.window_capture.as_ref().is_some_and(|capture| {
                         !generation.as_ref().zip(capture.snapshot()).is_some_and(
@@ -1827,6 +1902,11 @@ impl VideoSink {
                 {
                     g.stats.skipped += 1;
                     return true;
+                }
+                if let Some(mode) = frame_mode {
+                    if g.format.as_ref().and_then(|f| f.cursor_mode) != Some(mode) {
+                        g.report_cursor_mode(mode);
+                    }
                 }
                 g.capture_alive = Instant::now();
                 let elapsed = g.stream_start.elapsed().as_millis() as u64;
@@ -1901,6 +1981,7 @@ impl VideoSink {
                         g.presented = None;
                         g.pause_preview();
                         g.sent.clear();
+                        g.presented_index = None;
                         g.planned_ms.clear();
                         g.rate.reset(Instant::now());
                         g.due.clear();
@@ -1927,6 +2008,9 @@ impl VideoSink {
                 tracing::trace!(target: "video_timing", epoch = g.epoch, seq = g.seq,
                     capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(), "enqueue");
                 let queued = Queued {
+                    // The last Running status is not evidence about an
+                    // unmatched sample. Only this frame can confirm capture.
+                    embedded_cursor: frame_mode.is_some_and(|mode| mode.draws_host_cursor()),
                     _release: release,
                     generation,
                     ticket: g.ticket,
@@ -2087,6 +2171,10 @@ impl ActiveVideoStream {
         g.window_ready && g.window_generation == generation
     }
 
+    pub(crate) fn set_cursor_mode(&self, mode: deskpane_protocol::StreamCursorMode) {
+        self.producer.set_cursor_mode(mode);
+    }
+
     pub(crate) fn accepts_window_input(&self, generation: u64, epoch: Option<u32>) -> bool {
         let g = lock_gate(&self.gate, "window_input");
         g.window_ready && g.window_generation == generation && epoch.is_none_or(|id| id == g.epoch)
@@ -2205,6 +2293,7 @@ impl ActiveVideoStream {
         let tracker_task = tracker.clone();
         let sender_task = tokio::spawn(async move {
             while let Some(Queued {
+                embedded_cursor,
                 _release,
                 frame,
                 seq,
@@ -2231,6 +2320,9 @@ impl ActiveVideoStream {
                     gpui_bt601_surface,
                 );
                 header.set_video_epoch(epoch);
+                if embedded_cursor {
+                    header.set_embedded_cursor();
+                }
                 let priority = if frame.is_idr {
                     deskpane_iroh::VIDEO_KEYFRAME_STREAM_PRIORITY
                 } else {
@@ -2375,6 +2467,7 @@ impl ActiveVideoStream {
                     item = rx.recv() => item,
                 };
                 let Some(Queued {
+                    embedded_cursor,
                     _release,
                     generation,
                     ticket,
@@ -2399,8 +2492,7 @@ impl ActiveVideoStream {
                     if g.sent.is_empty() {
                         if let Some(info) = g.format.clone() { let _ = status_tx.send((token, info)); }
                     }
-                    if g.sent.len() == 256 { g.sent.pop_front(); }
-                    g.sent.push_back(seq);
+                    g.record_sent(seq);
                     g.sent_bytes(Instant::now(), seq, frame.annex_b.len() as u32);
                     g.stats.idrs += u32::from(frame.is_idr);
                     slot.send(crate::webrtc::Sample::Video {
@@ -2574,6 +2666,9 @@ impl ActiveVideoStream {
                 );
                 if visibility {
                     header.set_video_epoch(epoch);
+                    if embedded_cursor {
+                        header.set_embedded_cursor();
+                    }
                     header.set_ltr(
                         matches!(frame.recovery, Recovery::Mark(_)),
                         matches!(frame.recovery, Recovery::Ltr(_)),
@@ -2822,9 +2917,6 @@ impl ActiveVideoStream {
                         let _ = status_tx.send((token, info));
                     }
                 }
-                if g.sent.len() == 256 {
-                    g.sent.pop_front();
-                }
                 let elapsed = g.stream_start.elapsed().as_millis() as u64;
                 g.startup.first_sent_ms.get_or_insert(elapsed);
                 if measured != 0 {
@@ -2833,7 +2925,7 @@ impl ActiveVideoStream {
                 if !is_key && !media && bytes > MAX_DELTA {
                     g.stats.game_spike_pace_mbps = std::num::NonZeroU16::new((pace / 1_000_000) as u16);
                 }
-                g.sent.push_back(seq);
+                g.record_sent(seq);
                 g.sent_bytes(Instant::now(), seq, frame.annex_b.len() as u32);
                 g.stats.idrs += u32::from(frame.is_idr);
             }
@@ -3075,6 +3167,31 @@ impl Drop for ActiveVideoStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Providers that do not explicitly opt in must report no cursor
+    /// suppression, so Hosts never advertise `local_synced_cursor` for a
+    /// backend (e.g. the Linux portal) that cannot honor it.
+    struct UnsuppressibleProvider;
+
+    impl VideoStreamProvider for UnsuppressibleProvider {
+        fn start_stream(
+            &self,
+            _config: StreamPipelineConfig,
+            _event_tx: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            Err("test provider".into())
+        }
+    }
+
+    #[test]
+    fn cursor_suppression_defaults_to_false() {
+        assert!(!UnsuppressibleProvider.supports_local_synced_cursor());
+        #[cfg(not(windows))]
+        assert!(
+            default_video_stream_provider()
+                .is_none_or(|provider| !provider.supports_local_synced_cursor())
+        );
+    }
 
     #[test]
     fn pcm_and_manual_reserves_do_not_stack_on_a_path_change() {
@@ -3577,6 +3694,7 @@ mod tests {
                 width: 3840,
                 height: 2160,
                 fps: 60,
+                cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
             }));
             assert_eq!(
                 gate.lock()
@@ -4096,6 +4214,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         });
         let epoch = gate.lock().unwrap().epoch;
         let capture = |acquire| {
@@ -4165,6 +4284,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         });
         let mut cadence = Cadence::new(60);
         for game in [false, true, false] {
@@ -4499,6 +4619,7 @@ mod tests {
             g.window_status_tx = Some((1, tx));
         }
         let start = || sink.push(StreamPipelineEvent::Started {
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
             stream_id: 12, codec: deskpane_protocol::VideoCodec::Hevc,
             tier: deskpane_media_win::EncoderTier::Nvenc, width: 640, height: 480, fps: 60,
         });
@@ -4676,6 +4797,66 @@ mod tests {
     }
 
     #[test]
+    fn a_late_presentation_is_ordered_by_sent_history_even_after_a_long_gap() {
+        for end in [32_768_u32, 32_769, 32_770, 65_536, 65_537, 65_538] {
+            let mut g = Gate::new(60);
+            g.bind(Some(1));
+            let epoch = g.epoch;
+            let ack = |seq| VideoPresented { epoch, seq };
+            g.record_sent(1);
+            g.ack(ack(1));
+            let token = g.input_epoch;
+            g.presented.as_mut().unwrap().1 -= LEASE;
+            for n in 2..=end {
+                g.record_sent(n as u16);
+            }
+            let seq = end as u16;
+            g.ack(VideoPresented { epoch: epoch.wrapping_add(1), seq });
+            g.ack(ack(seq.wrapping_add(1)));
+            assert!(!g.permits(Some(epoch)));
+            assert!(g.accepts_input(token, true));
+            g.ack(ack(seq));
+            assert_eq!(g.presented.unwrap().0, seq, "submission {end}");
+            assert!(g.permits(Some(epoch)));
+            g.presented.as_mut().unwrap().1 -= LEASE;
+            g.ack(ack(seq.wrapping_sub(1)));
+            assert!(!g.permits(Some(epoch)));
+            g.ack(ack(seq));
+            assert!(g.permits(Some(epoch)));
+            g.retire_input();
+            g.ack(ack(seq));
+            assert!(!g.accepts_input(token, true) && !g.permits(Some(epoch)));
+        }
+    }
+
+    #[test]
+    fn a_real_post_wrap_presentation_may_lag_the_latest_send() {
+        // The wire identifies only epoch and sequence. The client must
+        // suppress expired receipts, since a real new 1 can also arrive
+        // while the producer has already sent 2, 13 or even 256.
+        for end in [32_769_u32, 65_536, 65_537, 65_538, 65_549, 65_792, 65_793] {
+            let mut g = Gate::new(60);
+            let ack = VideoPresented { epoch: g.epoch, seq: 1 };
+            g.record_sent(1);
+            g.ack(ack);
+            g.presented.as_mut().unwrap().1 -= LEASE;
+            for n in 2..=end {
+                g.record_sent(n as u16);
+            }
+            assert!(!g.permits(Some(g.epoch)));
+            g.ack(VideoPresented { epoch: g.epoch.wrapping_add(1), ..ack });
+            assert!(!g.permits(Some(g.epoch)));
+            g.ack(ack);
+            assert_eq!(g.permits(Some(g.epoch)), (65_537..=65_792).contains(&end), "send {end}");
+            g.presented.as_mut().unwrap().1 -= LEASE;
+            g.ack(ack);
+            assert_eq!(g.permits(Some(g.epoch)), end == 65_537, "only the latest can renew");
+            g.ack(VideoPresented { seq: end as u16, ..ack });
+            assert!(g.permits(Some(g.epoch)));
+        }
+    }
+
+    #[test]
     fn unchanged_visible_screen_renews_but_stalled_updates_expire() {
         let mut g = Gate::new(60);
         g.sent.push_back(65535);
@@ -4751,6 +4932,7 @@ mod tests {
             width: 2560,
             height: 1440,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         }));
         let epoch_444 = {
             let g = gate.lock().unwrap();
@@ -4834,6 +5016,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         }));
         {
             let mut g = gate.lock().unwrap();
@@ -4879,6 +5062,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 120,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         }));
         assert_eq!(gate.lock().unwrap().rate.effective(), 20_000_000);
 
@@ -4909,6 +5093,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 60,
+            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
         }));
         assert_eq!(gate.lock().unwrap().rate.effective(), 160_000_000);
 
@@ -4979,6 +5164,7 @@ mod tests {
                     width,
                     height,
                     fps: 60,
+                    cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                 }));
                 let g = sink.gate.lock().unwrap();
                 (g.rate.effective(), g.rate.ceiling())

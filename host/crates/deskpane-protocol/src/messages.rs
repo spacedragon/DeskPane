@@ -214,6 +214,7 @@ pub enum MessageBody {
     ClipboardUpdate(ClipboardUpdate),
     ClipboardAck(ClipboardAck),
     StartStream(StartStream),
+    SetCursorMode { stream_id: u16, cursor_mode: StreamCursorMode },
     SetVideoPolicy(VideoPolicy),
     StopStream(StopStream),
     RequestIdr(RequestIdr),
@@ -463,6 +464,11 @@ pub struct Capabilities {
     /// Optional per-process audio isolation (Process Loopback) for single-app sessions.
     #[serde(default, skip_serializing_if = "is_false")]
     pub remote_app_audio: bool,
+    /// The Host supports cursor suppression at startup and live SetCursorMode
+    /// changes. DXGI can omit the overlay and WGC can disable cursor capture.
+    /// The Linux portal embeds its cursor and does not opt in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_synced_cursor: bool,
 }
 
 impl Default for Capabilities {
@@ -506,6 +512,7 @@ impl Default for Capabilities {
             clipboard_image: false,
             remote_apps: false,
             remote_app_audio: false,
+            local_synced_cursor: false,
         }
     }
 }
@@ -842,6 +849,38 @@ pub enum StreamCursorMode {
     LocalSynced,
 }
 
+impl StreamCursorMode {
+    /// Whether the Host draws its cursor into the captured/streamed frames.
+    pub fn draws_host_cursor(self) -> bool {
+        matches!(self, Self::RemoteOnly)
+    }
+
+    /// Default cursor mode for a newly started stream.
+    ///
+    /// Game mode (including relative-mouse / pointer-lock input) always uses
+    /// `RemoteOnly`: the Host cursor is composited into the frame and the
+    /// client hides its local cursor, preserving existing game behaviour.
+    /// Viewers do not send pointer positions, so a stream they watch must
+    /// also keep `RemoteOnly` or the Host cursor disappears from the frame
+    /// and the viewer is left blind. Non-game, controlling streams use
+    /// `LocalSynced` only when the Host negotiated
+    /// `Capabilities::local_synced_cursor`, so the Host suppresses its
+    /// cursor in the frame and the client renders a single local cursor.
+    /// Against an older Host that cannot honor `LocalSynced`, streams fall
+    /// back to `RemoteOnly` instead of leaving no cursor.
+    pub fn default_for(
+        game: bool,
+        controlling: bool,
+        host_supports_local_synced: bool,
+    ) -> Self {
+        if game || !controlling || !host_supports_local_synced {
+            Self::RemoteOnly
+        } else {
+            Self::LocalSynced
+        }
+    }
+}
+
 /// Policy for the single active network video stream. None selects automatic
 /// adaptation. The limit is decimal Mbps of video, not measured link capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1021,6 +1060,13 @@ pub struct VideoStreamStatus {
     pub chroma_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_diagnostics: Option<VideoEncoderDiagnostics>,
+    /// Effective cursor mode of the running stream. Absent from older
+    /// Hosts and non-running states. A Host that could not suppress its
+    /// cursor reports `RemoteOnly` here even when `LocalSynced` was
+    /// requested, so the client can adopt the fallback instead of
+    /// showing a second cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_mode: Option<StreamCursorMode>,
 }
 
 /// Default audio streaming parameters (M2 low-latency LAN profile: 48 kHz Stereo 5 ms Opus).

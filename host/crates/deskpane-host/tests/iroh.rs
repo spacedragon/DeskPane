@@ -547,6 +547,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                     width: 1920,
                     height: 1080,
                     fps: 60,
+                    cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                 });
                 let mut idx: u64 = 0;
                 while !stop_task.load(Ordering::Acquire) {
@@ -563,6 +564,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                             width: 1920,
                             height: 1080,
                             fps: 60,
+                            cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                         });
                         idr_task.store(true, Ordering::Release);
                     }
@@ -580,15 +582,15 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                     } else {
                         vec![0, 0, 0, 1, 0x02, 0x01, 0xCC, 0xDD]
                     };
-                    if !event_tx.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
-                    recovery: Default::default(),
+                    if !event_tx.push(StreamPipelineEvent::CursorFrame(EncodedVideoFrame {
+                        recovery: Default::default(),
                         codec: VideoCodec::Hevc,
                         is_idr,
                         capture_ts_us: idx * 16_667,
                         width: 1920,
                         height: 1080,
                         annex_b,
-                    })) {
+                    }, Default::default(), Some(StreamCursorMode::RemoteOnly))) {
                         break;
                     }
                     idx += 1;
@@ -791,6 +793,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     let (hdr, payload) = read_media_uni_frame(&mut uni_recv).await.unwrap();
     assert_eq!(hdr.kind, MediaKind::VideoFrameShard);
     assert_eq!(hdr.stream_id, 0);
+    assert!(hdr.has_embedded_cursor() && !hdr.has_redundant_prev_audio());
     assert!(hdr.is_idr());
     assert!(hdr.is_bt601_full_range());
     assert_eq!(hdr.video_codec(), Some(VideoCodec::Hevc));
@@ -1428,6 +1431,7 @@ async fn office_chroma_444_negotiation_and_fallback() {
                         width: 1920,
                         height: 1080,
                         fps: 60,
+                        cursor_mode: deskpane_protocol::StreamCursorMode::RemoteOnly,
                     });
                     let _ = sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
                         recovery: Default::default(),

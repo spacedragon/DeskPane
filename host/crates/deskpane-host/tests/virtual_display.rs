@@ -1162,13 +1162,22 @@ async fn application_handoff_cancels_a_start_even_if_control_returns_before_the_
     status(&mut client, |s| s.state == VirtualDisplayState::Starting).await;
     registry.takeover("other").unwrap();
     next(&mut client, |m| matches!(m, MessageBody::ControlState(s) if !s.active && s.reason == "taken_over")).await;
+    // A delayed picture confirmation cannot reclaim the grant. The following
+    // display request on the same stream must still be refused.
+    take_control(&mut client).await;
     request(&mut client, mode).await;
     let late = status(&mut client, |s| s.state == VirtualDisplayState::Failed).await;
     assert_eq!(late.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
     assert!(!grant.borrow().read_only);
 
-    take_control(&mut client).await;
+    // Explicitly re-enable control with a picture, as the desktop UI does.
+    send(&mut client, MessageBody::ControlState(ControlState {
+        text_control_epoch: None,
+        active: true,
+        reason: "user_toggle".into(),
+    })).await;
     next(&mut client, |m| matches!(m, MessageBody::ControlState(s) if s.active)).await;
+    assert!(grant.borrow().read_only);
     drop(gate);
     let queued = status(&mut client, |s| s.state == VirtualDisplayState::Failed).await;
     assert_eq!(queued.reason.as_deref(), Some(reason::CONTROLLER_ONLY));

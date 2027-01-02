@@ -2649,6 +2649,9 @@ async fn handle_control_session<S>(
     let image_state = hello.capabilities.clipboard_image && live_policy && hello.capabilities.control_state
         && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
         && supports_clipboard && supports_desktop_input && desktop.clipboard_image_supported();
+    let local_synced_cursor = hello.capabilities.video_stream && supports_video_stream
+        && hello.capabilities.local_synced_cursor
+        && video_provider.as_ref().is_some_and(|provider| provider.supports_local_synced_cursor());
     let frosted_preview = hello.capabilities.frosted_preview && independent && supports_hevc_recovery;
     // `paired` also accepts a temporary session, which must not replace the Host.
     let updates = hello.capabilities.host_update.as_deref() == Some("")
@@ -2704,6 +2707,7 @@ async fn handle_control_session<S>(
         remote_app_audio: access == Access::App
             && hello.capabilities.remote_app_audio
             && runtime.remote_app_backend.process_audio_supported(),
+        local_synced_cursor,
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),
@@ -2732,6 +2736,20 @@ async fn handle_control_session<S>(
         if crate::short_id::write_json(stream, value).await.is_err() {return}
     } else if write_message(stream, &welcome).await.is_err() {
         return;
+    }
+
+    // Welcome alone cannot distinguish a reserved desktop during a Host
+    // pause from a different controller. Send the initial policy before
+    // any transitions queued since the handshake snapshot.
+    if !host_control_enabled && desktop_has_control && hello.capabilities.control_state {
+        let paused = WireMessage::v1(MessageBody::ControlState(ControlState {
+            text_control_epoch: None,
+            active: false,
+            reason: "host_paused".into(),
+        }));
+        if write_message(stream, &paused).await.is_err() {
+            return;
+        }
     }
 
     tracing::info!(
@@ -3345,6 +3363,11 @@ async fn handle_control_session<S>(
                         let takeover = matches!(msg.body, MessageBody::RemoteAppTakeover);
                         let resume = matches!(&msg.body, MessageBody::ControlState(state) if state.active)
                             && !runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id);
+                        // A delayed picture confirmation must neither reclaim the
+                        // desktop nor reopen any of the former owner's input gates.
+                        if resume && matches!(&msg.body, MessageBody::ControlState(state) if state.reason == "ready") {
+                            continue;
+                        }
                         if host_control_enabled && (takeover || resume) {
                             if runtime.remote_apps.desktop_takeover(&desktop_id, &hello.client_id).is_none() {
                                 continue;
@@ -3907,7 +3930,19 @@ async fn handle_control_session<S>(
                                     }
                                 }
                             }
+                            MessageBody::SetCursorMode { stream_id, cursor_mode } if local_synced_cursor => {
+                                if let Some(video) = slot_guard.active_video.as_ref().filter(|v| v.stream_id == stream_id) {
+                                    video.set_cursor_mode(if runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id) {
+                                        cursor_mode
+                                    } else {
+                                        deskpane_protocol::StreamCursorMode::RemoteOnly
+                                    });
+                                }
+                            }
                             MessageBody::StartStream(mut req) => {
+                                if !local_synced_cursor || !runtime.remote_apps.desktop_accepts_input(&desktop_id, &hello.client_id) {
+                                    req.cursor_mode = deskpane_protocol::StreamCursorMode::RemoteOnly;
+                                }
                                 if rtc.is_some() {
                                     req.codec_prefs = vec![deskpane_protocol::VideoCodec::H264];
                                 }
@@ -3940,6 +3975,7 @@ async fn handle_control_session<S>(
                                             chroma: None,
                                             chroma_reason: None,
                                             encoder_diagnostics: None,
+                                            cursor_mode: None,
                                         },
                                     )));
                                     outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -3956,6 +3992,7 @@ async fn handle_control_session<S>(
                                     }
                                     network_selected = true;
                                     slot_guard.release_input();
+                                    let replacing = slot_guard.active_video.is_some();
                                     if let Some(prev) = slot_guard.active_video.take() {
                                         prev.stop();
                                     }
@@ -3973,6 +4010,7 @@ async fn handle_control_session<S>(
                                             chroma: None,
                                             chroma_reason: None,
                                             encoder_diagnostics: None,
+                                            cursor_mode: None,
                                         },
                                     )));
                                     match ActiveVideoStream::start(
@@ -3990,12 +4028,19 @@ async fn handle_control_session<S>(
                                             if host_scene {
                                                 if scene_read.is_none() { scene_read = open_scene_source(&runtime); }
                                                 scene_retry = Instant::now() + Duration::from_secs(1);
-                                                cadence = crate::scene::Cadence::default();
-                                                if let Some(prefs) = preferences.as_mut() {
-                                                    prefs.focus(Default::default());
+                                                // A replacement (e.g. cursor-mode
+                                                // restart) keeps detector, cadence
+                                                // and the last reported scene, so
+                                                // sustained fullscreen does not
+                                                // re-report Office and loop.
+                                                if crate::scene::reset_scene_on_start(replacing) {
+                                                    cadence = crate::scene::Cadence::default();
+                                                    if let Some(prefs) = preferences.as_mut() {
+                                                        prefs.focus(Default::default());
+                                                    }
+                                                    last_app = None;
+                                                    reported = None;
                                                 }
-                                                last_app = None;
-                                                reported = None;
                                             }
                                             active.set_pcm(slot_guard.active_audio.as_ref().is_some_and(|a| a.pcm));
                                             active.set_video_pressure(runtime.video_pressure.clone());
@@ -4031,6 +4076,7 @@ async fn handle_control_session<S>(
                                                     chroma: None,
                                                     chroma_reason: None,
                                                     encoder_diagnostics: None,
+                                                    cursor_mode: None,
                                                 }),
                                             ));
                                         }
@@ -4057,6 +4103,7 @@ async fn handle_control_session<S>(
                                             chroma: None,
                                             chroma_reason: None,
                                             encoder_diagnostics: None,
+                                            cursor_mode: None,
                                         },
                                     )));
                                 }
@@ -4096,6 +4143,7 @@ async fn handle_control_session<S>(
                                         chroma: None,
                                         chroma_reason: None,
                                         encoder_diagnostics: None,
+                                        cursor_mode: None,
                                     },
                                 )));
                             }

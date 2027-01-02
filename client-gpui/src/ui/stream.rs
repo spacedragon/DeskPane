@@ -1,21 +1,28 @@
 //! Local monotonic timings only. Metal times are differenced only against Metal times.
 use deskpane_i18n as tr;
-use crate::bridge::{DecoderMetrics, NativeBridge};
+use crate::bridge::{DecoderMetrics, NativeBridge, display::SurfaceEvent};
 use crate::model::frame_rate::{DecoderLimit, DecoderSample, FrameRate, HostLimits};
 use crate::sync::{AvSyncEngine, AvSyncSnapshot};
 use crate::transport::NetworkVideoMetrics;
 use deskpane_protocol::{HostWindow, VideoHealth, VideoPresented};
 use parking_lot::Mutex;
 use serde_json::json;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Display {
     last: Option<(VideoPresented, f64, Instant)>,
+    embedded_cursor: bool,
+    presentation_delayed: bool,
     picked: Option<u16>,
     drawn: Option<VideoPresented>,
-    submitted: Option<VideoPresented>,
+    // The decoder can keep replacing the selected picture while rendering
+    // is paused, even through a complete cycle of the wire sequence.
+    selection: u64,
+    submitted: Option<(VideoPresented, u64)>,
+    submitted_order: u64,
+    presented_order: u64,
     picks: u32,
     replaced: u32,
     draws: u32,
@@ -29,8 +36,68 @@ struct Display {
     repaired: Option<(u32, u16, u64)>,
 }
 
+/// The renderer can retain a trace across redraws. Bind it to its first
+/// submission, never to whichever picture is current when the callback runs.
+struct Submission {
+    frame: VideoPresented,
+    tag: u64,
+    selection: u64,
+    order: OnceLock<u64>,
+}
+
+impl Submission {
+    fn new(frame: VideoPresented, tag: u64) -> Self {
+        Self { frame, tag, selection: 0, order: OnceLock::new() }
+    }
+}
+
+/// One remote window during one uninterrupted period of focus. The registration
+/// follows the selected buffer, but only a presentation can change the cursor.
+#[derive(Default)]
+pub(super) struct WindowPresentation {
+    epoch: Option<u32>,
+    display: Arc<Mutex<Display>>,
+    surface: Option<Arc<crate::bridge::WindowSurface>>,
+}
+
+impl WindowPresentation {
+    pub fn clear(&mut self) {
+        if self.epoch.is_some() {
+            *self = Self::default();
+        }
+    }
+
+    pub fn select(&mut self, id: usize, tag: u64, wake: &async_channel::Sender<()>) {
+        if !cfg!(any(target_os = "macos", windows, test)) {
+            return;
+        }
+        let frame = VideoPresented { epoch: (tag >> 16) as u32, seq: tag as u16 };
+        if self.epoch != Some(frame.epoch) {
+            self.clear();
+            self.epoch = Some(frame.epoch);
+        }
+        let submission = Submission::new(frame, tag);
+        let display = Arc::downgrade(&self.display);
+        let wake = wake.clone();
+        self.surface = Some(crate::bridge::WindowSurface::watch(id, Arc::new(move |event| {
+            if let Some(display) = display.upgrade() {
+                display.lock().surface_event(&submission, event, &wake);
+            }
+        })));
+    }
+
+    pub fn embedded(&self, remote_epoch: Option<u32>) -> bool {
+        remote_epoch.is_some() && remote_epoch == self.epoch && self.display.lock().embedded_cursor
+    }
+}
+
 impl Display {
+    fn desktop_submission(&self, frame: VideoPresented, tag: u64) -> Submission {
+        Submission { selection: self.selection, ..Submission::new(frame, tag) }
+    }
+
     fn pick(&mut self, seq: u16) {
+        self.selection += 1;
         if self.picked.replace(seq).is_some() {
             self.replaced += 1;
         }
@@ -46,23 +113,74 @@ impl Display {
         }
     }
 
-    fn commit(&mut self, frame: VideoPresented) {
-        if self.submitted.replace(frame) != Some(frame) {
+    fn commit(&mut self, submission: &Submission) -> u64 {
+        let picture = (submission.frame, submission.selection);
+        if self.submitted.replace(picture) != Some(picture) {
             self.submits += 1;
+            self.submitted_order += 1;
         }
+        self.submitted_order
     }
 
-    fn presented(&mut self, frame: VideoPresented, time: f64) {
-        if !time.is_finite() || time <= 0.0 {
-            return;
+    /// Only a new displayed frame advances recovery and A/V sync. Showing the
+    /// same still picture again can re-confirm its cursor after a focus change.
+    fn surface_event(
+        &mut self, submission: &Submission, event: SurfaceEvent,
+        wake: &async_channel::Sender<()>,
+    ) -> Option<f64> {
+        let previous = (self.embedded_cursor, self.presentation_delayed);
+        let shown = match event {
+            SurfaceEvent::Committed => {
+                submission.order.get_or_init(|| self.commit(submission));
+                return None;
+            }
+            #[cfg(windows)]
+            SurfaceEvent::Unconfirmed | SurfaceEvent::Delayed => {
+                if submission.order.get().is_none_or(|&order| order < self.submitted_order) {
+                    return None;
+                }
+                self.presentation_delayed |= matches!(event, SurfaceEvent::Delayed);
+                self.embedded_cursor = false;
+                None
+            }
+            SurfaceEvent::Presented(time) => {
+                self.present_tag(submission, time).then_some(time)
+            }
+        };
+        if previous != (self.embedded_cursor, self.presentation_delayed) {
+            // Still images may never get another decoder notification.
+            let _ = wake.try_send(());
         }
+        shown
+    }
+
+    #[cfg(test)]
+    fn presented(&mut self, frame: VideoPresented, time: f64) {
+        self.present_tag(&self.desktop_submission(frame, 0), time);
+    }
+
+    fn present_tag(&mut self, submission: &Submission, time: f64) -> bool {
+        if !time.is_finite() || time <= 0.0 {
+            return false;
+        }
+        let frame = submission.frame;
+        if self.last.is_some_and(|(prev, stamp, _)| time <= stamp || prev.epoch != frame.epoch) {
+            return false;
+        }
+        // A Metal presented handler may run before the commit notification.
+        // A matched presentation itself also proves submission.
+        let order = *submission.order.get_or_init(|| self.commit(submission));
+        let embedded = submission.tag & crate::transport::media::EMBEDDED_CURSOR_TAG != 0;
         if let Some((prev, stamp, _)) = self.last {
-            if time <= stamp
-                || prev == frame
-                || prev.epoch != frame.epoch
-                || frame.seq.wrapping_sub(prev.seq) >= 0x8000
-            {
-                return;
+            if order < self.presented_order {
+                return false;
+            }
+            if order == self.presented_order {
+                if prev == frame {
+                    self.presentation_delayed = false;
+                    self.embedded_cursor = embedded;
+                }
+                return false;
             }
             let gap = (time - stamp) * 1000.;
             if gap > 1000. / 30. {
@@ -76,7 +194,11 @@ impl Display {
         let at = Instant::now();
         self.first_presented.get_or_insert((at, frame));
         self.last = Some((frame, time, at));
+        self.presented_order = order;
+        self.presentation_delayed = false;
+        self.embedded_cursor = embedded;
         self.shown += 1;
+        true
     }
 }
 
@@ -237,7 +359,7 @@ pub(super) struct Stream {
     pub last_decode: Option<u16>,
     picked_at: Option<Instant>,
     waiting: Option<Instant>,
-    behind: Option<(u16, Instant)>,
+    behind: Option<(u64, Instant)>,
     pub decoder_limit: DecoderLimit,
     pub waiting_for_display: bool,
     pub pending_audio: bool,
@@ -440,7 +562,11 @@ impl Stream {
     pub fn draw_without_window(&mut self, sequence: u64) {
         let frame = VideoPresented { epoch: (sequence >> 16) as u32, seq: sequence as u16 };
         let now = crate::bridge::NativeBridge::mach_now_ns() as f64 / 1e9;
-        self.display.lock().presented(frame, now);
+        if Some(frame.epoch) == self.epoch() {
+            let mut display = self.display.lock();
+            let submission = display.desktop_submission(frame, sequence);
+            display.present_tag(&submission, now);
+        }
     }
 
     pub fn input_token(&self, ack: VideoPresented) -> Option<u32> {
@@ -495,23 +621,34 @@ impl Stream {
         self.repair_decoder_window();
     }
 
+    /// In-flight traces retain only a weak reference to the old target.
+    /// Keep the actual last frame for input and metrics across a focus change.
+    pub fn retire_presentations(&mut self) {
+        crate::bridge::display::trace_surface(None);
+        let previous = std::mem::take(&mut self.display);
+        let mut counts = std::mem::take(&mut *previous.lock());
+        counts.embedded_cursor = false;
+        counts.presentation_delayed = false;
+        *self.display.lock() = counts;
+    }
+
     pub fn invalidate(&mut self) {
         self.frame_rates = None;
         self.metrics_at = None;
         self.host = None;
         self.repair_decoder_window();
         self.video_draw.clear();
-        crate::bridge::display::trace_surface(None);
         self.behind = None;
-        // Retire the callback target, not the counters already measured in
-        // this window. Old receipts must not unlock a resumed session.
-        let previous = std::mem::take(&mut self.display);
-        let mut counts = std::mem::take(&mut *previous.lock());
+        self.retire_presentations();
+        let mut counts = self.display.lock();
         counts.last = None;
         counts.picked = None;
         counts.drawn = None;
+        counts.selection = 0;
         counts.submitted = None;
-        *self.display.lock() = counts;
+        counts.submitted_order = 0;
+        counts.presented_order = 0;
+        drop(counts);
         self.last_decode = None;
         self.picked_at = None;
         self.waiting = None;
@@ -524,6 +661,22 @@ impl Stream {
         if self.health.is_none_or(|(old, _)| old.epoch != h.epoch) {
             self.rejected = None;
             self.waiting = None;
+        }
+        // The UI may drain a whole backlog between receipt checks. Even a
+        // report too old to renew a lease can prove the picture fell behind.
+        // Count only progress received after this particular presentation.
+        if let Some(latest) = h.latest
+            && self.health.is_none_or(|(_, previous)| at >= previous)
+        {
+            let display = self.display.lock();
+            if let Some((shown, _, presented)) = display.last
+                && shown.epoch == h.epoch
+                && at >= presented
+                && (1..0x8000).contains(&latest.wrapping_sub(shown.seq))
+                && self.behind.is_none_or(|(order, _)| order != display.presented_order)
+            {
+                self.behind = Some((display.presented_order, at));
+            }
         }
         self.health = Some((h, at));
         if let Some(w) = h.window {
@@ -561,77 +714,75 @@ impl Stream {
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100))
     }
 
-    pub fn observe(
+    pub fn presented_cursor(&self) -> bool {
+        let d = self.display.lock();
+        d.embedded_cursor && d.last.is_some_and(|(frame, _, _)| Some(frame.epoch) == self.epoch())
+    }
+
+    pub fn presentation_delayed(&self) -> bool {
+        self.display.lock().presentation_delayed
+    }
+
+    pub fn surface_trace(
         &self,
-        ptr: usize,
         tag: u64,
         pts_us: u64,
         hold_ms: f64,
         client: &Arc<crate::transport::HostSessionClient>,
         av_sync: &Arc<Mutex<AvSyncEngine>>,
         bridge: &Arc<NativeBridge>,
-    ) {
+        wake: async_channel::Sender<()>,
+    ) -> Option<crate::bridge::SurfaceTrace> {
         let frame = VideoPresented {
             epoch: (tag >> 16) as u32,
             seq: tag as u16,
         };
         if Some(frame.epoch) != self.epoch() {
-            return;
+            return None;
         }
         let display = self.display.clone();
         let ready = (self.hevc_recovery && tag & ((1 << 60) | (1 << 61)) != 0)
             .then(|| Arc::downgrade(client));
-        display.lock().draw(frame);
+        let submission = {
+            let mut display = display.lock();
+            display.draw(frame);
+            display.desktop_submission(frame, tag)
+        };
         let display = Arc::downgrade(&display);
         let sync_weak = Arc::downgrade(av_sync);
         let bridge_weak = Arc::downgrade(bridge);
-        use crate::bridge::display::SurfaceEvent;
-        crate::bridge::display::trace_surface(Some((
-            ptr,
-            Arc::new(move |event| {
-                let Some(display) = display.upgrade() else {
-                    return;
-                };
-                let mut d = display.lock();
-                let SurfaceEvent::Presented(time) = event else {
-                    d.commit(frame);
-                    return;
-                };
-                let before = d.shown;
-                d.presented(frame, time);
-                let newly_presented = d.shown != before;
-                if newly_presented
-                    && let Some(client) = ready.as_ref().and_then(|c| c.upgrade())
-                {
-                    if let Some(start) = d.recovering.take() {
-                        d.repaired =
-                            Some((frame.epoch, frame.seq, start.elapsed().as_micros() as u64));
-                    }
-                    drop(d);
-                    client.send(deskpane_protocol::WireMessage::v1(
-                        deskpane_protocol::MessageBody::VideoPresented(frame),
-                    ));
-                } else {
-                    drop(d);
+        Some(Arc::new(move |event| {
+            let Some(display) = display.upgrade() else {
+                return;
+            };
+            let mut d = display.lock();
+            let Some(time) = d.surface_event(&submission, event, &wake) else { return };
+            if let Some(client) = ready.as_ref().and_then(|c| c.upgrade()) {
+                if let Some(start) = d.recovering.take() {
+                    d.repaired =
+                        Some((frame.epoch, frame.seq, start.elapsed().as_micros() as u64));
                 }
-                if newly_presented
-                    && time.is_finite()
-                    && time > 0.0
-                    && let (Some(sync), Some(bridge)) = (sync_weak.upgrade(), bridge_weak.upgrade())
-                {
-                    let present_mac_ns = (time * 1_000_000_000.0).round() as u64;
-                    let audio_obs = bridge.network_audio_clock_snapshot();
-                    sync.lock().on_video_presented(
-                        frame.epoch,
-                        pts_us,
-                        present_mac_ns,
-                        hold_ms,
-                        audio_obs,
-                        Instant::now(),
-                    );
-                }
-            }),
-        )));
+                drop(d);
+                client.send(deskpane_protocol::WireMessage::v1(
+                    deskpane_protocol::MessageBody::VideoPresented(frame),
+                ));
+            } else {
+                drop(d);
+            }
+            if let (Some(sync), Some(bridge)) = (sync_weak.upgrade(), bridge_weak.upgrade())
+            {
+                let present_mac_ns = (time * 1_000_000_000.0).round() as u64;
+                let audio_obs = bridge.network_audio_clock_snapshot();
+                sync.lock().on_video_presented(
+                    frame.epoch,
+                    pts_us,
+                    present_mac_ns,
+                    hold_ms,
+                    audio_obs,
+                    Instant::now(),
+                );
+            }
+        }))
     }
 
     /// Only renewed by an ordered Host report. A late decoder callback
@@ -643,9 +794,19 @@ impl Stream {
             })
     }
 
+    #[cfg(all(test, target_os = "macos", deskpane_isolated_tests))]
+    pub fn expire_pending_receipt(&mut self) {
+        self.behind.as_mut().unwrap().1 -= Duration::from_secs(1);
+    }
+
     /// Renew a static frame only if the producer still reports that same frame.
     pub fn receipt(&mut self) -> Option<VideoPresented> {
-        let (shown, _, at) = self.display.lock().last?;
+        let display = self.display.lock();
+        let (shown, _, at) = display.last?;
+        let order = display.presented_order;
+        let pending = display.submitted_order > order
+            || display.submitted.is_some_and(|(_, selection)| selection != display.selection);
+        drop(display);
         if self.hevc_recovery
             && self.last_request.is_some_and(|request| at >= request)
             && self.display.lock().recovering.is_none()
@@ -659,18 +820,20 @@ impl Stream {
         let behind = latest.wrapping_sub(shown.seq);
         // Measure from the first evidence of a pending change. A minute-old
         // still image followed by a new packet is not a minute-long stall.
-        if (1..0x8000).contains(&behind) {
-            if let Some((seq, at)) = self.behind
-                && seq == shown.seq
-            {
-                if at.elapsed() > Duration::from_millis(500) {
-                    return None;
-                }
-            } else {
-                self.behind = Some((shown.seq, Instant::now()));
+        // Once this presentation expires, only a new presentation can
+        // renew it. Health alone can wrap even without another selection.
+        let lagging = pending || (1..0x8000).contains(&behind);
+        if let Some((previous, since)) = self.behind
+            && previous == order
+        {
+            if since.elapsed() > Duration::from_millis(500) {
+                return None;
+            }
+            if !lagging {
+                self.behind = None;
             }
         } else {
-            self.behind = None;
+            self.behind = lagging.then(|| (order, Instant::now()));
         }
         self.waiting = None;
         if self.rebuilding.take().is_some() {
@@ -1453,6 +1616,299 @@ mod tests {
     }
 
     #[test]
+    fn desktop_cursor_changes_only_on_a_new_presentation_in_the_current_generation() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        let mut s = Stream::default();
+        s.update(health(7, 3), Instant::now(), 0);
+        let first = VideoPresented { epoch: 7, seq: 1 };
+        let skipped = VideoPresented { epoch: 7, seq: 2 };
+        let next = VideoPresented { epoch: 7, seq: 3 };
+        let old = s.display.clone();
+        let skipped_trace = Submission::new(skipped, EMBEDDED_CURSOR_TAG);
+        let (wake, _) = async_channel::bounded(1);
+        old.lock().presented(first, 1.);
+        old.lock().draw(skipped);
+        old.lock().surface_event(&skipped_trace, SurfaceEvent::Committed, &wake);
+        assert!(!old.lock().present_tag(&skipped_trace, 0.));
+        assert!(!s.presented_cursor());
+        assert!(old.lock().present_tag(&Submission::new(next, EMBEDDED_CURSOR_TAG), 3.));
+        assert!(!old.lock().present_tag(&skipped_trace, 4.));
+        assert!(s.presented_cursor());
+        s.invalidate();
+        s.update(health(8, 1), Instant::now(), 0);
+        old.lock().present_tag(&Submission::new(next, EMBEDDED_CURSOR_TAG), 5.);
+        assert!(!s.presented_cursor());
+    }
+
+    #[test]
+    fn a_late_desktop_receipt_cannot_follow_focus_but_a_still_picture_can_be_confirmed_again() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        let mut s = Stream::default();
+        let (wake, redraw) = async_channel::bounded(1);
+        s.update(health(7, 3), Instant::now(), 0);
+        let frame = VideoPresented { epoch: 7, seq: 3 };
+        let before_blur = s.display.clone();
+        let show = |d: &mut Display, t| {
+            d.surface_event(&Submission::new(frame, EMBEDDED_CURSOR_TAG), SurfaceEvent::Presented(t), &wake)
+        };
+        assert_eq!(show(&mut before_blur.lock(), 1.), Some(1.));
+        assert!(s.presented_cursor());
+        redraw.try_recv().unwrap();
+        s.retire_presentations();
+        show(&mut before_blur.lock(), 2.);
+        assert!(!s.presented_cursor());
+        assert_eq!(show(&mut s.display.lock(), 3.), None);
+        assert!(s.presented_cursor());
+        assert_eq!(s.display.lock().shown, 1);
+    }
+
+    #[test]
+    fn only_ordered_progress_after_presentation_expires_a_still_picture() {
+        let start = Instant::now() - Duration::from_secs(5);
+        let shown = VideoPresented { epoch: 7, seq: 1 };
+        for (previous, seq, elapsed, expires) in [
+            (2, 1, 3, false), // Same still picture.
+            (0, 2, 1, false), // Received before this presentation.
+            (3, 2, 2, false), // Older than the last report.
+            (2, 2, 3, true),  // Progress, even if no tick saw a fresh 2.
+        ] {
+            let mut s = Stream::default();
+            s.display.lock().presented(shown, 1.);
+            s.display.lock().last.as_mut().unwrap().2 = start + Duration::from_millis(1500);
+            s.update(health(7, 1), start + Duration::from_secs(previous), 0);
+            s.update(health(7, seq), start + Duration::from_secs(elapsed), 0);
+            assert_eq!(s.receipt(), None);
+            for _ in 0..3 {
+                s.update(health(7, 1), Instant::now(), 0);
+                assert_eq!(s.receipt(), (!expires).then_some(shown));
+            }
+        }
+    }
+
+    #[test]
+    fn health_only_progress_cannot_revive_an_expired_presentation() {
+        let mut s = Stream::default();
+        let first = VideoPresented { epoch: 7, seq: 1 };
+        s.update(health(7, 1), Instant::now(), 0);
+        s.picked(1);
+        s.display.lock().presented(first, 1.);
+        s.update(health(7, 2), Instant::now(), 0);
+        assert_eq!(s.receipt(), Some(first));
+        s.behind.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert_eq!(s.receipt(), None);
+
+        // Queued health reports can outlive their watchdog eligibility.
+        // No frame has been selected since the original 1.
+        let stale = Instant::now() - Duration::from_secs(1);
+        s.update(health(7, 13), stale, 0);
+        assert!(s.stalled());
+        assert!(!s.request(Request::Watchdog));
+        for n in [32_768_u32, 32_769, 32_770, 65_536, 65_537, 65_538] {
+            s.update(health(7, n as u16), Instant::now(), 0);
+            assert_eq!(s.receipt(), None, "health {n}");
+        }
+
+        // A redraw of the old picture is still the same submission.
+        s.display.lock().presented(first, 2.);
+        assert_eq!(s.receipt(), None);
+        s.picked(2);
+        assert_eq!(s.receipt(), None);
+        let next = VideoPresented { seq: 2, ..first };
+        s.display.lock().presented(next, 3.);
+        for _ in 0..3 {
+            s.update(health(7, 2), Instant::now(), 0);
+            assert_eq!(s.receipt(), Some(next));
+            assert!(!s.stalled());
+        }
+    }
+
+    #[test]
+    fn a_static_picture_after_a_long_stats_gap_uses_submission_order() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        use SurfaceEvent::{Committed, Presented};
+
+        for end in [32_768_u32, 32_769, 32_770, 65_536, 65_537, 65_538] {
+            let mut s = Stream { desktop_input: true, ..Stream::default() };
+            let (wake, redraw) = async_channel::bounded(1);
+            let report = |seq| VideoHealth { input_epoch: Some(55), ..health(7, seq) };
+            s.update(report(1), Instant::now(), 0);
+            let submit = |s: &mut Stream, n: u32| {
+                let seq = n as u16;
+                s.picked(seq);
+                let frame = VideoPresented { epoch: 7, seq };
+                let tag = if n == end { EMBEDDED_CURSOR_TAG } else { 0 };
+                let submission = s.display.lock().desktop_submission(frame, tag);
+                let display = Arc::downgrade(&s.display);
+                let wake = wake.clone();
+                let trace = move |event| {
+                    display.upgrade()?.lock().surface_event(&submission, event, &wake)
+                };
+                assert_eq!(trace(Committed), None);
+                trace
+            };
+            let first = submit(&mut s, 1);
+            assert_eq!(first(Presented(1.)), Some(1.));
+            assert_eq!(s.receipt().unwrap().seq, 1);
+            let second = submit(&mut s, 2);
+            s.update(report(2), Instant::now(), 0);
+            assert_eq!(s.receipt().unwrap().seq, 1);
+            s.behind.as_mut().unwrap().1 -= Duration::from_secs(1);
+            for n in 3..end - 1 {
+                drop(submit(&mut s, n));
+            }
+            let skipped = submit(&mut s, end - 1);
+            let still = submit(&mut s, end);
+            s.update(report(end as u16), Instant::now(), 0);
+            s.display.lock().presentation_delayed = true;
+            assert!(!s.presented_cursor());
+            assert_eq!(s.receipt(), None, "stale renewal before submission {end}");
+            assert_eq!(still(Presented(2.)), Some(2.), "submission {end}");
+            assert!(redraw.try_recv().is_ok());
+            // No new pictures, just renewed health and late callbacks.
+            assert_eq!(first(Presented(3.)), None);
+            assert_eq!(second(Presented(3.5)), None);
+            assert_eq!(skipped(Presented(4.)), None);
+            assert_eq!(still(Presented(5.)), None);
+            for _ in 0..3 {
+                s.update(report(end as u16), Instant::now(), 0);
+                let ack = s.receipt().unwrap();
+                assert_eq!(ack.seq, end as u16);
+                assert_eq!(s.input_token(ack), Some(55));
+                assert!(s.presented_cursor() && !s.presentation_delayed());
+                assert!(s.caught_up() && redraw.is_empty());
+                assert_eq!(s.display.lock().shown, 2);
+            }
+            s.invalidate();
+            s.update(health(8, 1), Instant::now(), 0);
+            assert_eq!(still(Presented(6.)), None);
+            assert!(s.receipt().is_none() && !s.presented_cursor());
+        }
+    }
+
+    #[cfg(windows)]
+    fn flip_trace(s: &Stream, seq: u16, tag: u64) -> gpui_d3d11::video::SurfaceTrace {
+        let (wake, _) = async_channel::bounded(1);
+        let target = Arc::downgrade(&s.display);
+        let submission = s.display.lock().desktop_submission(VideoPresented { epoch: 7, seq }, tag);
+        Arc::new(move |event| {
+            if let Some(d) = target.upgrade() {
+                d.lock().surface_event(&submission, event, &wake);
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_missing_statistics_back_off_without_authorizing_a_frame() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        use gpui_d3d11::video::PresentQueue;
+
+        for (numbered, count) in [(true, None), (true, Some(0)), (false, None)] {
+            let mut s = Stream::default();
+            let mut queue = PresentQueue::default();
+            for seq in 1..=32 {
+                s.update(health(7, seq), Instant::now(), 0);
+                s.picked(seq);
+                queue.submitted(
+                    numbered.then_some(u32::from(seq)),
+                    flip_trace(&s, seq, EMBEDDED_CURSOR_TAG),
+                );
+                queue.displayed(count, f64::from(seq));
+                assert!(s.caught_up());
+                assert!(s.receipt().is_none());
+                assert!(!s.presented_cursor());
+                assert_eq!(s.presentation_delayed(), seq >= 8);
+                let delay = queue.retry_delay().unwrap();
+                assert_eq!(delay.is_zero(), numbered && seq < 8);
+                assert!(delay <= Duration::from_millis(512));
+            }
+            // Evicted IDs cannot confirm a newer draw. No ID requires a redraw.
+            queue.displayed(Some(1), 33.);
+            assert!(s.receipt().is_none());
+            assert!(!queue.displayed(Some(32), 34.));
+            assert_eq!(s.receipt().map(|f| f.seq), numbered.then_some(32));
+            assert_eq!(s.presented_cursor(), numbered);
+            if !numbered {
+                assert_eq!(queue.retry_delay(), Some(Duration::from_millis(500)));
+                queue.submitted(Some(33), flip_trace(&s, 32, EMBEDDED_CURSOR_TAG));
+                assert!(s.receipt().is_none());
+                assert!(!queue.displayed(Some(33), 35.));
+                assert_eq!(s.receipt().unwrap().seq, 32);
+            }
+            assert!(!s.presentation_delayed());
+            assert!(queue.retry_delay().is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_static_match_after_half_a_cycle_clears_the_hint_without_a_redraw() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        use gpui_d3d11::video::PresentQueue;
+
+        let mut s = Stream::default();
+        let mut queue = PresentQueue::default();
+        s.update(health(7, 1), Instant::now(), 0);
+        queue.submitted(Some(1), flip_trace(&s, 1, 0));
+        assert!(!queue.displayed(Some(1), 1.));
+        assert_eq!(s.receipt().unwrap().seq, 1);
+        for id in 2..=32_769 {
+            let tag = if id == 32_769 { EMBEDDED_CURSOR_TAG } else { 0 };
+            queue.submitted(Some(id), flip_trace(&s, id as u16, tag));
+            assert!(queue.displayed(None, 2.));
+        }
+        s.update(health(7, 32_769), Instant::now(), 0);
+        assert!(queue.displayed(Some(1), 3.));
+        assert!(s.presentation_delayed() && !s.presented_cursor());
+        assert!(!queue.displayed(Some(32_769), 4.));
+        assert!(queue.retry_delay().is_none());
+        assert_eq!(s.receipt().unwrap().seq, 32_769);
+        assert!(!s.presentation_delayed() && s.presented_cursor());
+        assert_eq!(s.display.lock().shown, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flip_statistics_confirm_only_the_matching_desktop_submission() {
+        use crate::transport::media::EMBEDDED_CURSOR_TAG;
+        use gpui_d3d11::video::PresentQueue;
+        let mut s = Stream::default();
+        s.update(health(7, 4), Instant::now(), 0);
+        let mut queue = PresentQueue::default();
+        queue.submitted(Some(10), flip_trace(&s, 1, EMBEDDED_CURSOR_TAG));
+        assert!(!s.presented_cursor());
+        queue.submitted(Some(11), flip_trace(&s, 2, 0));
+        assert!(!queue.displayed(Some(11), 1.));
+        assert!(!queue.displayed(Some(10), 2.));
+        assert!(!s.presented_cursor());
+        assert_eq!(s.display.lock().shown, 1);
+
+        queue.submitted(Some(12), flip_trace(&s, 3, EMBEDDED_CURSOR_TAG));
+        assert!(queue.displayed(None, 3.));
+        assert!(!s.presented_cursor());
+        assert!(!queue.displayed(Some(12), 4.));
+        assert!(s.presented_cursor());
+        queue.submitted(Some(13), flip_trace(&s, 4, 0));
+        for _ in 0..8 {
+            assert!(queue.displayed(None, 5.));
+        }
+        assert!(s.presentation_delayed());
+        assert_eq!(s.display.lock().shown, 2);
+        assert!(!queue.displayed(Some(13), 6.));
+        assert!(!s.presented_cursor());
+        assert!(!s.presentation_delayed());
+        assert_eq!(s.display.lock().shown, 3);
+
+        queue.submitted(Some(14), flip_trace(&s, 4, EMBEDDED_CURSOR_TAG));
+        s.retire_presentations();
+        queue.displayed(Some(14), 7.);
+        assert!(!s.presented_cursor());
+        queue.submitted(None, flip_trace(&s, 4, EMBEDDED_CURSOR_TAG));
+        assert!(!queue.displayed(Some(14), 8.));
+        assert!(!s.presented_cursor());
+    }
+
+    #[test]
     fn coalescing_draw_commit_and_presentation_are_distinct() {
         let mut s = Stream::default();
         let frame = VideoPresented { epoch: 7, seq: 8 };
@@ -1463,8 +1919,9 @@ mod tests {
             d.draw(frame);
             d.draw(frame);
             assert_eq!((d.picks, d.replaced, d.draws, d.submits), (2, 1, 1, 0));
-            d.commit(frame);
-            d.commit(frame);
+            let submission = d.desktop_submission(frame, 0);
+            d.commit(&submission);
+            d.commit(&submission);
             assert_eq!((d.submits, d.shown), (1, 0));
             d.presented(frame, 1.);
             d.presented(frame, 2.);
