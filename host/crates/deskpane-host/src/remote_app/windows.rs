@@ -112,12 +112,14 @@ enum FocusDispatchOutcome {
     Busy,
 }
 
+type FocusJob = Box<dyn FnOnce() + Send>;
+
 /// Single-slot bounded worker for Win32 foreground activation so a window that
 /// stalls *after* the responsiveness probe can neither stall `handoff_mu` nor
 /// leak unbounded activation threads.
 struct BoundedFocusRunner {
     busy: Arc<std::sync::atomic::AtomicBool>,
-    tx: Mutex<Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>>,
+    tx: Mutex<Option<std::sync::mpsc::Sender<FocusJob>>>,
 }
 
 impl BoundedFocusRunner {
@@ -128,12 +130,12 @@ impl BoundedFocusRunner {
         }
     }
 
-    fn ensure_sender(&self) -> std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>> {
+    fn ensure_sender(&self) -> std::sync::mpsc::Sender<FocusJob> {
         let mut guard = self.tx.lock().unwrap();
         if let Some(tx) = guard.as_ref() {
             return tx.clone();
         }
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let (tx, rx) = std::sync::mpsc::channel::<FocusJob>();
         let busy = self.busy.clone();
         std::thread::Builder::new()
             .name("deskpane-focus-worker".into())
