@@ -178,6 +178,38 @@ fn release_input_on_status(
     }
 }
 
+fn hold_releases(
+    independent: bool,
+    epoch: Option<u32>,
+    desktop: Option<u64>,
+    held_epoch: Option<u32>,
+    held_desktop: Option<u64>,
+) -> bool {
+    if independent {
+        held_epoch != epoch || held_desktop != desktop
+    } else {
+        held_desktop.is_some() && held_desktop != desktop
+    }
+}
+
+#[test]
+fn hold_and_status_decision_cover_restart_replays() {
+    // Non-independent: first acceptance records desktop 7 (nothing held
+    // yet, so no release; hold records unconditionally).
+    assert!(!hold_releases(false, Some(5), Some(7), None, None));
+    // Same-desktop media restart, first input on the new epoch: no release.
+    assert!(!hold_releases(false, Some(6), Some(7), Some(5), Some(7)));
+    // Status path keeps held input on the same desktop.
+    assert!(!release_input_on_status(false, true, VideoStreamState::Starting, None, Some(5), Some(7), Some(7)));
+    // Desktop switch releases at the status, before any tick.
+    assert!(release_input_on_status(false, true, VideoStreamState::Starting, None, Some(5), Some(7), Some(8)));
+    // First input on the new desktop rebinds.
+    assert!(hold_releases(false, Some(6), Some(8), Some(5), Some(7)));
+    // Independent: a token change releases on acceptance.
+    assert!(hold_releases(true, Some(96), Some(7), Some(93), Some(7)));
+    assert!(!hold_releases(true, Some(93), Some(7), Some(93), Some(7)));
+}
+
 #[test]
 fn delayed_control_restarts_only_the_notice_clock() {
     let start = Instant::now();
@@ -2495,13 +2527,16 @@ async fn handle_control_session<S>(
             { self.runtime.codes().tracked = self.senders.len(); }
         }
 
-        /// Accepts a token. Nothing held under an earlier one carries over.
-        fn hold(&mut self, epoch: Option<u32>, desktop: Option<u64>) {
-            if self.input_epoch != epoch || self.held_desktop != desktop {
+        /// Accepts input. Independent sessions rebind on a token or
+        /// desktop change; non-independent sessions rebind on a desktop
+        /// change only, so a same-desktop media restart (new epoch)
+        /// does not release keys held across it.
+        fn hold(&mut self, epoch: Option<u32>, desktop: Option<u64>, independent: bool) {
+            if hold_releases(independent, epoch, desktop, self.input_epoch, self.held_desktop) {
                 self.release_input();
-                self.input_epoch = epoch;
-                self.held_desktop = desktop;
             }
+            self.input_epoch = epoch;
+            self.held_desktop = desktop;
         }
 
         /// Releases everything this session holds down, on every device.
@@ -3689,7 +3724,7 @@ async fn handle_control_session<S>(
                                 let permit = permit.filter(|_| allowed);
                                 if permit.is_some() {
                                     let desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
-                                    slot_guard.hold(report.video_epoch, desktop);
+                                    slot_guard.hold(report.video_epoch, desktop, true);
                                 }
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
@@ -3836,7 +3871,7 @@ async fn handle_control_session<S>(
                                     // from a switch. Acceptance above is
                                     // unchanged.
                                     let held_desktop = slot_guard.active_video.as_ref().and_then(|video| video.current_desktop());
-                                    slot_guard.hold(ev.video_epoch, held_desktop);
+                                    slot_guard.hold(ev.video_epoch, held_desktop, independent);
                                     // Input must never pass as watching.
                                     if !control_confirmed {
                                         control_confirmed = true;
