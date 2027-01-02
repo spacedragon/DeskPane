@@ -318,7 +318,11 @@ impl PowerExecutor for SystemPower {
 
     fn execute(&self, action: PowerAction) -> Result<(), PowerFailure> {
         execute_linux(action, &|program, verb| {
-            std::process::Command::new(program).arg(verb).output().map(|output| output.status.success())
+            std::process::Command::new(program)
+                .arg(verb)
+                .output()
+                .map(|output| output.status.success())
+                .map_err(|_| ())
         }, &|program| in_path(program))
     }
 }
