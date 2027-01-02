@@ -178,6 +178,14 @@ fn release_input_on_status(
     }
 }
 
+/// For non-independent sessions, whether held input's desktop
+/// continuity is broken: a recorded desktop that no longer matches
+/// the gate's current binding. Unknown bindings keep held input only
+/// when nothing was ever recorded (nothing held).
+fn continuity_broken(held_desktop: Option<u64>, current_desktop: Option<u64>) -> bool {
+    held_desktop.is_some() && held_desktop != current_desktop
+}
+
 fn hold_releases(
     independent: bool,
     epoch: Option<u32>,
@@ -208,6 +216,12 @@ fn hold_and_status_decision_cover_restart_replays() {
     // Independent: a token change releases on acceptance.
     assert!(hold_releases(true, Some(96), Some(7), Some(93), Some(7)));
     assert!(!hold_releases(true, Some(93), Some(7), Some(93), Some(7)));
+    // Continuity (tick / rejected-event path): same desktop is
+    // continuous across ticks with no new frame; a switch breaks it;
+    // nothing recorded is not broken.
+    assert!(!continuity_broken(Some(7), Some(7)));
+    assert!(continuity_broken(Some(7), Some(8)));
+    assert!(!continuity_broken(None, Some(8)));
 }
 
 #[test]
@@ -3861,7 +3875,12 @@ async fn handle_control_session<S>(
                                     ev.video_epoch.is_none()
                                 };
                                 if !accepted {
-                                    if !independent { slot_guard.release_input(); }
+                                    if !independent
+                                        && slot_guard.active_video.as_ref().is_some_and(|video|
+                                            continuity_broken(slot_guard.held_desktop, video.current_desktop()))
+                                    {
+                                        slot_guard.release_input();
+                                    }
                                     continue;
                                 }
                                 if host_control_enabled && client_control_active && !control_paused_for_display_change {
@@ -4898,8 +4917,15 @@ async fn handle_control_session<S>(
                 let mut expired = false;
                 if let Some(video) = &slot_guard.active_video {
                     let health = video.health(independent);
-                    let token = if independent { slot_guard.input_epoch.or(health.input_epoch) } else { Some(health.epoch) };
-                    expired = !video.permits(token, independent);
+                    if independent {
+                        let token = slot_guard.input_epoch.or(health.input_epoch);
+                        expired = !video.permits(token, independent);
+                    } else {
+                        // A same-desktop media restart changes the gate
+                        // epoch and can stale the lease; continuity is
+                        // the desktop binding, not the lease.
+                        expired = continuity_broken(slot_guard.held_desktop, video.current_desktop());
+                    }
                     if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health)))); }
                     if independent && supports_hevc_recovery {
                         if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}

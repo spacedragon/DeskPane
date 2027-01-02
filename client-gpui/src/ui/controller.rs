@@ -173,10 +173,11 @@ fn restart_audio_after_display_change(host_supports_audio_stream: bool, muted: b
     host_supports_audio_stream && !muted
 }
 
-/// Every network-audio start funnels through here: a muted session
-/// never starts a stream, whatever the caller asked for.
-fn start_audio_allowed(host_supports_audio_stream: bool, muted: bool) -> bool {
-    host_supports_audio_stream && !muted
+/// Every network-audio start funnels through here: a muted or
+/// suspended session never starts a stream, whatever the caller
+/// asked for.
+fn start_audio_allowed(host_supports_audio_stream: bool, muted: bool, suspended: bool) -> bool {
+    host_supports_audio_stream && !muted && !suspended
 }
 
 fn desktop_after_unpair(
@@ -2165,13 +2166,15 @@ impl AppController {
                     .send(WireMessage::v1(MessageBody::StopStream(StopStream {
                         stream_id: 0,
                     })));
-                // The Host ends audio with the video it stopped. Drop the
-                // client-side state too, so resume starts a fresh stream
-                // instead of believing the old one is still active.
+                // Audio has its own lifetime on the Host, so stop it
+                // explicitly before clearing the active flag; a later
+                // flag-gated stop would be skipped. Drop the client-side
+                // state too, so resume starts a fresh stream instead of
+                // believing the old one is still active.
+                self.stop_network_audio_stream();
                 self.video_router.network_audio_active = false;
                 self.requested_audio = None;
                 self.actual_audio = None;
-                self.bridge.stop_network_audio();
             }
             Some(VideoAction::Start) => self.resume_visible_video(),
             None => {}
@@ -4292,7 +4295,8 @@ impl AppController {
 
     fn start_network_audio_stream(&mut self) {
         if !self.lifecycle.host_link.is_connected()
-            || !start_audio_allowed(self.host_supports_audio_stream, self.profile(Surface::Session).audio.muted)
+            || self.stream.visibility.suspended()
+            || !start_audio_allowed(self.host_supports_audio_stream, self.profile(Surface::Session).audio.muted, self.stream.visibility.suspended())
         {
             return;
         }
@@ -5450,9 +5454,10 @@ mod tests {
 
     #[test]
     fn muted_sessions_never_start_network_audio() {
-        assert!(start_audio_allowed(true, false));
-        assert!(!start_audio_allowed(true, true));
-        assert!(!start_audio_allowed(false, false));
+        assert!(start_audio_allowed(true, false, false));
+        assert!(!start_audio_allowed(true, true, false));
+        assert!(!start_audio_allowed(false, false, false));
+        assert!(!start_audio_allowed(true, false, true));
     }
     use crate::model::state::VideoSourcePreference;
 
