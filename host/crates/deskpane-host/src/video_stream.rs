@@ -1213,6 +1213,12 @@ impl Gate {
     fn invalidate(&mut self) {
         self.pause_preview();
         self.resume();
+        // Presented frames are retired here on every invalidation,
+        // including delivery expiry and peer stop. Anchor the
+        // bounded grace period at this transition so held input is
+        // never kept indefinitely without a restart notice; a valid
+        // presentation acknowledgement clears it.
+        self.restart_started.get_or_insert_with(Instant::now);
         self.key = None;
         self.written = None;
         self.lost = None;
@@ -3092,18 +3098,13 @@ impl ActiveVideoStream {
         lock_gate(&self.gate, "current_desktop").desktop_id
     }
 
-    /// Whether a frame has been presented since the last
-    /// invalidation. Format readiness alone is not confirmation:
-    /// a restart sets the format before any frame is shown, so
-    /// presented distinguishes an ordinary lease expiry from an
-    /// unconfirmed restart gap.
-    pub(crate) fn has_presented(&self) -> bool {
-        lock_gate(&self.gate, "has_presented").presented.is_some()
-    }
-
-    /// When the current unacknowledged media restart began, if any.
-    pub(crate) fn restart_started(&self) -> Option<Instant> {
-        lock_gate(&self.gate, "restart_started").restart_started
+    /// One consistent snapshot for the session's periodic held-input
+    /// decision: (presented since last invalidation, input permitted
+    /// for this epoch, restart anchor). A late acknowledgement
+    /// arriving after this snapshot cannot change the decision.
+    pub(crate) fn tick_state(&self, epoch: Option<u32>, independent: bool) -> (bool, bool, Option<Instant>) {
+        let g = lock_gate(&self.gate, "tick_state");
+        (g.presented.is_some(), g.accepts_input(epoch, independent), g.restart_started)
     }
 
     pub(crate) fn permit(&self, epoch: Option<u32>, independent: bool) -> Permit {
@@ -3484,6 +3485,22 @@ mod tests {
             assert!(burst_queue_bytes(60, pace, reserve) < bytes);
             assert!(burst_queue_bytes(60, 1_000_000_000, reserve) > bytes);
         }
+    }
+
+    #[test]
+    fn delivery_expiry_invalidates_and_anchors_the_grace_period() {
+        let mut g = Gate::new(60);
+        g.recovery = None;
+        g.presented = Some((1, Instant::now()));
+        g.sent.push_back(0x8001);
+        let epoch = g.epoch;
+        g.delivery(DeliveryEvent::Expired {
+            epoch, seq: 0x8001, bytes: 144_708, is_idr: true, elapsed_ms: 650,
+        });
+        // Presentation is retired and the bounded grace period is
+        // anchored at the invalidation, with no restart notice.
+        assert!(g.presented.is_none());
+        assert!(g.restart_started.is_some());
     }
 
     #[test]

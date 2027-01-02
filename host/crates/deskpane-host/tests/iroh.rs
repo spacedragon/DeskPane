@@ -607,7 +607,7 @@ async fn run_video_session(independent: bool, policy: bool, scene: bool, static_
                     };
                     if !event_tx.push(StreamPipelineEvent::CursorFrame(EncodedVideoFrame {
                         recovery: Default::default(),
-                        codec: VideoCodec::Hevc,
+                        codec,
                         is_idr,
                         capture_ts_us: idx * 16_667,
                         width: 1920,

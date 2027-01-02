@@ -5243,12 +5243,14 @@ async fn handle_control_session<S>(
                         // ordinary expiry and held input is cleaned up.
                         // An unconfirmed restart keeps held input only
                         // for a bounded grace period, never indefinitely.
+                        let (has_presented, permits, restart_started) =
+                            video.tick_state(Some(health.epoch), independent);
                         expired = non_independent_tick_expired(
                             slot_guard.held_desktop,
                             video.current_desktop(),
-                            video.has_presented(),
-                            video.permits(Some(health.epoch), independent),
-                            video.restart_started(),
+                            has_presented,
+                            permits,
+                            restart_started,
                             Instant::now(),
                         );
                     }
