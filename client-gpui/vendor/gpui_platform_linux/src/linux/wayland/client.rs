@@ -2495,21 +2495,40 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.button_pressed = None;
 
                 if let Some(window) = get_window(&mut state, &surface.id()) {
+                    // A seat capability update can replace wl_pointer and send Enter for the
+                    // same focused window without a preceding Leave or blur. Keep stream hiding
+                    // active and reapply it on the new Enter serial; the synthesized MouseMove
+                    // below restores the pointer if it entered outside the video region.
+                    let keep_stream_cursor_hidden = state.stream_cursor_hidden
+                        && state
+                            .mouse_focused_window
+                            .as_ref()
+                            .is_some_and(|mouse| mouse.ptr_eq(&window))
+                        && state
+                            .keyboard_focused_window
+                            .as_ref()
+                            .is_some_and(|keyboard| keyboard.ptr_eq(&window));
                     state.mouse_focused_window = Some(window.clone());
 
                     state.enter_token = None;
-                    state.restore_cursor_after_hide();
-                    if let Some(style) = state.cursor_style {
-                        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                            cursor_shape_device.set_shape(serial, to_shape(style));
-                        } else {
-                            let scale = window.primary_output_scale();
-                            state.cursor.set_icon(
-                                wl_pointer,
-                                serial,
-                                cursor_style_to_icon_names(style),
-                                scale,
-                            );
+                    if keep_stream_cursor_hidden {
+                        state.cursor_hidden_window = None;
+                        state.hide_cursor_until_mouse_moves();
+                        state.stream_cursor_hidden = state.cursor_hidden_window.is_some();
+                    } else {
+                        state.restore_cursor_after_hide();
+                        if let Some(style) = state.cursor_style {
+                            if let Some(cursor_shape_device) = &state.cursor_shape_device {
+                                cursor_shape_device.set_shape(serial, to_shape(style));
+                            } else {
+                                let scale = window.primary_output_scale();
+                                state.cursor.set_icon(
+                                    wl_pointer,
+                                    serial,
+                                    cursor_style_to_icon_names(style),
+                                    scale,
+                                );
+                            }
                         }
                     }
                     let modifiers = state.modifiers;

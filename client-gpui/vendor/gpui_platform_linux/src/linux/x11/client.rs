@@ -1070,13 +1070,15 @@ impl X11Client {
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
-                window.set_active(true);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
                 }
+                // Activation observers can synchronously hide the stream cursor.
+                // Publish keyboard focus and release the borrow before they run.
                 drop(state);
+                window.set_active(true);
                 self.enable_ime();
             }
             Event::FocusOut(event) => {

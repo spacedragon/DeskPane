@@ -480,3 +480,6 @@ fn isolated_stream_cursor() {
     });
     assert!(finished.get());
 }
+
+#[cfg(test)]
+mod cursor_tests;
