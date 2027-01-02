@@ -1436,6 +1436,10 @@ message!(power_sent(action: Display, name: Display),
     "Sent: {action} “{name}”",
     "已发送：对“{name}”{action}",
     "已傳送：對「{name}」{action}");
+message!(power_automation_prompt,
+    "This computer is asking for permission. Approve the prompt on that computer, or enable DeskPane under System Settings > Privacy & Security > Automation, then try again.",
+    "这台电脑正在询问授权。请在那台电脑上批准提示，或在「系统设置 > 隐私与安全性 > 自动化」中启用 DeskPane，然后重试。",
+    "這台電腦正在詢問授權。請在那台電腦上批准提示，或在「系統設定 > 隱私權與安全性 > 自動化」中啟用 DeskPane，然後重試。");
 message!(power_denied,
     "This computer does not allow this device to control its power.",
     "这台电脑不允许此设备控制电源。",

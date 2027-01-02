@@ -371,8 +371,10 @@ const TYPE_APPLICATION_BUNDLE_ID: u32 = 0x62756e64; // 'bund'
 const TYPE_WILD_CARD: u32 = 0x2a2a2a2a; // '****'
 
 /// Creates a descriptor for an application by bundle ID and disposes it,
-/// exercising the FFI layout without asking for any permission.
+/// exercising the FFI layout without asking for any permission. Only
+/// the layout test uses it.
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 fn create_and_dispose(bundle_id: &str) -> Result<(), AutomationCheck> {
     unsafe {
         let mut target = std::mem::MaybeUninit::<AEDesc>::uninit();
