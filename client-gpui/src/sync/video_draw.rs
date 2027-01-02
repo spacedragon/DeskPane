@@ -30,16 +30,29 @@ pub fn power_allows_early_draw(power: PowerMode, thermal: ThermalState) -> bool 
 
 #[derive(Default)]
 pub struct VideoDraw {
+    #[cfg(target_os = "macos")]
+    link: Option<gpui_apple::display_link::VideoLink>,
+    #[cfg(not(target_os = "macos"))]
     link: Option<EarlyFrame>,
 }
 
 impl VideoDraw {
     pub fn observe(&mut self, window: &Window, enabled: bool) {
-        self.link = if enabled && window.is_visible() {
+        let link = if enabled && window.is_visible() {
             EarlyFrame::current()
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        let link = link.and_then(EarlyFrame::bind_video);
+        self.link = link;
+    }
+
+    fn frame(&self) -> Option<&EarlyFrame> {
+        #[cfg(target_os = "macos")]
+        return self.link.as_ref()?.frame();
+        #[cfg(not(target_os = "macos"))]
+        self.link.as_ref()
     }
 
     pub fn clear(&mut self) {
@@ -50,7 +63,7 @@ impl VideoDraw {
     /// pictures between refresh cycles, or to wait for the next cycle.
     /// A no-op on platforms without an early-frame link.
     pub fn set_unsynced_video(&self, unsynced: bool) {
-        if let Some(link) = &self.link {
+        if let Some(link) = self.frame() {
             link.clone().set_unsynced_video(unsynced);
         }
     }
@@ -59,7 +72,7 @@ impl VideoDraw {
     /// refreshing at `hz`, or clear it when `hz` is unknown. Other
     /// windows' links are untouched.
     pub fn set_frame_rate_range_for_hz(&self, hz: u32) {
-        if let Some(link) = &self.link {
+        if let Some(link) = self.frame() {
             link.clone().set_frame_rate_range_for_hz(hz);
         }
     }
@@ -79,7 +92,7 @@ impl VideoDraw {
         if !power_allows_early_draw(cx.power_mode(), cx.thermal_state()) {
             return None;
         }
-        self.link.clone()
+        self.frame().cloned()
     }
 }
 

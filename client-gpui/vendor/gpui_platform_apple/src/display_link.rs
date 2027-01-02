@@ -233,6 +233,7 @@ struct FrameDemand {
     // DeskPane modification. An early draw calls begin_frame too, so only a
     // native tick may allow the next extra video draw.
     extra_used: Cell<bool>,
+    video_generation: Cell<u64>,
     last_video_tick: Cell<Option<(f64, f32)>>,
     missed_refresh: Cell<bool>,
     /// DeskPane modification. When set by a video window with VSync off,
@@ -246,10 +247,14 @@ struct FrameDemand {
 impl FrameDemand {
     fn stop(&self) {
         self.active.set(false);
+        self.presented.set(false);
+        self.reset_video();
+    }
+
+    fn reset_video(&self) {
         self.extra_used.set(false);
         self.last_video_tick.set(None);
         self.missed_refresh.set(false);
-        self.presented.set(false);
         self.unsynced_video.set(false);
     }
 
@@ -308,6 +313,34 @@ thread_local! {
 #[derive(Clone)]
 pub struct EarlyFrame(Weak<FrameSource>);
 
+/// Owns the video overrides for a single window. Another stream can
+/// claim the same window before the old stream finishes tearing down.
+pub struct VideoLink {
+    frame: EarlyFrame,
+    generation: u64,
+}
+
+impl VideoLink {
+    fn source(&self) -> Option<Rc<FrameSource>> {
+        self.frame.0.upgrade().filter(|source| {
+            source.demand.video_generation.get() == self.generation
+        })
+    }
+
+    pub fn frame(&self) -> Option<&EarlyFrame> {
+        self.source().map(|_| &self.frame)
+    }
+}
+
+impl Drop for VideoLink {
+    fn drop(&mut self) {
+        if let Some(source) = self.source() {
+            source.demand.reset_video();
+            self.frame.clone().set_frame_rate_range_for_hz(0);
+        }
+    }
+}
+
 impl FrameSource {
     /// The display-link callback entry point. Holds only a weak
     /// reference, so the link, its target and this callback do not form
@@ -345,6 +378,15 @@ impl FrameSource {
 impl EarlyFrame {
     pub fn current() -> Option<Self> {
         CURRENT.with_borrow(Clone::clone)
+    }
+
+    /// Claim before replacing the previous binding. Dropping it cannot
+    /// reset the new binding, even during consecutive draws of one window.
+    pub fn bind_video(self) -> Option<VideoLink> {
+        let source = self.0.upgrade()?;
+        let generation = source.demand.video_generation.get().wrapping_add(1);
+        source.demand.video_generation.set(generation);
+        Some(VideoLink { frame: self, generation })
     }
 
     /// Whether the last two native video callbacks spanned multiple refreshes.
@@ -579,6 +621,43 @@ mod tests {
         has_video.set(false);
         window.tick();
         assert!(layer.displaySyncEnabled());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn leaving_network_video_restores_the_same_window_without_resetting_a_successor() {
+        let observed = Rc::new(Cell::new(false));
+        let window = Rc::new(FrameSource {
+            demand: FrameDemand::default(),
+            draw: Box::new({
+                let observed = observed.clone();
+                move || observed.set(EarlyFrame::current_unsynced_video())
+            }),
+            link: RefCell::new(None),
+        });
+        let other = video_source(Rc::new(Cell::new(0)));
+        let token = EarlyFrame(Rc::downgrade(&window));
+        let network = token.clone().bind_video().unwrap();
+        network.frame().unwrap().clone().set_unsynced_video(true);
+        window.tick();
+        assert!(observed.get());
+        assert!(!other.demand.is_unsynced_video());
+
+        // Switch to a local surface without stopping the window's link.
+        drop(network);
+        window.tick();
+        assert!(!observed.get());
+        let old = token.clone().bind_video().unwrap();
+        let reconnected = token.bind_video().unwrap();
+        reconnected.frame().unwrap().clone().set_unsynced_video(true);
+        assert!(old.frame().is_none());
+        drop(old);
+        window.tick();
+        assert!(observed.get());
+        drop(reconnected);
+        window.tick();
+        assert!(!observed.get());
+        assert!(!other.demand.is_unsynced_video());
     }
 
     #[test]
