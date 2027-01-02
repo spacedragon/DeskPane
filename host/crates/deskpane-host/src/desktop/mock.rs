@@ -37,6 +37,9 @@ pub struct MockDesktopBackend {
     constrained_cursor: Mutex<Option<(i32, i32)>>,
     on_mouse_move: Mutex<Option<MouseMoveHook>>,
     reject_key_up: std::sync::atomic::AtomicBool,
+    reject_button_up: std::sync::atomic::AtomicBool,
+    reject_next_key_up: std::sync::atomic::AtomicBool,
+    reject_next_button_up: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) on_key: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     clipboard_text: Mutex<Option<String>>,
@@ -93,6 +96,9 @@ impl Default for MockDesktopBackend {
             constrained_cursor: Mutex::new(None),
             on_mouse_move: Mutex::new(None),
             reject_key_up: Default::default(),
+            reject_button_up: Default::default(),
+            reject_next_key_up: Default::default(),
+            reject_next_button_up: Default::default(),
             #[cfg(test)]
             on_key: Default::default(),
             clipboard_text: Mutex::new(None),
@@ -162,6 +168,19 @@ impl MockDesktopBackend {
         self.reject_key_up.store(reject, std::sync::atomic::Ordering::Release);
     }
 
+    /// Simulate a temporarily inaccessible desktop for button ups.
+    pub fn reject_button_up(&self, reject: bool) {
+        self.reject_button_up.store(reject, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Reject the next key/button up once, then accept again.
+    pub fn reject_next_key_up(&self) {
+        self.reject_next_key_up.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn reject_next_button_up(&self) {
+        self.reject_next_button_up.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Simulates a user on the Windows desktop copying new text (`WM_CLIPBOARDUPDATE`).
     pub fn simulate_local_clipboard_copy(&self, text: impl Into<String>) {
         let text = text.into();
@@ -217,6 +236,9 @@ impl DesktopBackend for MockDesktopBackend {
                 check();
             }
         }
+        if !pressed && self.reject_next_key_up.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err("mock rejects first key up".into());
+        }
         if !pressed && self.reject_key_up.load(std::sync::atomic::Ordering::Acquire) {
             return Err("desktop temporarily inaccessible".into());
         }
@@ -255,6 +277,12 @@ impl DesktopBackend for MockDesktopBackend {
     }
 
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), String> {
+        if !pressed && self.reject_next_button_up.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err("mock rejects first button up".into());
+        }
+        if !pressed && self.reject_button_up.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("mock rejects button up".into());
+        }
         self.inputs
             .lock()
             .unwrap()

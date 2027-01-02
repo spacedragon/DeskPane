@@ -401,31 +401,44 @@ fn restart_grace_keeps_then_expires_and_failed_release_retries() {
     assert!(held.pressed_keys().is_empty());
 }
 
-/// The production rejected-release branch: a failed key or
-/// button up stays held and is cleaned up by the retry path
-/// without any new input arriving.
+/// The production rejected-release branch, key case: the first
+/// W up is rejected and the branch retries through cleanup,
+/// succeeding without any new input and releasing only W.
 #[test]
-fn rejected_release_failure_retries_without_new_input() {
-    use crate::desktop::mock::MockDesktopBackend;
-    use deskpane_protocol::{KeyCode, MouseButton};
+fn rejected_key_release_failure_retries_without_new_input() {
+    use crate::desktop::mock::{MockDesktopBackend, RecordedInput};
+    use deskpane_protocol::KeyCode;
     use std::sync::{Arc, Mutex};
 
     let desktop = MockDesktopBackend::default();
     let displays = desktop.list_displays().unwrap();
     let held = Arc::new(Mutex::new(InputStateTracker::default()));
-    let press = |event: deskpane_protocol::InputEvent| {
-        held.lock().unwrap().apply_event(&event, displays.first(), &displays, &desktop).unwrap();
-    };
-    press(deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
-    press(deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
-    // Each first up is rejected; the production branch retries
-    // through cleanup and succeeds without any new input.
+    held.lock().unwrap().apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false }, displays.first(), &displays, &desktop).unwrap();
     desktop.reject_next_key_up();
     assert!(!rejected_release(&held, &desktop, &deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false }, Some(7), Some(7)));
     assert!(held.lock().unwrap().pressed_keys().is_empty());
+    let ups = desktop.recorded_inputs().iter().filter(|i| matches!(i, RecordedInput::Key { key: KeyCode::KeyW, pressed: false, .. })).count();
+    assert_eq!(ups, 1, "exactly one successful W up after the retry");
+}
+
+/// The production rejected-release branch, mouse case: the
+/// first left-button up is rejected and the branch retries
+/// through cleanup, succeeding without any new input.
+#[test]
+fn rejected_button_release_failure_retries_without_new_input() {
+    use crate::desktop::mock::{MockDesktopBackend, RecordedInput};
+    use deskpane_protocol::MouseButton;
+    use std::sync::{Arc, Mutex};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let held = Arc::new(Mutex::new(InputStateTracker::default()));
+    held.lock().unwrap().apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true }, displays.first(), &displays, &desktop).unwrap();
     desktop.reject_next_button_up();
     assert!(!rejected_release(&held, &desktop, &deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: false }, Some(7), Some(7)));
     assert!(held.lock().unwrap().pressed_buttons().is_empty());
+    let ups = desktop.recorded_inputs().iter().filter(|i| matches!(i, RecordedInput::MouseButton { button: MouseButton::Left, pressed: false })).count();
+    assert_eq!(ups, 1, "exactly one successful left up after the retry");
 }
 
 /// Production-path replay over a real held tracker: releases of
