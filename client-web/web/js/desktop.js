@@ -116,7 +116,7 @@ export class Desktop {
 
   #relay(reason) {
     if (!this.#lan || this.#ended) return;
-    this.#requestedAudioStream = null;
+    this.#stopSound();
     this.video = null;
     this.#lan.close();
     // Clear the local key state without sending a second release over iroh.
@@ -262,7 +262,7 @@ export class Desktop {
       // foreground return can race both the last health and the last key.
       this.#health = null;
       this.#stopsPending++;
-      this.#requestedAudioStream = null;
+      this.#stopSound();
       this.video = null;
       this.#send('stop_stream', { stream_id: 0 });
       this.#streaming = null;
@@ -465,9 +465,10 @@ export class Desktop {
         this.display = payload.selected_display_id ?? this.display;
         // The same display can come back with another size or place.
         if (this.#lan) return this.#relay('display');
-        // Replacing the capture ends its audio; restart it once the new
-        // stream reports running, if sound is still wanted.
-        this.#requestedAudioStream = null;
+        // Stop any outstanding relay audio stream before discarding its ID
+        // (Windows and non-macOS hosts keep audio running independently of
+        // video), then restart once the new capture reports running.
+        this.#stopSound();
         this.#audioRestartPending = true;
         this.video = null;
         if (this.target) this.#watch();
@@ -540,6 +541,14 @@ export class Desktop {
     this.#send('start_audio_stream', { stream_id });
   }
 
+  #stopSound() {
+    if (this.#requestedAudioStream === null) return;
+    // Only an outstanding request has a valid u16 ID to stop.
+    const stream_id = this.#requestedAudioStream;
+    this.#requestedAudioStream = null;
+    this.#send('stop_audio_stream', { stream_id });
+  }
+
   /** The Host captures and sends its sound only while someone wants to hear it. */
   get listening() {
     return this.#listening;
@@ -550,12 +559,7 @@ export class Desktop {
     this.#listening = listening;
     if (this.#lan && !this.#lan.active) return;
     if (listening) this.#startSound();
-    else if (this.#requestedAudioStream !== null) {
-      // Only an outstanding request has a valid u16 ID to stop.
-      const stream_id = this.#requestedAudioStream;
-      this.#requestedAudioStream = null;
-      this.#send('stop_audio_stream', { stream_id });
-    }
+    else this.#stopSound();
   }
 
   /** Whether the Host sends sound: `off` if it does not share any, `failed` or `on`. */

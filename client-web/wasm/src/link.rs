@@ -641,6 +641,22 @@ const scenarios = [
     host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
     desktop.listening = false;
   }),
+  // 4. Failed display switch stops the old relay stream before clearing its ID; mute stays silent.
+  runScenario((desktop, host) => {
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+    host.message({ type: 'display_state', payload: { displays: [{ id: 'b', name: 'b', x: 0, y: 0, width: 1920, height: 1080, dpi_scale: 1, is_primary: true }], selected_display_id: 'b' } });
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'error', reason: 'failed' } });
+    desktop.listening = false;
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+  }),
+  // 5. Hide stops the old relay stream; delayed resume with mute sends no stop and starts nothing.
+  runScenario((desktop, host) => {
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+    desktop.visible = false;
+    desktop.visible = true;
+    desktop.listening = false;
+    host.message({ type: 'video_stream_status', payload: { stream_id: 0, state: 'running' } });
+  }),
 ];
 console.log(JSON.stringify(scenarios));
 "#;
@@ -656,7 +672,7 @@ console.log(JSON.stringify(scenarios));
         );
         let scenarios: Vec<Vec<String>> =
             serde_json::from_slice(&output.stdout).expect("valid JSON scenario output");
-        assert_eq!(scenarios.len(), 3);
+        assert_eq!(scenarios.len(), 5);
 
         let parse_audio = |messages: &[String]| -> Vec<(bool, u16)> {
             let mut audio = Vec::new();
@@ -682,5 +698,9 @@ console.log(JSON.stringify(scenarios));
             parse_audio(&scenarios[2]),
             vec![(true, 65535), (true, 65534), (false, 65534)]
         );
+        // Scenario 4: display switch stops 65535 immediately; mute after failed switch sends no extra stop; Running while muted starts nothing.
+        assert_eq!(parse_audio(&scenarios[3]), vec![(true, 65535), (false, 65535)]);
+        // Scenario 5: hide stops 65535 immediately; mute during delayed resume sends no extra stop; Running while muted starts nothing.
+        assert_eq!(parse_audio(&scenarios[4]), vec![(true, 65535), (false, 65535)]);
     }
 }

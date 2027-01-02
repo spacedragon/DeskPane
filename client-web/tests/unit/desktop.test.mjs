@@ -756,10 +756,14 @@ test('hide and show restarts relay audio with first packet, filters delayed old 
   assert.equal(decoded.length, 1);
 
   s.desktop.visible = false;
+  assert.deepEqual(
+    s.log().filter(([type]) => /audio/.test(type)),
+    [['stop_audio_stream', { stream_id: 65535 }]],
+    'hiding stops the outstanding relay audio stream before discarding its ID',
+  );
   // Delayed packets from the previous stream while hidden are ignored.
   s.audio(65535, 2001);
   assert.equal(decoded.length, 1);
-  s.log();
 
   s.desktop.visible = true;
   assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [], 'waits for Running after reshow');
@@ -803,4 +807,81 @@ test('recovery via listening resets relay audio and ignores the old stream', asy
   assert.equal(decoded.length, 2);
   s.audio(65534, 2);
   assert.equal(decoded.length, 3);
+});
+
+test('a failed display switch and a delayed resume with mute stop the old relay stream and keep audio off', async (t) => {
+  // 1. Failed display switch stops the active relay stream immediately so host packets cease.
+  {
+    const { sound, decoded } = await relaySound(t);
+    const s = start(t, { sound });
+    s.say('video_stream_status', { stream_id: 0, state: 'running' });
+    assert.deepEqual(
+      s.log().filter(([type]) => /audio/.test(type)),
+      [['start_audio_stream', { stream_id: 65535 }]],
+    );
+    s.audio(65535, 10);
+    assert.equal(decoded.length, 1);
+
+    s.say('display_state', { displays: [display('b', true)], selected_display_id: 'b' });
+    assert.deepEqual(
+      s.log().filter(([type]) => /audio/.test(type)),
+      [['stop_audio_stream', { stream_id: 65535 }]],
+      'display switch stops the previous relay stream before discarding its ID',
+    );
+    s.say('video_stream_status', { stream_id: 0, state: 'error', reason: 'display-unavailable' });
+    s.audio(65535, 11);
+    assert.equal(decoded.length, 1, 'delayed packets from stopped stream are ignored');
+
+    s.desktop.listening = false;
+    assert.equal(s.desktop.listening, false);
+    assert.deepEqual(s.log().filter(([type]) => /audio/.test(type)), [], 'no duplicate or invalid stop on mute');
+
+    s.say('video_stream_status', { stream_id: 0, state: 'running' });
+    assert.deepEqual(s.log().filter(([type]) => /audio/.test(type)), [], 'audio stays off while muted');
+    s.audio(65535, 12);
+    assert.equal(decoded.length, 1);
+  }
+
+  // 2. Hiding stops the old relay stream; muting during a delayed resume keeps audio off across Running.
+  {
+    const { sound, decoded } = await relaySound(t);
+    const s = start(t, { sound });
+    s.say('video_stream_status', { stream_id: 0, state: 'running' });
+    assert.deepEqual(
+      s.log().filter(([type]) => /audio/.test(type)),
+      [['start_audio_stream', { stream_id: 65535 }]],
+    );
+    s.audio(65535, 2000);
+    assert.equal(decoded.length, 1);
+
+    s.desktop.visible = false;
+    assert.deepEqual(
+      s.log().filter(([type]) => /audio/.test(type)),
+      [['stop_audio_stream', { stream_id: 65535 }]],
+      'hiding stops the active relay stream immediately',
+    );
+    s.audio(65535, 2001);
+    assert.equal(decoded.length, 1);
+
+    s.desktop.visible = true;
+    assert.deepEqual(s.log().filter(([type]) => /audio/.test(type)), []);
+    s.desktop.listening = false;
+    assert.equal(s.desktop.listening, false);
+    assert.deepEqual(s.log().filter(([type]) => /audio/.test(type)), [], 'no invalid stop when muting before resumed Running');
+
+    // Delayed Running arrives while muted: audio must stay off.
+    s.say('video_stream_status', { stream_id: 0, state: 'running' });
+    assert.deepEqual(s.log().filter(([type]) => /audio/.test(type)), []);
+    s.audio(65535, 2002);
+    assert.equal(decoded.length, 1);
+
+    // Explicit unmute later starts a fresh stream whose sequence 1 decodes immediately.
+    s.desktop.listening = true;
+    assert.deepEqual(
+      s.log().filter(([type]) => /audio/.test(type)),
+      [['start_audio_stream', { stream_id: 65534 }]],
+    );
+    s.audio(65534, 1);
+    assert.equal(decoded.length, 2);
+  }
 });
