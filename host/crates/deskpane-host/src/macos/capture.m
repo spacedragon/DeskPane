@@ -632,35 +632,28 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
                 }
                 return;
             }
-            if (!dp_fps_confirm_valid(generation, strong->configGeneration, live, YES)) {
-                // Superseded by a newer submission (for example a rate
-                // change). An audio registration that was waiting on
-                // this completion must be re-driven against the newest
-                // desired rate instead of losing its ready/failure
-                // notification.
-                if (ready && audioGeneration == strong->audioGeneration) {
-                    [strong updateStreamConfigurationWithFps:atomic_load(&strong->desiredFps) audioGeneration:audioGeneration announceAudioReady:YES];
+            // A successful completion applies its rate even if a newer
+            // submission has since been made, provided no newer update
+            // has already succeeded; a later failure must not erase a
+            // rate the stream actually adopted.
+            if (generation > strong->appliedGeneration) {
+                strong->appliedGeneration = generation;
+                atomic_store(&strong->fps, fps);
+                if (strong->encoder != NULL) {
+                    int32_t rate = (int32_t)fps;
+                    CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &rate);
+                    VTSessionSetProperty(strong->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, n);
+                    CFRelease(n);
                 }
-                return;
+                if (fps != strong->confirmedFps) {
+                    strong->confirmedFps = fps;
+                    char text[16];
+                    snprintf(text, sizeof(text), "%u", fps);
+                    [strong emit:kDpFpsConfirmed message:text generation:0];
+                }
             }
-            if (audioGeneration != 0 && audioGeneration != strong->audioGeneration) {
-                return;
-            }
-            strong->appliedGeneration = generation;
-            atomic_store(&strong->fps, fps);
-            if (strong->encoder != NULL) {
-                int32_t rate = (int32_t)fps;
-                CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &rate);
-                VTSessionSetProperty(strong->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, n);
-                CFRelease(n);
-            }
-            if (fps != strong->confirmedFps) {
-                strong->confirmedFps = fps;
-                char text[16];
-                snprintf(text, sizeof(text), "%u", fps);
-                [strong emit:kDpFpsConfirmed message:text generation:0];
-            }
-            if (ready) {
+            // Audio state is independent of the rate application order.
+            if (ready && audioGeneration == strong->audioGeneration) {
                 strong->audioConfigured = ready && strong->audioOutput;
                 [strong announceAudioReadyIfReady:audioGeneration];
             }

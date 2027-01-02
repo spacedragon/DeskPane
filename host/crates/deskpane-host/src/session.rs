@@ -2356,6 +2356,10 @@ async fn handle_control_session<S>(
         /// handled, so a replayed or delayed terminal status from it
         /// is not forwarded or acted on twice.
         last_audio_instance: u64,
+        /// Whether that instance was ended by an explicit stop, in
+        /// which case its queued terminal error must not be forwarded
+        /// as a second notification.
+        last_audio_stopped: bool,
     }
     impl SessionSlotGuard {
         fn begin_cleanup(&self) {
@@ -2475,6 +2479,7 @@ async fn handle_control_session<S>(
         active_video: None,
         active_audio: None,
         last_audio_instance: 0,
+        last_audio_stopped: false,
     };
 
     let providers = (
@@ -4220,6 +4225,7 @@ async fn handle_control_session<S>(
                                             }
                                             slot_guard.track(active.completion());
                                             slot_guard.last_audio_instance = active.generation;
+                                            slot_guard.last_audio_stopped = false;
                                             slot_guard.active_audio = Some(active);
                                         }
                                         Err(reason) => {
@@ -4276,6 +4282,7 @@ async fn handle_control_session<S>(
                                 if let Some(active) = slot_guard.active_audio.take() {
                                     if active.stream_id == stop.stream_id {
                                         slot_guard.last_audio_instance = active.generation;
+                                        slot_guard.last_audio_stopped = true;
                                         active.stop();
                                         if let Some(video) = &slot_guard.active_video {
                                             video.set_pcm(false);
@@ -4347,6 +4354,7 @@ async fn handle_control_session<S>(
                         video.set_pcm(false);
                     }
                     slot_guard.last_audio_instance = status.generation;
+                    slot_guard.last_audio_stopped = false;
                 }
                 // With no active stream, only the most recent start's
                 // own terminal error may still be reported (for example
@@ -4354,6 +4362,7 @@ async fn handle_control_session<S>(
                 // from any earlier start stay filtered.
                 let forward = current
                     || (slot_guard.active_audio.is_none() && status.state == AudioStreamState::Error
+                        && !slot_guard.last_audio_stopped
                         && status.generation == slot_guard.last_audio_instance)
                     || (status.state == AudioStreamState::Stopped && replayed);
                 if forward {
