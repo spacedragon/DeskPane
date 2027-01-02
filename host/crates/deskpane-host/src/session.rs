@@ -233,9 +233,10 @@ pub(crate) fn non_independent_tick_expired(
     has_presented: bool,
     permits: bool,
     restart_started: Option<Instant>,
+    grace_lapsed: bool,
     now: Instant,
 ) -> bool {
-    if continuity_broken(held_desktop, current_desktop) {
+    if continuity_broken(held_desktop, current_desktop) || grace_lapsed {
         return true;
     }
     if has_presented {
@@ -246,7 +247,23 @@ pub(crate) fn non_independent_tick_expired(
     // not extended by further unacknowledged restarts.
     match (held_desktop, restart_started) {
         (Some(_), Some(since)) => now.saturating_duration_since(since) > Duration::from_secs(2),
+        // No restart anchor: the presented lease has simply expired,
+        // so held input expires at once rather than waiting for a
+        // restart that may never be announced.
+        (Some(_), None) => true,
         _ => false,
+    }
+}
+
+/// Clear the gate's latched grace expiry only once every held input
+/// has actually been released. A failed release leaves the latch (and
+/// its deadline) in place so the next tick or input retries it.
+fn clear_grace_when_held_released(
+    video: &crate::video_stream::ActiveVideoStream,
+    held: &std::sync::Mutex<crate::input_state::InputStateTracker>,
+) {
+    if !held.lock().unwrap().has_held_inputs() {
+        video.clear_grace();
     }
 }
 
@@ -369,31 +386,31 @@ fn restart_grace_keeps_then_expires_and_failed_release_retries() {
     let t0 = Instant::now();
     // Started, no frame presented yet: ticks keep both held.
     for dt in [0u64, 500, 1000] {
-        assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(dt)));
+        assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(dt)));
     }
     assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
     assert_eq!(held.pressed_buttons(), &[MouseButton::Left]);
     // No acknowledgement: the fixed deadline expires both.
-    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(2100)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(2100)));
     assert_eq!(held.release_all(&desktop), 2);
     assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
     // Presented frame ends the grace; ordinary stall expires.
-    assert!(!non_independent_tick_expired(Some(7), Some(7), true, true, Some(t0), t0));
-    assert!(non_independent_tick_expired(Some(7), Some(7), true, false, None, t0 + Duration::from_millis(1500)));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), true, true, Some(t0), false, t0));
+    assert!(non_independent_tick_expired(Some(7), Some(7), true, false, None, false, t0 + Duration::from_millis(1500)));
     // Second restart after a valid acknowledgement (which clears
     // the gate anchor) gets its own fixed deadline, even with no
     // tick between the acknowledgement and the second restart.
     let second_start = t0 + Duration::from_millis(1600);
-    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), second_start));
-    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), second_start + Duration::from_millis(1000)));
-    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), second_start + Duration::from_millis(2100)));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), false, second_start));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), false, second_start + Duration::from_millis(1000)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(second_start), false, second_start + Duration::from_millis(2100)));
     // An unacknowledged second restart keeps the first deadline.
-    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(2100)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(2100)));
     // Deadline boundaries: just before and exactly at the fixed
     // deadline keep; just after expires.
-    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(1999)));
-    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(2000)));
-    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), t0 + Duration::from_millis(2001)));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(1999)));
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(2000)));
+    assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(2001)));
     // Failed physical release stays held, then retries successfully.
     press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
     desktop.reject_key_up(true);
@@ -402,6 +419,52 @@ fn restart_grace_keeps_then_expires_and_failed_release_retries() {
     desktop.reject_key_up(false);
     assert_eq!(held.release_all(&desktop), 1);
     assert!(held.pressed_keys().is_empty());
+}
+
+/// A presentation acknowledged after the grace deadline (the gate
+/// latches `grace_lapsed` and blocks input) expires both a held key
+/// and a held button on the production tick decision, even though
+/// the late frame is presented and the raw lease permits input. A
+/// concurrent restart does not renew the deadline, and a failed
+/// release is retried until both inputs are actually up.
+#[test]
+fn late_ack_after_grace_expires_key_and_button_and_failed_release_retries() {
+    use crate::desktop::mock::MockDesktopBackend;
+    use deskpane_protocol::{KeyCode, MouseButton};
+    use std::time::{Duration, Instant};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let mut held = InputStateTracker::default();
+    let press = |held: &mut InputStateTracker, event: deskpane_protocol::InputEvent| {
+        held.apply_event(&event, displays.first(), &displays, &desktop).unwrap();
+    };
+    press(&mut held, deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false });
+    press(&mut held, deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+    let t0 = Instant::now();
+    // Before the deadline, a presented frame with input permitted
+    // keeps both holds.
+    assert!(!non_independent_tick_expired(Some(7), Some(7), true, true, Some(t0), false, t0 + Duration::from_millis(1000)));
+    // A concurrent restart keeps the first deadline.
+    assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(t0), false, t0 + Duration::from_millis(1000)));
+    // Past the deadline the late acknowledgement latches expiry:
+    // presented and permitted no longer save the holds.
+    assert!(non_independent_tick_expired(Some(7), Some(7), true, true, Some(t0), true, t0 + Duration::from_millis(2100)));
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    assert_eq!(held.pressed_buttons(), &[MouseButton::Left]);
+    // The first release attempt fails for both devices; the holds
+    // stay tracked so the next tick retries them.
+    desktop.reject_key_up(true);
+    desktop.reject_button_up(true);
+    assert_eq!(held.release_all(&desktop), 0);
+    assert!(held.release_pending());
+    assert_eq!(held.pressed_keys(), &[KeyCode::KeyW]);
+    assert_eq!(held.pressed_buttons(), &[MouseButton::Left]);
+    desktop.reject_key_up(false);
+    desktop.reject_button_up(false);
+    assert_eq!(held.release_all(&desktop), 2);
+    assert!(!held.release_pending());
+    assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
 }
 
 /// The production rejected-release branch, key case: the first
@@ -2808,7 +2871,10 @@ async fn handle_control_session<S>(
         }
 
         /// Releases everything this session holds down, on every device.
-        fn release_input(&mut self) -> usize {
+        /// Takes `&self`: it only touches the shared held tracker and
+        /// the gamepad claim, so it can run while the video stream
+        /// borrowed from the slot is still being consulted.
+        fn release_input(&self) -> usize {
             if let Some(claim) = self.gamepad {
                 self.runtime.gamepad.lock().unwrap().update(claim, None);
             }
@@ -4152,6 +4218,17 @@ async fn handle_control_session<S>(
                                     ev.video_epoch.is_none()
                                 };
                                 if !accepted {
+                                    if let Some(video) = slot_guard.active_video.as_ref() {
+                                        if video.grace_lapsed() {
+                                            // A presentation arrived after the
+                                            // grace deadline: release the expired
+                                            // holds before any new input is
+                                            // admitted, and keep the latch if
+                                            // a release still fails.
+                                            slot_guard.release_input();
+                                            clear_grace_when_held_released(video, &slot_guard.held);
+                                        }
+                                    }
                                     if !independent {
                                         // A release of an already-held
                                         // key or button must not be
@@ -5243,14 +5320,15 @@ async fn handle_control_session<S>(
                         // ordinary expiry and held input is cleaned up.
                         // An unconfirmed restart keeps held input only
                         // for a bounded grace period, never indefinitely.
-                        let (has_presented, permits, restart_started) =
+                        let (current_desktop, has_presented, permits, restart_started, grace_lapsed) =
                             video.tick_state(Some(health.epoch), independent);
                         expired = non_independent_tick_expired(
                             slot_guard.held_desktop,
-                            video.current_desktop(),
+                            current_desktop,
                             has_presented,
                             permits,
                             restart_started,
+                            grace_lapsed,
                             Instant::now(),
                         );
                     }
@@ -5258,8 +5336,11 @@ async fn handle_control_session<S>(
                     if independent && supports_hevc_recovery {
                         if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}
                     }
+                    if expired {
+                        slot_guard.release_input();
+                        clear_grace_when_held_released(video, &slot_guard.held);
+                    }
                 }
-                if expired { slot_guard.release_input(); }
             }
         }
     }

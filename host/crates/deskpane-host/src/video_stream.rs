@@ -411,6 +411,10 @@ struct Gate {
     /// across further unacknowledged restarts and cleared only by
     /// a valid presentation acknowledgement.
     restart_started: Option<Instant>,
+    /// Set when a valid acknowledgement arrives after the grace
+    /// deadline has passed. The pending release must not be
+    /// erased by that late confirmation.
+    grace_lapsed: bool,
     presented_index: Option<usize>,
     preview_presented: bool,
     preview_generation: u64,
@@ -485,6 +489,7 @@ impl Gate {
             sent: Default::default(),
             presented: None,
             restart_started: None,
+            grace_lapsed: false,
             presented_index: None,
             preview_presented: false,
             preview_generation: 0,
@@ -1283,6 +1288,13 @@ impl Gate {
     }
 
     fn accepts_input(&self, epoch: Option<u32>, independent: bool) -> bool {
+        // A presentation acknowledged after the grace deadline must not
+        // reopen input until the session has released the holds that
+        // deadline expired. The latch is set and cleared only under
+        // this lock, so a fresh `presented` alone never re-admits input.
+        if self.grace_lapsed {
+            return false;
+        }
         if independent {
             self.confirmed && epoch.is_some() && epoch == self.input_epoch
         } else {
@@ -1323,7 +1335,20 @@ impl Gate {
         self.due.retain(|&(seq, _)| after(seq, ack.seq));
         self.rate.presented(ack.seq);
         self.presented = Some((ack.seq, Instant::now()));
-        self.restart_started = None;
+        if self.grace_lapsed {
+            // Already latched by an earlier late acknowledgement. Keep
+            // the latch (and the original deadline) until the session
+            // releases the expired holds; a second acknowledgement must
+            // not erase the obligation.
+        } else if let Some(since) = self.restart_started {
+            if since.elapsed() >= Duration::from_secs(2) {
+                // The deadline passed before this acknowledgement;
+                // latch it so the pending release survives.
+                self.grace_lapsed = true;
+            } else {
+                self.restart_started = None;
+            }
+        }
         self.preview_presented = true;
         self.key_arrived(ack.seq);
     }
@@ -3099,12 +3124,29 @@ impl ActiveVideoStream {
     }
 
     /// One consistent snapshot for the session's periodic held-input
-    /// decision: (presented since last invalidation, input permitted
-    /// for this epoch, restart anchor). A late acknowledgement
-    /// arriving after this snapshot cannot change the decision.
-    pub(crate) fn tick_state(&self, epoch: Option<u32>, independent: bool) -> (bool, bool, Option<Instant>) {
+    /// decision: (current desktop, presented since last invalidation,
+    /// input permitted for this epoch, restart anchor, grace lapsed).
+    /// A late acknowledgement arriving after this snapshot cannot
+    /// change the decision.
+    pub(crate) fn tick_state(&self, epoch: Option<u32>, independent: bool) -> (Option<u64>, bool, bool, Option<Instant>, bool) {
         let g = lock_gate(&self.gate, "tick_state");
-        (g.presented.is_some(), g.accepts_input(epoch, independent), g.restart_started)
+        (g.desktop_id, g.presented.is_some(), g.accepts_input(epoch, independent), g.restart_started, g.grace_lapsed)
+    }
+
+    /// Whether a grace deadline has lapsed and the pending release of
+    /// expired holds has not yet been cleared.
+    pub(crate) fn grace_lapsed(&self) -> bool {
+        lock_gate(&self.gate, "grace_lapsed").grace_lapsed
+    }
+
+    /// Clear a latched grace expiry after the session has released
+    /// the held input, so the next restart gets a fresh deadline.
+    /// Callers must only do this once no held input remains; clearing
+    /// while a release is still pending would drop the retry.
+    pub(crate) fn clear_grace(&self) {
+        let mut g = lock_gate(&self.gate, "clear_grace");
+        g.restart_started = None;
+        g.grace_lapsed = false;
     }
 
     pub(crate) fn permit(&self, epoch: Option<u32>, independent: bool) -> Permit {
@@ -3488,19 +3530,31 @@ mod tests {
     }
 
     #[test]
-    fn delivery_expiry_invalidates_and_anchors_the_grace_period() {
+    fn delivery_expiry_anchors_a_bounded_grace_decided_from_gate_state() {
+        use crate::session::non_independent_tick_expired;
         let mut g = Gate::new(60);
         g.recovery = None;
+        g.desktop_id = Some(7);
         g.presented = Some((1, Instant::now()));
         g.sent.push_back(0x8001);
         let epoch = g.epoch;
+        let t0 = Instant::now();
+        // Async delivery expiry, no restart notice, heartbeat alive.
+        // The invalidation anchors the grace, but the decision below
+        // is derived from the gate itself, never supplied by hand.
         g.delivery(DeliveryEvent::Expired {
             epoch, seq: 0x8001, bytes: 144_708, is_idr: true, elapsed_ms: 650,
         });
-        // Presentation is retired and the bounded grace period is
-        // anchored at the invalidation, with no restart notice.
-        assert!(g.presented.is_none());
-        assert!(g.restart_started.is_some());
+        assert!(g.restart_started.is_some(), "anchored at invalidation");
+        assert!(!g.grace_lapsed);
+        let expired = |now: Instant| {
+            non_independent_tick_expired(
+                Some(7), g.desktop_id, g.presented.is_some(),
+                g.permits(Some(epoch)), g.restart_started, g.grace_lapsed, now,
+            )
+        };
+        assert!(!expired(t0 + Duration::from_millis(1000)));
+        assert!(expired(t0 + Duration::from_millis(2100)));
     }
 
     #[test]
@@ -3513,23 +3567,47 @@ mod tests {
         g.sent.push_back(0x8001);
         let epoch = g.epoch;
         let t0 = Instant::now();
-        // Async delivery expiry, no restart notice, heartbeat alive.
         g.delivery(DeliveryEvent::Expired {
             epoch, seq: 0x8001, bytes: 144_708, is_idr: true, elapsed_ms: 650,
         });
         let anchor = g.restart_started.expect("anchored at invalidation");
-        // Within the bounded grace the held input is kept.
-        assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, Some(anchor), t0 + Duration::from_millis(1000)));
-        // Past the deadline the session releases it.
-        assert!(non_independent_tick_expired(Some(7), Some(7), false, false, Some(anchor), t0 + Duration::from_millis(2100)));
-        // A late valid acknowledgement after expiry cannot bring
-        // the pending release back: the anchor is gone and the
-        // decision stays expired on the next tick.
+        assert!(!non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.permits(Some(epoch)), Some(anchor), g.grace_lapsed, t0 + Duration::from_millis(1000)));
+        assert!(non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.permits(Some(epoch)), Some(anchor), g.grace_lapsed, t0 + Duration::from_millis(2100)));
+        // A valid acknowledgement arriving after the deadline latches
+        // the lapse under the gate lock: presentation is fresh and
+        // the raw lease would permit input, but the latch still
+        // expires the holds and blocks new input.
+        let late_anchor = Instant::now().checked_sub(Duration::from_millis(2100)).unwrap_or_else(Instant::now);
+        g.restart_started = Some(late_anchor);
         g.epoch = epoch + 1;
         g.sent.push_back(2);
         g.ack(VideoPresented { epoch: g.epoch, seq: 2 });
-        assert_eq!(g.restart_started, None);
-        assert!(non_independent_tick_expired(Some(7), Some(7), true, false, None, t0 + Duration::from_millis(2200)));
+        assert!(g.grace_lapsed);
+        assert!(g.presented.is_some());
+        assert!(g.permits(Some(g.epoch)));
+        assert!(!g.accepts_input(Some(g.epoch), false));
+        assert!(non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.accepts_input(Some(g.epoch), false), g.restart_started, g.grace_lapsed, t0 + Duration::from_millis(2200)));
+        // A second late acknowledgement and a concurrent restart keep
+        // the first deadline and the latch.
+        g.sent.push_back(3);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 3 });
+        assert!(g.grace_lapsed);
+        g.invalidate();
+        assert!(g.grace_lapsed);
+        assert_eq!(g.restart_started, Some(late_anchor));
+        assert!(!g.accepts_input(Some(g.epoch), false));
+        assert!(non_independent_tick_expired(Some(7), g.desktop_id, g.presented.is_some(), g.accepts_input(Some(g.epoch), false), g.restart_started, g.grace_lapsed, t0 + Duration::from_millis(2300)));
+        // Before the deadline, by contrast, a valid acknowledgement
+        // clears the anchor and admits input again.
+        let mut fresh = Gate::new(60);
+        fresh.desktop_id = Some(7);
+        fresh.restart_started = Some(Instant::now());
+        fresh.sent.push_back(9);
+        let fresh_epoch = fresh.epoch;
+        fresh.ack(VideoPresented { epoch: fresh_epoch, seq: 9 });
+        assert_eq!(fresh.restart_started, None);
+        assert!(!fresh.grace_lapsed);
+        assert!(fresh.accepts_input(Some(fresh_epoch), false));
     }
 
     #[test]
