@@ -1551,6 +1551,7 @@ fn should_log_window_unavailable(reason: &str, now: std::time::Instant) -> bool 
 
 fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> VideoStreamStatus {
     VideoStreamStatus {
+        media_restart: false,
         window_epoch: None,
         stream_id,
         state,
@@ -1690,6 +1691,7 @@ impl VideoSink {
                 let chroma = g.chroma;
                 let chroma_reason = g.effective_chroma_reason();
                 g.format = Some(VideoStreamStatus {
+                    media_restart: false,
                     window_epoch: None,
                     stream_id,
                     state: VideoStreamState::Running,
@@ -2013,7 +2015,8 @@ impl VideoSink {
                 // desktop and its token so held input survives the gap.
                 g.invalidate();
                 g.format = None;
-                let mut update = status(stream_id, VideoStreamState::Restarting, Some(reason));
+                let mut update = status(stream_id, VideoStreamState::Starting, Some(reason));
+                update.media_restart = true;
                 update.encoder_diagnostics = g.last_diagnostics.clone();
                 let wg = g.window_generation;
                 drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));

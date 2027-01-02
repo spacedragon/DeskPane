@@ -911,8 +911,7 @@ pub async fn handle_remote_app_session<S>(
                     | VideoStreamState::Error
                     | VideoStreamState::Unsupported
                     | VideoStreamState::Stopped
-                    | VideoStreamState::Starting
-                    | VideoStreamState::Restarting => {
+                    | VideoStreamState::Starting => {
                         min_video_gen = win_gen;
                         video_input_allowed = false;
                         resources.release_all();
@@ -1321,6 +1320,7 @@ pub async fn handle_remote_app_session<S>(
                                     resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
@@ -1361,6 +1361,7 @@ pub async fn handle_remote_app_session<S>(
                                             tracing::warn!(stream_id, %err, "single-window video start failed");
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                                    media_restart: false,
                                                     window_epoch: None,
                                                     stream_id,
                                                     state: VideoStreamState::Error,
@@ -1384,6 +1385,7 @@ pub async fn handle_remote_app_session<S>(
                                     resources.release_all();
                                     outbound.push(WireMessage::v1(
                                         MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id,
                                             state: VideoStreamState::Unsupported,
@@ -1410,6 +1412,7 @@ pub async fn handle_remote_app_session<S>(
                                 *captured_composite_rect.lock().unwrap() = None;
                                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                     VideoStreamStatus {
+                                        media_restart: false,
                                         window_epoch: None,
                                         stream_id,
                                         state: VideoStreamState::Stopped,

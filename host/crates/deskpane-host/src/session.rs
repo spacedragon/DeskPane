@@ -3965,6 +3965,7 @@ async fn handle_control_session<S>(
                                 if matches!(req.target, CaptureTarget::Window { .. }) {
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
@@ -4000,6 +4001,7 @@ async fn handle_control_session<S>(
                                     }
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Starting,
@@ -4058,6 +4060,7 @@ async fn handle_control_session<S>(
                                             );
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                                    media_restart: false,
                                                     window_epoch: None,
                                                     stream_id: req.stream_id,
                                                     state: VideoStreamState::Error,
@@ -4084,6 +4087,7 @@ async fn handle_control_session<S>(
                                     };
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
+                                            media_restart: false,
                                             window_epoch: None,
                                             stream_id: req.stream_id,
                                             state: VideoStreamState::Unsupported,
@@ -4123,6 +4127,7 @@ async fn handle_control_session<S>(
                                 }
                                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                     VideoStreamStatus {
+                                        media_restart: false,
                                         window_epoch: None,
                                         stream_id: stop.stream_id,
                                         state: VideoStreamState::Stopped,
@@ -4196,6 +4201,8 @@ async fn handle_control_session<S>(
                                     (iroh_conn.as_ref(), audio_provider.as_deref())
                                 {
                                     if let Some(prev) = slot_guard.active_audio.take() {
+                                        slot_guard.last_audio_instance = prev.generation;
+                                        slot_guard.last_audio_stopped = true;
                                         prev.stop();
                                     }
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
@@ -4333,7 +4340,11 @@ async fn handle_control_session<S>(
                     );
                 }
                 let health = video.health(independent);
-                if (independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running) {
+                // A media-only restart keeps the same desktop and token;
+                // do not release held input for it.
+                if !status.media_restart
+                    && ((independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running))
+                {
                     slot_guard.release_input();
                 }
                 if visibility {
@@ -4350,7 +4361,7 @@ async fn handle_control_session<S>(
                 let current = slot_guard.active_audio.as_ref()
                     .is_some_and(|a| a.stream_id == status.stream_id && a.generation == status.generation);
                 let replayed = status.generation != 0 && status.generation == slot_guard.last_audio_instance;
-                if current && status.state == AudioStreamState::Error {
+                if current && matches!(status.state, AudioStreamState::Error | AudioStreamState::Stopped) {
                     if let Some(active) = slot_guard.active_audio.take() {
                         active.stop();
                     }
@@ -4358,7 +4369,7 @@ async fn handle_control_session<S>(
                         video.set_pcm(false);
                     }
                     slot_guard.last_audio_instance = status.generation;
-                    slot_guard.last_audio_stopped = false;
+                    slot_guard.last_audio_stopped = true;
                 }
                 // With no active stream, only the most recent start's
                 // own terminal error may still be reported (for example
@@ -4369,6 +4380,9 @@ async fn handle_control_session<S>(
                         && !slot_guard.last_audio_stopped
                         && status.generation == slot_guard.last_audio_instance)
                     || (status.state == AudioStreamState::Stopped && replayed);
+                if forward && !current && status.state == AudioStreamState::Error {
+                    slot_guard.last_audio_stopped = true;
+                }
                 if forward {
                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(status)));
                 }

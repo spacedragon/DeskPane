@@ -959,10 +959,6 @@ pub enum VideoStreamState {
     Running,
     Stopped,
     SecureDesktopProtected,
-    /// The same desktop is being recaptured (a media-only restart).
-    /// The input desktop and its token are unchanged, unlike a
-    /// protected desktop.
-    Restarting,
     Unsupported,
     Error,
 }
@@ -1029,6 +1025,11 @@ pub struct VideoStreamStatus {
     pub chroma_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_diagnostics: Option<VideoEncoderDiagnostics>,
+    /// In-process flag: this Starting status is a media-only restart
+    /// of the same desktop, so input stays bound. Never sent on the
+    /// wire, keeping the state encoding compatible with old peers.
+    #[serde(skip)]
+    pub media_restart: bool,
 }
 
 /// Default audio streaming parameters (M2 low-latency LAN profile: 48 kHz Stereo 5 ms Opus).

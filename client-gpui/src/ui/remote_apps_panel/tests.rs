@@ -859,6 +859,7 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
     let tag = (1u64 << 63) | (u64::from(epoch) << 16) | 1;
     session.bridge().push_network_video_au(stream, codec, &bytes, 1_000, tag, true).unwrap();
     let status = VideoStreamStatus {
+        media_restart: false,
         stream_id: session.summary().stream_id,
         state: VideoStreamState::Running,
         window_epoch: Some(epoch),
@@ -912,7 +913,7 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
         assert_eq!(view.update(cx, |v, _| v.input_frame()), None);
     }
     shared_runtime().block_on(write_message(&mut peer, &WireMessage::v1(
-        MessageBody::VideoStreamStatus(VideoStreamStatus { window_epoch: Some(next), ..status }),
+        MessageBody::VideoStreamStatus(VideoStreamStatus { window_epoch: Some(next), media_restart: false, ..status }),
     ))).unwrap();
     wait_for(&|| session.current_epoch() == Some(next));
     assert!(session.video_running(), "the early recovery IDR must survive control lag");

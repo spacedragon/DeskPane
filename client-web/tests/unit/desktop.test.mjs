@@ -295,7 +295,7 @@ test('a media restart keeps the picture and input desktop', (t) => {
   assert.equal(s.input.epoch, 81);
   // Restart: new epoch, same input token, then the status itself.
   s.say('video_health', health(2, 81));
-  s.say('video_stream_status', { stream_id: 0, state: 'restarting', reason: 'simulated video restart' });
+  s.say('video_stream_status', { stream_id: 0, state: 'starting', reason: 'simulated video restart' });
   assert.ok(s.desktop.picturing);
   assert.equal(s.input.epoch, 81);
   assert.deepEqual(stops, [undefined], 'no picture clear on a media-only restart');
