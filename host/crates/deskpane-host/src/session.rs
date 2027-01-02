@@ -4340,10 +4340,12 @@ async fn handle_control_session<S>(
                     );
                 }
                 let health = video.health(independent);
-                // A media-only restart keeps the same desktop and token;
-                // do not release held input for it.
-                if !status.media_restart
-                    && ((independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running))
+                // A media-only restart keeps the same desktop and token
+                // only while health still confirms one. A lost token or a
+                // desktop mismatch releases held input immediately, even
+                // during a restart.
+                if health.input_epoch.is_none()
+                    || (!status.media_restart && !independent && status.state != VideoStreamState::Running)
                 {
                     slot_guard.release_input();
                 }
@@ -4360,7 +4362,6 @@ async fn handle_control_session<S>(
                 // replay of the last handled instance is filtered too.
                 let current = slot_guard.active_audio.as_ref()
                     .is_some_and(|a| a.stream_id == status.stream_id && a.generation == status.generation);
-                let replayed = status.generation != 0 && status.generation == slot_guard.last_audio_instance;
                 if current && matches!(status.state, AudioStreamState::Error | AudioStreamState::Stopped) {
                     if let Some(active) = slot_guard.active_audio.take() {
                         active.stop();
@@ -4378,8 +4379,7 @@ async fn handle_control_session<S>(
                 let forward = current
                     || (slot_guard.active_audio.is_none() && status.state == AudioStreamState::Error
                         && !slot_guard.last_audio_stopped
-                        && status.generation == slot_guard.last_audio_instance)
-                    || (status.state == AudioStreamState::Stopped && replayed);
+                        && status.generation == slot_guard.last_audio_instance);
                 if forward && !current && status.state == AudioStreamState::Error {
                     slot_guard.last_audio_stopped = true;
                 }
