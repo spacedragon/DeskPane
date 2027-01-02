@@ -36,7 +36,8 @@ struct SlotQueue {
 
 struct WindowGeometrySlot {
     busy: AtomicBool,
-    owner_epoch: AtomicU64,
+    move_epoch: AtomicU64,
+    resize_epoch: AtomicU64,
     queue: Mutex<SlotQueue>,
 }
 
@@ -44,14 +45,21 @@ impl WindowGeometrySlot {
     fn new() -> Self {
         Self {
             busy: AtomicBool::new(false),
-            owner_epoch: AtomicU64::new(0),
+            move_epoch: AtomicU64::new(0),
+            resize_epoch: AtomicU64::new(0),
             queue: Mutex::new(SlotQueue::default()),
         }
     }
 
-    fn take_next(&self) -> Option<(u64, GeometryJob)> {
+    fn take_next(&self) -> Option<(bool, u64, GeometryJob)> {
         let mut q = self.queue.lock().unwrap();
-        q.pending_move.take().or_else(|| q.pending_resize.take())
+        if let Some((epoch, job)) = q.pending_move.take() {
+            Some((true, epoch, job))
+        } else {
+            q.pending_resize
+                .take()
+                .map(|(epoch, job)| (false, epoch, job))
+        }
     }
 }
 
@@ -61,9 +69,9 @@ impl WindowGeometrySlot {
 /// - **Bounded & coalesced:** at most one worker thread per window and at most
 ///   one waiting move + one waiting resize per window (newer requests overwrite
 ///   older unstarted ones instead of accumulating unboundedly).
-/// - **Epoch-cancellable:** `cancel_window` bumps `owner_epoch` and clears any
-///   queued work so a previous controller's stale operations never run after
-///   control handoff.
+/// - **Independently epoch-cancellable:** `cancel_move`, `cancel_resize`, and
+///   `cancel_window` bump the relevant epoch and clear queued work so stale
+///   operations from a previous controller or exhausted retry budget never run.
 #[derive(Default)]
 pub struct PerWindowGeometryRunner {
     slots: Mutex<HashMap<String, Arc<WindowGeometrySlot>>>,
@@ -83,15 +91,27 @@ impl PerWindowGeometryRunner {
             .clone()
     }
 
-    /// Current controller epoch for `window_id`.
-    pub fn current_epoch(&self, window_id: &str) -> u64 {
-        self.slot_for(window_id).owner_epoch.load(Ordering::Acquire)
+    /// Invalidates any queued or in-flight move for `window_id`.
+    pub fn cancel_move(&self, window_id: &str) {
+        if let Some(slot) = self.slots.lock().unwrap().get(window_id).cloned() {
+            slot.move_epoch.fetch_add(1, Ordering::AcqRel);
+            slot.queue.lock().unwrap().pending_move = None;
+        }
     }
 
-    /// Invalidates any queued work for `window_id` and bumps its owner epoch.
+    /// Invalidates any queued or in-flight resize/correction for `window_id`.
+    pub fn cancel_resize(&self, window_id: &str) {
+        if let Some(slot) = self.slots.lock().unwrap().get(window_id).cloned() {
+            slot.resize_epoch.fetch_add(1, Ordering::AcqRel);
+            slot.queue.lock().unwrap().pending_resize = None;
+        }
+    }
+
+    /// Invalidates any queued or in-flight work for `window_id` and bumps both epochs.
     pub fn cancel_window(&self, window_id: &str) {
         if let Some(slot) = self.slots.lock().unwrap().get(window_id).cloned() {
-            slot.owner_epoch.fetch_add(1, Ordering::AcqRel);
+            slot.move_epoch.fetch_add(1, Ordering::AcqRel);
+            slot.resize_epoch.fetch_add(1, Ordering::AcqRel);
             let mut q = slot.queue.lock().unwrap();
             q.pending_move = None;
             q.pending_resize = None;
@@ -101,7 +121,8 @@ impl PerWindowGeometryRunner {
     /// Removes the slot record for a closed window (after cancelling queued work).
     pub fn remove_window(&self, window_id: &str) {
         if let Some(slot) = self.slots.lock().unwrap().remove(window_id) {
-            slot.owner_epoch.fetch_add(1, Ordering::AcqRel);
+            slot.move_epoch.fetch_add(1, Ordering::AcqRel);
+            slot.resize_epoch.fetch_add(1, Ordering::AcqRel);
             let mut q = slot.queue.lock().unwrap();
             q.pending_move = None;
             q.pending_resize = None;
@@ -139,7 +160,11 @@ impl PerWindowGeometryRunner {
         job: impl FnOnce(u64, &AtomicU64) + Send + 'static,
     ) -> bool {
         let slot = self.slot_for(window_id);
-        let epoch = slot.owner_epoch.load(Ordering::Acquire);
+        let epoch = if is_move {
+            slot.move_epoch.load(Ordering::Acquire)
+        } else {
+            slot.resize_epoch.load(Ordering::Acquire)
+        };
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let wrapped: GeometryJob = Box::new(move |job_epoch, cur_epoch| {
             if cur_epoch.load(Ordering::Acquire) == job_epoch {
@@ -165,9 +190,14 @@ impl PerWindowGeometryRunner {
             let worker_slot = slot.clone();
             let name = format!("deskpane-geom-{}", &window_id[..window_id.len().min(12)]);
             let spawned = std::thread::Builder::new().name(name).spawn(move || loop {
-                while let Some((job_epoch, task)) = worker_slot.take_next() {
-                    if worker_slot.owner_epoch.load(Ordering::Acquire) == job_epoch {
-                        task(job_epoch, &worker_slot.owner_epoch);
+                while let Some((is_mv, job_epoch, task)) = worker_slot.take_next() {
+                    let cur_epoch = if is_mv {
+                        &worker_slot.move_epoch
+                    } else {
+                        &worker_slot.resize_epoch
+                    };
+                    if cur_epoch.load(Ordering::Acquire) == job_epoch {
+                        task(job_epoch, cur_epoch);
                     }
                 }
                 // Release `busy` and re-check once so an enqueue racing with exit cannot strand.

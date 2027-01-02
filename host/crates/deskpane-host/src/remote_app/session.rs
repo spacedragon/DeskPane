@@ -548,7 +548,6 @@ pub async fn handle_remote_app_session<S>(
 
     let session_id = format!("rapp_{}", Uuid::new_v4());
     let shared_held = Arc::new(Mutex::new(InputStateTracker::default()));
-    let submitted_geometry = Arc::new(AtomicBool::new(false));
     let partial_command = Arc::new(AtomicBool::new(false));
     let read_started_gen = Arc::new(AtomicU64::new(0));
     let app_revoke_hook: super::ControlRevokeHook = {
@@ -556,13 +555,11 @@ pub async fn handle_remote_app_session<S>(
         let desktop = runtime.desktop.clone();
         let backend = runtime.remote_app_backend.clone();
         let wid = window_id.clone();
-        let geom_owner = submitted_geometry.clone();
+        let sid_owner = session_id.clone();
         Arc::new(move || {
-            // Only cancel pending geometry if THIS session actually owned/submitted it,
-            // so closing a read-only viewer never disturbs the active controller's work.
-            if geom_owner.swap(false, Ordering::AcqRel) {
-                backend.cancel_pending_geometry(&wid);
-            }
+            // Cancel only pending geometry owned by THIS session so closing an older
+            // stream from the same client never cancels a newer stream's work.
+            backend.cancel_pending_geometry_for(&wid, &sid_owner);
             InputStateTracker::release_for_handoff(&held, desktop.as_ref())
         })
     };
@@ -1222,7 +1219,7 @@ pub async fn handle_remote_app_session<S>(
                                     if let ControlDispatch::Executed(Ok(updated)) = runtime.remote_apps.with_app_control(
                                         &hello.client_id, frame_gen,
                                         || {
-                                            submitted_geometry.store(true, Ordering::Release);
+                                            runtime.remote_app_backend.set_geometry_submitter(&window_id, &session_id);
                                             runtime.remote_app_backend.resize_window(&window_id, resize.width, resize.height)
                                         },
                                     ) {
@@ -1255,7 +1252,7 @@ pub async fn handle_remote_app_session<S>(
                                     if let ControlDispatch::Executed(Ok(updated)) = runtime.remote_apps.with_app_control(
                                         &hello.client_id, frame_gen,
                                         || {
-                                            submitted_geometry.store(true, Ordering::Release);
+                                            runtime.remote_app_backend.set_geometry_submitter(&window_id, &session_id);
                                             runtime.remote_app_backend.move_window(&window_id, mv.x, mv.y)
                                         },
                                     ) {

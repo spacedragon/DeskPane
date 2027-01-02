@@ -95,9 +95,16 @@ pub trait RemoteAppBackend: Send + Sync {
     fn apply_pending_size_correction(&self, _window_id: &str) -> Option<RemoteWindowInfo> {
         None
     }
+    /// Records which session is submitting the next move/resize on `window_id`
+    /// so closing one stream never cancels another stream's pending work.
+    fn set_geometry_submitter(&self, _window_id: &str, _submitter: &str) {}
     /// Invalidates any pending background geometry work for `window_id`
     /// (e.g. when control changes hands).
     fn cancel_pending_geometry(&self, _window_id: &str) {}
+    /// Invalidates only pending geometry work submitted by `submitter`.
+    fn cancel_pending_geometry_for(&self, window_id: &str, _submitter: &str) {
+        self.cancel_pending_geometry(window_id);
+    }
     fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<RemoteWindowInfo, String>;
     /// Requests graceful close (`WM_CLOSE` on Windows) so unsaved-work prompts remain intact.
     fn request_quit_window(&self, window_id: &str) -> Result<bool, String>;

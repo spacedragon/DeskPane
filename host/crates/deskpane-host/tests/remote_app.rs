@@ -6512,6 +6512,8 @@ async fn geometry_cancellation_tracks_real_registry_handoff_desktop_disconnect_a
         inner: MockRemoteAppBackend,
         cancel_calls: AtomicUsize,
         cancelled_windows: Mutex<Vec<String>>,
+        pending_submitter: Mutex<Option<String>>,
+        active_owner: Mutex<Option<String>>,
     }
 
     impl RemoteAppBackend for CancelCountingBackend {
@@ -6539,15 +6541,24 @@ async fn geometry_cancellation_tracks_real_registry_handoff_desktop_disconnect_a
         fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
             self.inner.focus_window(window_id, restore)
         }
+        fn set_geometry_submitter(&self, _window_id: &str, submitter: &str) {
+            *self.pending_submitter.lock().unwrap() = Some(submitter.to_string());
+        }
         fn resize_window(&self, window_id: &str, width: u32, height: u32) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            *self.active_owner.lock().unwrap() = self.pending_submitter.lock().unwrap().take();
             self.inner.resize_window(window_id, width, height)
         }
         fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            *self.active_owner.lock().unwrap() = self.pending_submitter.lock().unwrap().take();
             self.inner.move_window(window_id, x, y)
         }
-        fn cancel_pending_geometry(&self, window_id: &str) {
-            self.cancel_calls.fetch_add(1, Ordering::AcqRel);
-            self.cancelled_windows.lock().unwrap().push(window_id.to_string());
+        fn cancel_pending_geometry_for(&self, window_id: &str, submitter: &str) {
+            let mut owner = self.active_owner.lock().unwrap();
+            if owner.as_deref() == Some(submitter) {
+                *owner = None;
+                self.cancel_calls.fetch_add(1, Ordering::AcqRel);
+                self.cancelled_windows.lock().unwrap().push(window_id.to_string());
+            }
         }
         fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
             self.inner.request_quit_window(window_id)
@@ -6578,6 +6589,8 @@ async fn geometry_cancellation_tracks_real_registry_handoff_desktop_disconnect_a
         inner: MockRemoteAppBackend::with_sample_apps(),
         cancel_calls: AtomicUsize::new(0),
         cancelled_windows: Mutex::new(Vec::new()),
+        pending_submitter: Mutex::new(None),
+        active_owner: Mutex::new(None),
     });
     let mut rt = HostRuntime::new(store, state, desktop, None);
     rt.remote_app_backend = counting.clone();
@@ -6642,4 +6655,234 @@ async fn geometry_cancellation_tracks_real_registry_handoff_desktop_disconnect_a
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(counting.cancel_calls.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn same_client_closing_older_stream_preserves_newer_stream_geometry_work() {
+    use deskpane_host::remote_app::LaunchError;
+
+    struct SubmitterTrackingBackend {
+        inner: MockRemoteAppBackend,
+        pending_submitter: Mutex<Option<String>>,
+        move_owner: Mutex<Option<String>>,
+        resize_owner: Mutex<Option<String>>,
+    }
+
+    impl RemoteAppBackend for SubmitterTrackingBackend {
+        fn supported(&self) -> bool {
+            self.inner.supported()
+        }
+        fn process_audio_supported(&self) -> bool {
+            self.inner.process_audio_supported()
+        }
+        fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String> {
+            self.inner.list_catalog()
+        }
+        fn list_windows(&self) -> Result<Vec<deskpane_protocol::RemoteWindowInfo>, String> {
+            self.inner.list_windows()
+        }
+        fn launch_app(&self, app_id: &str) -> Result<deskpane_protocol::RemoteWindowInfo, LaunchError> {
+            self.inner.launch_app(app_id)
+        }
+        fn inspect_window(&self, window_id: &str) -> Option<deskpane_host::remote_app::WindowInspection> {
+            self.inner.inspect_window(window_id)
+        }
+        fn hit_test(&self, window_id: &str, x: i32, y: i32) -> deskpane_host::remote_app::HitTestOutcome {
+            self.inner.hit_test(window_id, x, y)
+        }
+        fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
+            self.inner.focus_window(window_id, restore)
+        }
+        fn set_geometry_submitter(&self, _window_id: &str, submitter: &str) {
+            *self.pending_submitter.lock().unwrap() = Some(submitter.to_string());
+        }
+        fn resize_window(&self, window_id: &str, width: u32, height: u32) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            *self.resize_owner.lock().unwrap() = self.pending_submitter.lock().unwrap().take();
+            self.inner.resize_window(window_id, width, height)
+        }
+        fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            *self.move_owner.lock().unwrap() = self.pending_submitter.lock().unwrap().take();
+            self.inner.move_window(window_id, x, y)
+        }
+        fn cancel_pending_geometry_for(&self, _window_id: &str, submitter: &str) {
+            let mut mv = self.move_owner.lock().unwrap();
+            if mv.as_deref() == Some(submitter) {
+                *mv = None;
+            }
+            let mut rs = self.resize_owner.lock().unwrap();
+            if rs.as_deref() == Some(submitter) {
+                *rs = None;
+            }
+        }
+        fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
+            self.inner.request_quit_window(window_id)
+        }
+    }
+
+    let wid = "win:00001000:4100:1";
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path().to_path_buf()).unwrap();
+    let mut state = HostState::default();
+    state.paired_clients.push(PairedClient {
+        kind: deskpane_protocol::code::Kind::App,
+        client_id: "mac-a".into(),
+        client_name: "Mac A".into(),
+        auth_token: "tok-a".into(),
+        clipboard_enabled: true,
+        terminal_enabled: true,
+        file_transfer_enabled: true,
+        gamepad_enabled: true,
+        gamepad_revision: 0,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let tracking = Arc::new(SubmitterTrackingBackend {
+        inner: MockRemoteAppBackend::with_sample_apps(),
+        pending_submitter: Mutex::new(None),
+        move_owner: Mutex::new(None),
+        resize_owner: Mutex::new(None),
+    });
+    let mut rt = HostRuntime::new(store, state, desktop, None);
+    rt.remote_app_backend = tracking.clone();
+    let rt = Arc::new(rt);
+
+    // Stream 1 writes first.
+    let mut s1 = spawn_session(rt.clone());
+    write_message(&mut s1, &app_hello("mac-a", "tok-a", SessionRequest::RemoteApp {
+        target: RemoteAppTarget::Attach { window_id: wid.into() },
+        stream_id: Some(1),
+    })).await.unwrap();
+    let MessageBody::Welcome(w1) = recv(&mut s1).await else {
+        panic!("expected Welcome for stream 1");
+    };
+    let sid1 = w1.remote_app.unwrap().stream_id;
+    write_message(&mut s1, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+        stream_id: sid1, width: 820, height: 560,
+    }))).await.unwrap();
+    let _ = recv(&mut s1).await;
+
+    // Stream 2 (same client) takes over writing both move and resize.
+    let mut s2 = spawn_session(rt.clone());
+    write_message(&mut s2, &app_hello("mac-a", "tok-a", SessionRequest::RemoteApp {
+        target: RemoteAppTarget::Attach { window_id: wid.into() },
+        stream_id: Some(2),
+    })).await.unwrap();
+    let MessageBody::Welcome(w2) = recv(&mut s2).await else {
+        panic!("expected Welcome for stream 2");
+    };
+    let sid2 = w2.remote_app.unwrap().stream_id;
+    write_message(&mut s2, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+        stream_id: sid2, width: 920, height: 640,
+    }))).await.unwrap();
+    let _ = recv(&mut s2).await;
+    write_message(&mut s2, &WireMessage::v1(MessageBody::RemoteAppMove(RemoteAppMove {
+        stream_id: sid2, x: 240, y: 180,
+    }))).await.unwrap();
+    let _ = recv(&mut s2).await;
+    let owner2_resize = tracking.resize_owner.lock().unwrap().clone().unwrap();
+    let owner2_move = tracking.move_owner.lock().unwrap().clone().unwrap();
+
+    // Closing older stream 1 must NOT cancel stream 2's active move or resize.
+    drop(s1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(tracking.resize_owner.lock().unwrap().as_deref(), Some(owner2_resize.as_str()));
+    assert_eq!(tracking.move_owner.lock().unwrap().as_deref(), Some(owner2_move.as_str()));
+
+    // Closing stream 2 clears both cleanly.
+    drop(s2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (tracking.resize_owner.lock().unwrap().is_some()
+        || tracking.move_owner.lock().unwrap().is_some())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(tracking.resize_owner.lock().unwrap().is_none());
+    assert!(tracking.move_owner.lock().unwrap().is_none());
+}
+
+#[test]
+fn deferred_resize_preserves_original_size_across_display_limits_and_retry_exhaustion_cancels_job() {
+    use deskpane_host::remote_app::geometry::{
+        compute_compensated_resize_rect, BoundsRect, PendingSizeCorrection,
+        PerWindowGeometryRunner, ResizeContext,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Original un-clamped request (1600x900) preserved after a small display (1280x720)
+    // moves to a large display (3840x2160), and re-clamped going large -> small.
+    let small_wa = BoundsRect { left: 0, top: 0, right: 1280, bottom: 720 };
+    let large_wa = BoundsRect { left: 1280, top: 0, right: 5120, bottom: 2160 };
+    let corr = PendingSizeCorrection {
+        request_seq: 1,
+        desired_vis: (1600, 900),
+        issued_outer: (1280, 720),
+        issued_insets: (8, 0, 16, 8),
+        deferred_apply: true,
+        retries_left: 2,
+    };
+    let on_large = compute_compensated_resize_rect(ResizeContext {
+        raw: BoundsRect { left: 1400, top: 100, right: 2696, bottom: 828 },
+        vis: BoundsRect { left: 1408, top: 100, right: 2688, bottom: 820 },
+        work_area: Some(large_wa),
+        req_width: corr.desired_vis.0,
+        req_height: corr.desired_vis.1,
+        source_dpi_scale: 1.0,
+        dest_dpi_scale: 1.0,
+        pending_raw_origin: None,
+    });
+    assert_eq!((on_large.target_vis_w, on_large.target_vis_h), (1600, 900));
+
+    let back_on_small = compute_compensated_resize_rect(ResizeContext {
+        raw: BoundsRect { left: 0, top: 0, right: 1616, bottom: 908 },
+        vis: BoundsRect { left: 8, top: 0, right: 1608, bottom: 900 },
+        work_area: Some(small_wa),
+        req_width: corr.desired_vis.0,
+        req_height: corr.desired_vis.1,
+        source_dpi_scale: 1.0,
+        dest_dpi_scale: 1.0,
+        pending_raw_origin: None,
+    });
+    assert_eq!((back_on_small.target_vis_w, back_on_small.target_vis_h), (1280, 720));
+
+    // Unchanged borders still retry while `deferred_apply` is true (e.g. failed initial write).
+    assert!(corr.needs_correction(1, 0, (8, 0, 16, 8), (1280, 720)));
+    assert!(!corr.can_retire(0, (1280, 720), (1600, 900)));
+
+    // Holding the worker through resize retry exhaustion cancels the queued runnable job
+    // so releasing the worker runs NO stale write, while independent moves are preserved.
+    let runner = PerWindowGeometryRunner::new();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let stale_resize_ran = Arc::new(AtomicBool::new(false));
+    let stale_flag = stale_resize_ran.clone();
+    let valid_move_ran = Arc::new(AtomicBool::new(false));
+    let move_flag = valid_move_ran.clone();
+
+    assert!(!runner.submit_resize("win:exhaust", Duration::from_millis(30), move |_, _| {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    }));
+    assert!(entered_rx.recv_timeout(Duration::from_millis(500)).is_ok());
+    assert!(!runner.submit_resize("win:exhaust", Duration::from_millis(10), move |_, _| {
+        stale_flag.store(true, Ordering::Release);
+    }));
+    assert!(!runner.submit_move("win:exhaust", Duration::from_millis(10), move |_, _| {
+        move_flag.store(true, Ordering::Release);
+    }));
+    // Exhausting resize retries cancels ONLY the queued resize, not the queued move.
+    runner.cancel_resize("win:exhaust");
+    release_tx.send(()).unwrap();
+    let mut drained = false;
+    for _ in 0..50 {
+        if runner.submit_resize("win:exhaust", Duration::from_millis(40), |_, _| {}) {
+            drained = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(drained);
+    assert!(!stale_resize_ran.load(Ordering::Acquire));
+    assert!(valid_move_ran.load(Ordering::Acquire));
 }
