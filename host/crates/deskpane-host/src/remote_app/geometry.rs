@@ -1,9 +1,12 @@
 //! Pure, cross-platform window geometry reconciliation helpers shared by the
 //! native Windows backend and integration tests:
-//! - FIFO pending-move queue tracked in a single **raw outer window** coordinate system
+//! - Completion-evidenced FIFO pending-move queue keyed by monotonic `seq`
+//!   (no heuristic origin guessing, so finished `A -> B -> A` round trips never
+//!   outlive a later local move to `C`)
 //! - Mixed-DPI DWM shadow-border inset scaling (both directions)
-//! - Bounded post-settle size correction validated against the **scaled** insets used
-//!   to issue the resize and guarded by a per-window monotonic request sequence.
+//! - Bounded post-settle size correction that cannot retire while the resize
+//!   write (`seq` + `issued_outer`) is still pending, validated against the
+//!   **scaled** insets actually used to issue the resize.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -16,62 +19,61 @@ pub struct BoundsRect {
     pub bottom: i32,
 }
 
-#[derive(Debug, Default)]
-struct WindowMoveQueue {
-    /// Queued asynchronous (`SWP_ASYNCWINDOWPOS`) target **raw outer** origins.
-    queue: VecDeque<(i32, i32)>,
-    last_observed_raw: Option<(i32, i32)>,
-}
-
-/// Tracks queued asynchronous moves per window strictly in **raw outer**
-/// window coordinates so DWM visible inset changes (e.g. estimated 16px vs
-/// actual 20px) never prevent a completed move from draining.
+/// Tracks queued move/reposition targets per window strictly by monotonic
+/// sequence number and completion evidence (`complete_up_to`).
+///
+/// Because entries are only removed once the serialized geometry worker confirms
+/// the native `SetWindowPos` returned, neither an unstarted `A -> B -> A` round
+/// trip nor a completed round trip followed by a local drag to `C` can ever be
+/// misclassified.
 #[derive(Default)]
 pub struct PendingMoveTracker {
-    entries: HashMap<String, WindowMoveQueue>,
+    entries: HashMap<String, VecDeque<(u64, (i32, i32))>>,
 }
 
 impl PendingMoveTracker {
-    /// Returns the latest queued raw outer origin for `window_id`, if any.
+    /// Returns the latest uncompleted raw outer target origin for `window_id`, if any.
     pub fn target_for(&self, window_id: &str) -> Option<(i32, i32)> {
-        self.entries.get(window_id)?.queue.back().copied()
+        self.entries
+            .get(window_id)?
+            .back()
+            .map(|&(_, origin)| origin)
     }
 
-    /// Returns `true` when no move is still pending to a different raw outer
-    /// origin than `observed_raw`. Handles completed round trips (`A -> B -> A`
-    /// finishing between two observations) without blocking size correction.
-    pub fn is_destination_settled(&self, window_id: &str, observed_raw: (i32, i32)) -> bool {
-        self.target_for(window_id)
-            .is_none_or(|target| target == observed_raw)
+    /// Returns `true` only when every recorded move for `window_id` has completed.
+    pub fn is_destination_settled(&self, window_id: &str) -> bool {
+        self.entries
+            .get(window_id)
+            .is_none_or(VecDeque::is_empty)
     }
 
-    pub fn record(
-        &mut self,
-        window_id: &str,
-        target_raw_origin: (i32, i32),
-        observed_raw_at_issue: (i32, i32),
-    ) {
-        let state = self.entries.entry(window_id.to_string()).or_default();
-        if state.last_observed_raw.is_none() {
-            state.last_observed_raw = Some(observed_raw_at_issue);
-        }
-        state.queue.push_back(target_raw_origin);
+    pub fn record(&mut self, window_id: &str, seq: u64, target_raw_origin: (i32, i32)) {
+        self.entries
+            .entry(window_id.to_string())
+            .or_default()
+            .push_back((seq, target_raw_origin));
     }
 
-    pub fn observe(&mut self, window_id: &str, observed_raw: (i32, i32)) {
-        let remove_entry = if let Some(state) = self.entries.get_mut(window_id) {
-            if state.queue.front() == Some(&observed_raw) {
-                state.queue.pop_front();
-                state.last_observed_raw = Some(observed_raw);
-            } else if state.last_observed_raw != Some(observed_raw) {
-                // Only skip ahead when the observed raw origin actually changed, so an
-                // immediate observation of A during A -> B -> A cannot drain [B, A].
-                if let Some(idx) = state.queue.iter().position(|&t| t == observed_raw) {
-                    state.queue.drain(0..=idx);
-                }
-                state.last_observed_raw = Some(observed_raw);
+    /// Removes every queued move whose sequence is `<= completed_seq`.
+    pub fn complete_up_to(&mut self, window_id: &str, completed_seq: u64) {
+        let remove_entry = if let Some(queue) = self.entries.get_mut(window_id) {
+            while queue.front().is_some_and(|&(seq, _)| seq <= completed_seq) {
+                queue.pop_front();
             }
-            state.queue.is_empty()
+            queue.is_empty()
+        } else {
+            false
+        };
+        if remove_entry {
+            self.entries.remove(window_id);
+        }
+    }
+
+    /// Removes a single queued move (e.g. if `SetWindowPos` failed without applying).
+    pub fn remove_seq(&mut self, window_id: &str, target_seq: u64) {
+        let remove_entry = if let Some(queue) = self.entries.get_mut(window_id) {
+            queue.retain(|&(seq, _)| seq != target_seq);
+            queue.is_empty()
         } else {
             false
         };
@@ -85,25 +87,44 @@ impl PendingMoveTracker {
     }
 }
 
-/// Tracks the latest requested visible size and the **scaled** frame insets
-/// actually used to issue the resize so a settled mixed-DPI transition can
-/// remeasure and correct unchanged, partially scaled, or over-scaled borders.
+/// Tracks the latest requested visible size, the outer dimensions actually
+/// written, and the **scaled** frame insets used to issue the resize so a
+/// settled mixed-DPI transition can never retire early and always catches
+/// unchanged, partially scaled, or over-scaled borders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingSizeCorrection {
     pub request_seq: u64,
     pub desired_vis: (u32, u32),
+    pub issued_outer: (i32, i32),
     pub issued_insets: (i32, i32, i32, i32),
     pub retries_left: u8,
 }
 
 impl PendingSizeCorrection {
+    /// Returns `true` only once the latest resize write has completed, the
+    /// observed outer dimensions match what was issued, and the visible size
+    /// matches the request within 1px.
+    pub fn can_retire(
+        &self,
+        completed_seq: u64,
+        observed_outer: (i32, i32),
+        observed_vis: (u32, u32),
+    ) -> bool {
+        completed_seq >= self.request_seq
+            && observed_outer.0.abs_diff(self.issued_outer.0) < 2
+            && observed_outer.1.abs_diff(self.issued_outer.1) < 2
+            && self.is_satisfied(observed_vis)
+    }
+
     pub fn needs_correction(
         &self,
         current_seq: u64,
+        completed_seq: u64,
         observed_insets: (i32, i32, i32, i32),
         observed_vis: (u32, u32),
     ) -> bool {
         self.request_seq == current_seq
+            && completed_seq >= self.request_seq
             && self.retries_left > 0
             && observed_insets != self.issued_insets
             && (observed_vis.0.abs_diff(self.desired_vis.0) >= 2
@@ -151,9 +172,8 @@ pub struct ResizePlan {
 /// work area, and pulls the origin back inside that work area when growing would
 /// push an edge off-screen.
 ///
-/// Never skips an equal-size request so queued asynchronous (`SWP_ASYNCWINDOWPOS`)
-/// resizes (e.g. A -> B -> A, immediate observation, or delays) always converge
-/// to the last requested size in FIFO order.
+/// Never skips an equal-size request so queued serialized resizes (e.g.
+/// `A -> B -> A`) always converge to the last requested size in FIFO order.
 /// When `pending_raw_origin` is `Some`, anchors clamping to that raw destination
 /// translated by the scaled destination insets so cross-monitor moves are never
 /// overwritten and stay in one coordinate system.

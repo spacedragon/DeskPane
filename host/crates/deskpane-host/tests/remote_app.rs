@@ -6203,35 +6203,36 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
 
     let wid = "win:00001000:4100:1";
 
-    // 1. Outer vs visible inset mismatch: estimated left inset 16px (raw 4944 -> vis 4960),
-    // actual left inset 20px (raw 4944 -> vis 4964). Because PendingMoveTracker operates in
-    // raw outer coordinates, observing raw 4944 completes the move and unblocks correction.
+    // 1. Round trip A -> B -> A: while uncompleted, queue keeps target A and blocks settlement.
+    // Once completion evidence arrives (complete_up_to(2)), queue is completely empty so a
+    // subsequent local drag to C (2400, 180) and resize near the old work-area edge uses C
+    // instead of pulling the window back to A.
     let mut tracker = PendingMoveTracker::default();
-    tracker.record(wid, (4944, 100), (100, 100));
-    tracker.observe(wid, (4944, 100));
-    assert_eq!(tracker.target_for(wid), None);
-    assert!(tracker.is_destination_settled(wid, (4944, 100)));
+    tracker.record(wid, 1, (2200, 100));
+    tracker.record(wid, 2, (100, 100));
+    assert_eq!(tracker.target_for(wid), Some((100, 100)));
+    assert!(!tracker.is_destination_settled(wid));
 
-    // 2. Round trip A -> B -> A completing between two observations: queue back matches A,
-    // so is_destination_settled reports true and a subsequent resize uses actual destination A.
-    tracker.record(wid, (2200, 100), (100, 100));
-    tracker.record(wid, (100, 100), (100, 100));
-    tracker.observe(wid, (100, 100));
-    assert!(tracker.is_destination_settled(wid, (100, 100)));
-    let plan_after_round_trip = compute_compensated_resize_rect(ResizeContext {
-        raw: BoundsRect { left: 100, top: 100, right: 916, bottom: 708 },
-        vis: BoundsRect { left: 108, top: 100, right: 908, bottom: 700 },
-        work_area: Some(BoundsRect { left: 0, top: 0, right: 1920, bottom: 1040 }),
+    tracker.complete_up_to(wid, 2);
+    assert_eq!(tracker.target_for(wid), None);
+    assert!(tracker.is_destination_settled(wid));
+
+    // Local user drag moves the window to C (2400, 180) on Monitor 2 (1920..5760).
+    let plan_at_c = compute_compensated_resize_rect(ResizeContext {
+        raw: BoundsRect { left: 2400, top: 180, right: 3216, bottom: 788 },
+        vis: BoundsRect { left: 2408, top: 180, right: 3208, bottom: 780 },
+        work_area: Some(BoundsRect { left: 1920, top: 0, right: 5760, bottom: 2064 }),
         req_width: 800,
         req_height: 600,
         source_dpi_scale: 1.0,
         dest_dpi_scale: 1.0,
         pending_raw_origin: tracker.target_for(wid),
     });
-    assert_eq!(plan_after_round_trip.clamped_vis_x, 108);
-    assert_eq!(plan_after_round_trip.x, 100);
+    assert_eq!(plan_at_c.clamped_vis_x, 2408);
+    assert_eq!(plan_at_c.x, 2400);
 
-    // 3. Unchanged and partially scaled borders compared against `plan.used_insets` in both directions.
+    // 2. Move lands while resize (seq 2) is still pending and observed visible width already
+    // equals 800: correction MUST NOT retire early in either DPI direction.
     let grow_plan = compute_compensated_resize_rect(ResizeContext {
         raw: BoundsRect { left: 100, top: 100, right: 916, bottom: 708 },
         vis: BoundsRect { left: 108, top: 100, right: 908, bottom: 700 },
@@ -6244,14 +6245,18 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
     });
     assert_eq!(grow_plan.used_insets, (16, 0, 32, 16));
     let grow_corr = PendingSizeCorrection {
-        request_seq: 1,
+        request_seq: 2,
         desired_vis: (800, 600),
+        issued_outer: (grow_plan.width, grow_plan.height),
         issued_insets: grow_plan.used_insets,
         retries_left: 2,
     };
-    // Unchanged 16px border (outer 832 -> visible 816) and partially scaled 24px (visible 808) both trigger.
-    assert!(grow_corr.needs_correction(1, (8, 0, 16, 8), (816, 608)));
-    assert!(grow_corr.needs_correction(1, (12, 0, 24, 12), (808, 604)));
+    // Only move (seq 1) completed while visible size is already 800x600: cannot retire!
+    assert!(!grow_corr.can_retire(1, (816, 608), (800, 600)));
+    // Once resize (seq 2) completes with outer 832x616 and unchanged 16px border (vis 816x608),
+    // correction triggers.
+    assert!(grow_corr.needs_correction(2, 2, (8, 0, 16, 8), (816, 608)));
+    assert!(grow_corr.needs_correction(2, 2, (12, 0, 24, 12), (808, 604)));
 
     let shrink_plan = compute_compensated_resize_rect(ResizeContext {
         raw: BoundsRect { left: 2000, top: 100, right: 2832, bottom: 716 },
@@ -6265,14 +6270,18 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
     });
     assert_eq!(shrink_plan.used_insets, (8, 0, 16, 8));
     let shrink_corr = PendingSizeCorrection {
-        request_seq: 2,
+        request_seq: 4,
         desired_vis: (800, 600),
+        issued_outer: (shrink_plan.width, shrink_plan.height),
         issued_insets: shrink_plan.used_insets,
         retries_left: 2,
     };
-    // Unchanged 32px border (outer 816 -> visible 784) and partially scaled 24px (visible 792) both trigger.
-    assert!(shrink_corr.needs_correction(2, (16, 0, 32, 16), (784, 592)));
-    assert!(shrink_corr.needs_correction(2, (12, 0, 24, 12), (792, 596)));
+    // Only move (seq 3) completed while visible size is already 800x600: cannot retire!
+    assert!(!shrink_corr.can_retire(3, (832, 616), (800, 600)));
+    // Once resize (seq 4) completes with outer 816x608 and unchanged 32px border (vis 784x592),
+    // correction triggers.
+    assert!(shrink_corr.needs_correction(4, 4, (16, 0, 32, 16), (784, 592)));
+    assert!(shrink_corr.needs_correction(4, 4, (12, 0, 24, 12), (792, 596)));
 
     // 4. Control handoff between inspect_window and apply_pending_size_correction blocks stale writes.
     struct HandoffGuardedBackend {

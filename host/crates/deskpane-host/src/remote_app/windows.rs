@@ -199,12 +199,102 @@ struct CatalogTarget {
     exe_name_lower: String,
 }
 
+type GeometryJob = Box<dyn FnOnce() + Send>;
+
+/// Single-thread FIFO worker that serializes synchronous `SetWindowPos` calls
+/// off `handoff_mu` so callers get real Win32 completion evidence without
+/// stalling control handoffs if a window hangs after responsiveness probing.
+struct BoundedGeometryRunner {
+    tx: Mutex<Option<std::sync::mpsc::Sender<GeometryJob>>>,
+}
+
+impl BoundedGeometryRunner {
+    fn new() -> Self {
+        Self {
+            tx: Mutex::new(None),
+        }
+    }
+
+    fn ensure_sender(&self) -> std::sync::mpsc::Sender<GeometryJob> {
+        let mut guard = self.tx.lock().unwrap();
+        if let Some(tx) = guard.as_ref() {
+            return tx.clone();
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<GeometryJob>();
+        std::thread::Builder::new()
+            .name("deskpane-geometry-worker".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .expect("spawn geometry worker");
+        *guard = Some(tx.clone());
+        tx
+    }
+
+    fn run(&self, timeout: Duration, job: impl FnOnce() + Send + 'static) {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let sender = self.ensure_sender();
+        if sender
+            .send(Box::new(move || {
+                job();
+                let _ = done_tx.send(());
+            }))
+            .is_ok()
+        {
+            let _ = done_rx.recv_timeout(timeout);
+        }
+    }
+}
+
+#[derive(Default)]
+struct GeometryState {
+    pending_moves: PendingMoveTracker,
+    pending_size_corrections: HashMap<String, PendingSizeCorrection>,
+    request_seqs: HashMap<String, u64>,
+    completed_seqs: HashMap<String, u64>,
+}
+
+impl GeometryState {
+    fn bump_request_seq(&mut self, window_id: &str) -> u64 {
+        let seq = self.request_seqs.entry(window_id.to_string()).or_insert(0);
+        *seq += 1;
+        *seq
+    }
+
+    fn current_request_seq(&self, window_id: &str) -> u64 {
+        self.request_seqs.get(window_id).copied().unwrap_or(0)
+    }
+
+    fn completed_seq(&self, window_id: &str) -> u64 {
+        self.completed_seqs.get(window_id).copied().unwrap_or(0)
+    }
+
+    fn mark_completed(&mut self, window_id: &str, seq: u64) {
+        let cur = self
+            .completed_seqs
+            .entry(window_id.to_string())
+            .or_insert(0);
+        if seq > *cur {
+            *cur = seq;
+        }
+        self.pending_moves.complete_up_to(window_id, *cur);
+    }
+
+    fn clear_window(&mut self, window_id: &str) {
+        self.pending_moves.remove(window_id);
+        self.pending_size_corrections.remove(window_id);
+        self.request_seqs.remove(window_id);
+        self.completed_seqs.remove(window_id);
+    }
+}
+
 pub struct WindowsRemoteAppBackend {
     service_mode: bool,
     catalog_cache: Mutex<HashMap<String, CatalogTarget>>,
-    pending_moves: Mutex<PendingMoveTracker>,
-    pending_size_corrections: Mutex<HashMap<String, PendingSizeCorrection>>,
-    geometry_request_seqs: Mutex<HashMap<String, u64>>,
+    geometry: Arc<Mutex<GeometryState>>,
+    geometry_runner: BoundedGeometryRunner,
     focus_runner: BoundedFocusRunner,
 }
 
@@ -213,36 +303,14 @@ impl WindowsRemoteAppBackend {
         Self {
             service_mode,
             catalog_cache: Mutex::new(HashMap::new()),
-            pending_moves: Mutex::new(PendingMoveTracker::default()),
-            pending_size_corrections: Mutex::new(HashMap::new()),
-            geometry_request_seqs: Mutex::new(HashMap::new()),
+            geometry: Arc::new(Mutex::new(GeometryState::default())),
+            geometry_runner: BoundedGeometryRunner::new(),
             focus_runner: BoundedFocusRunner::new(),
         }
     }
 
-    fn bump_geometry_seq(&self, window_id: &str) -> u64 {
-        let mut seqs = self.geometry_request_seqs.lock().unwrap();
-        let seq = seqs.entry(window_id.to_string()).or_insert(0);
-        *seq += 1;
-        *seq
-    }
-
-    fn current_geometry_seq(&self, window_id: &str) -> u64 {
-        self.geometry_request_seqs
-            .lock()
-            .unwrap()
-            .get(window_id)
-            .copied()
-            .unwrap_or(0)
-    }
-
     fn clear_window_pending(&self, window_id: &str) {
-        self.pending_moves.lock().unwrap().remove(window_id);
-        self.pending_size_corrections
-            .lock()
-            .unwrap()
-            .remove(window_id);
-        self.geometry_request_seqs.lock().unwrap().remove(window_id);
+        self.geometry.lock().unwrap().clear_window(window_id);
     }
 
     fn refresh_catalog(&self) -> Vec<CatalogTarget> {
@@ -458,21 +526,6 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             )
         };
         let foreground_in_tree = foreground_belongs_to_tree(node, fg_hwnd, &nodes, self_pid);
-        // Track move settlement strictly in raw outer window coordinates so DWM
-        // visible inset changes never leave a completed move stuck pending.
-        let mut raw_rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        if unsafe { GetWindowRect(raw_hwnd, &mut raw_rect) } != 0 {
-            self.pending_moves
-                .lock()
-                .unwrap()
-                .observe(window_id, (raw_rect.left, raw_rect.top));
-        }
-
         Some(WindowInspection {
             info,
             audio_isolation,
@@ -683,55 +736,99 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             let Some((raw_rect, vis_rect)) = read_window_rects(raw_hwnd) else {
                 return Err("GetWindowRect failed".into());
             };
-            let pending_raw_origin = self.pending_moves.lock().unwrap().target_for(window_id);
-            let (source_dpi_scale, dest_dpi_scale, work_area) =
-                query_resize_monitor_info(raw_hwnd, pending_raw_origin);
-
-            let plan = compute_compensated_resize_rect(ResizeContext {
-                raw: rect_to_bounds(raw_rect),
-                vis: rect_to_bounds(vis_rect),
-                work_area: work_area.map(rect_to_bounds),
-                req_width: width,
-                req_height: height,
-                source_dpi_scale,
-                dest_dpi_scale,
-                pending_raw_origin,
-            });
-            // Always enqueue SWP_ASYNCWINDOWPOS in FIFO order (never skip an equal-size request)
-            // so rapid A -> B -> A or delayed queues always converge to the final requested size.
-            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-            if !plan.move_origin {
-                flags |= SWP_NOMOVE;
+            if !is_window_responsive(raw_hwnd, 100) {
+                return self
+                    .inspect_window(window_id)
+                    .map(|i| i.info)
+                    .ok_or_else(|| "deskpane:app_window_closed".into());
             }
-            let ok = SetWindowPos(
-                raw_hwnd,
-                null_mut(),
-                plan.x,
-                plan.y,
-                plan.width,
-                plan.height,
-                flags,
-            );
-            if ok == 0 {
-                return Err("SetWindowPos(resize) failed".into());
-            }
-            let request_seq = self.bump_geometry_seq(window_id);
-            if plan.move_origin {
-                self.pending_moves.lock().unwrap().record(
-                    window_id,
-                    (plan.x, plan.y),
-                    (raw_rect.left, raw_rect.top),
+            let seq = {
+                let mut g = self.geometry.lock().unwrap();
+                let seq = g.bump_request_seq(window_id);
+                let pending_raw_origin = g.pending_moves.target_for(window_id);
+                let (source_dpi_scale, dest_dpi_scale, work_area) =
+                    query_resize_monitor_info(raw_hwnd, pending_raw_origin);
+                let plan = compute_compensated_resize_rect(ResizeContext {
+                    raw: rect_to_bounds(raw_rect),
+                    vis: rect_to_bounds(vis_rect),
+                    work_area: work_area.map(rect_to_bounds),
+                    req_width: width,
+                    req_height: height,
+                    source_dpi_scale,
+                    dest_dpi_scale,
+                    pending_raw_origin,
+                });
+                if plan.move_origin {
+                    g.pending_moves.record(window_id, seq, (plan.x, plan.y));
+                }
+                g.pending_size_corrections.insert(
+                    window_id.to_string(),
+                    PendingSizeCorrection {
+                        request_seq: seq,
+                        desired_vis: (plan.target_vis_w, plan.target_vis_h),
+                        issued_outer: (plan.width, plan.height),
+                        issued_insets: plan.used_insets,
+                        retries_left: 2,
+                    },
                 );
-            }
-            self.pending_size_corrections.lock().unwrap().insert(
-                window_id.to_string(),
-                PendingSizeCorrection {
-                    request_seq,
-                    desired_vis: (plan.target_vis_w, plan.target_vis_h),
-                    issued_insets: plan.used_insets,
-                    retries_left: 2,
-                },
-            );
+                seq
+            };
+            let geom = self.geometry.clone();
+            let wid = window_id.to_string();
+            let hwnd_val = hwnd as usize;
+            // Execute synchronous SetWindowPos on the serialized FIFO worker so prior
+            // moves finish first and completion is tracked deterministically off handoff_mu.
+            self.geometry_runner.run(FOCUS_ACTIVATION_TIMEOUT, move || {
+                let target = hwnd_val as HWND;
+                if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err()
+                    || IsZoomed(target) != 0
+                {
+                    geom.lock().unwrap().mark_completed(&wid, seq);
+                    return;
+                }
+                if let Some((fresh_raw, fresh_vis)) = read_window_rects(target) {
+                    let (src_dpi, dst_dpi, fresh_wa) = query_resize_monitor_info(target, None);
+                    let plan = compute_compensated_resize_rect(ResizeContext {
+                        raw: rect_to_bounds(fresh_raw),
+                        vis: rect_to_bounds(fresh_vis),
+                        work_area: fresh_wa.map(rect_to_bounds),
+                        req_width: width,
+                        req_height: height,
+                        source_dpi_scale: src_dpi,
+                        dest_dpi_scale: dst_dpi,
+                        pending_raw_origin: None,
+                    });
+                    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                    if !plan.move_origin {
+                        flags |= SWP_NOMOVE;
+                    }
+                    let ok = SetWindowPos(
+                        target,
+                        null_mut(),
+                        plan.x,
+                        plan.y,
+                        plan.width,
+                        plan.height,
+                        flags,
+                    );
+                    let mut g = geom.lock().unwrap();
+                    if ok != 0 && g.current_request_seq(&wid) == seq {
+                        g.pending_size_corrections.insert(
+                            wid.clone(),
+                            PendingSizeCorrection {
+                                request_seq: seq,
+                                desired_vis: (plan.target_vis_w, plan.target_vis_h),
+                                issued_outer: (plan.width, plan.height),
+                                issued_insets: plan.used_insets,
+                                retries_left: 2,
+                            },
+                        );
+                    }
+                    g.mark_completed(&wid, seq);
+                } else {
+                    geom.lock().unwrap().mark_completed(&wid, seq);
+                }
+            });
         }
         self.inspect_window(window_id)
             .map(|i| i.info)
@@ -745,56 +842,56 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             return None;
         }
         let raw_hwnd = hwnd as usize as HWND;
-        let pending = self
-            .pending_size_corrections
-            .lock()
-            .unwrap()
-            .get(window_id)
-            .copied()?;
-        let current_seq = self.current_geometry_seq(window_id);
-        if pending.request_seq != current_seq {
-            self.pending_size_corrections
-                .lock()
-                .unwrap()
-                .remove(window_id);
-            return None;
-        }
+        let (pending, current_seq, completed_seq) = {
+            let mut g = self.geometry.lock().unwrap();
+            if !g.pending_moves.is_destination_settled(window_id) {
+                return None;
+            }
+            let Some(pending) = g.pending_size_corrections.get(window_id).copied() else {
+                return None;
+            };
+            let current_seq = g.current_request_seq(window_id);
+            if pending.request_seq != current_seq {
+                g.pending_size_corrections.remove(window_id);
+                return None;
+            }
+            let completed_seq = g.completed_seq(window_id);
+            if completed_seq < pending.request_seq {
+                // Resize write has not completed yet — never retire early.
+                return None;
+            }
+            (pending, current_seq, completed_seq)
+        };
         unsafe {
             if IsIconic(raw_hwnd) != 0 || IsZoomed(raw_hwnd) != 0 {
                 return None;
             }
             let (raw_rect, vis_rect) = read_window_rects(raw_hwnd)?;
-            let observed_raw = (raw_rect.left, raw_rect.top);
-            let settled = {
-                let mut moves = self.pending_moves.lock().unwrap();
-                moves.observe(window_id, observed_raw);
-                moves.is_destination_settled(window_id, observed_raw)
-            };
-            if !settled {
-                return None;
-            }
+            let observed_outer = (raw_rect.right - raw_rect.left, raw_rect.bottom - raw_rect.top);
             let observed_vis = (
                 (vis_rect.right - vis_rect.left).max(0) as u32,
                 (vis_rect.bottom - vis_rect.top).max(0) as u32,
             );
-            if pending.is_satisfied(observed_vis) {
-                self.pending_size_corrections
+            if pending.can_retire(completed_seq, observed_outer, observed_vis) {
+                self.geometry
                     .lock()
                     .unwrap()
+                    .pending_size_corrections
                     .remove(window_id);
                 return None;
             }
             let cur_insets = (
                 vis_rect.left - raw_rect.left,
                 vis_rect.top - raw_rect.top,
-                (raw_rect.right - raw_rect.left) - (vis_rect.right - vis_rect.left),
-                (raw_rect.bottom - raw_rect.top) - (vis_rect.bottom - vis_rect.top),
+                observed_outer.0 - (vis_rect.right - vis_rect.left),
+                observed_outer.1 - (vis_rect.bottom - vis_rect.top),
             );
-            if !pending.needs_correction(current_seq, cur_insets, observed_vis) {
+            if !pending.needs_correction(current_seq, completed_seq, cur_insets, observed_vis) {
                 if pending.retries_left == 0 {
-                    self.pending_size_corrections
+                    self.geometry
                         .lock()
                         .unwrap()
+                        .pending_size_corrections
                         .remove(window_id);
                 }
                 return None;
@@ -812,14 +909,14 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 pending_raw_origin: None,
             });
             // Revalidate sequence right before mutating so superseded requests never apply.
-            if self.current_geometry_seq(window_id) != current_seq {
+            if self.geometry.lock().unwrap().current_request_seq(window_id) != current_seq {
                 return None;
             }
-            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
             if !plan.move_origin {
                 flags |= SWP_NOMOVE;
             }
-            if SetWindowPos(
+            let ok = SetWindowPos(
                 raw_hwnd,
                 null_mut(),
                 plan.x,
@@ -827,25 +924,23 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 plan.width,
                 plan.height,
                 flags,
-            ) == 0
-            {
+            );
+            if ok == 0 {
                 return None;
             }
-            if plan.move_origin {
-                self.pending_moves
-                    .lock()
-                    .unwrap()
-                    .record(window_id, (plan.x, plan.y), observed_raw);
+            let mut g = self.geometry.lock().unwrap();
+            if g.current_request_seq(window_id) == current_seq {
+                g.pending_size_corrections.insert(
+                    window_id.to_string(),
+                    PendingSizeCorrection {
+                        request_seq: current_seq,
+                        desired_vis: (plan.target_vis_w, plan.target_vis_h),
+                        issued_outer: (plan.width, plan.height),
+                        issued_insets: plan.used_insets,
+                        retries_left: pending.retries_left.saturating_sub(1),
+                    },
+                );
             }
-            self.pending_size_corrections.lock().unwrap().insert(
-                window_id.to_string(),
-                PendingSizeCorrection {
-                    request_seq: current_seq,
-                    desired_vis: (plan.target_vis_w, plan.target_vis_h),
-                    issued_insets: plan.used_insets,
-                    retries_left: pending.retries_left.saturating_sub(1),
-                },
-            );
         }
         self.inspect_window(window_id).map(|i| i.info)
     }
@@ -854,34 +949,41 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let (hwnd, expected_pid, expected_ctime) =
             parse_window_id(window_id).ok_or_else(|| "deskpane:app_not_found".to_string())?;
         verify_live_hwnd(hwnd, expected_pid, expected_ctime)?;
-        let raw_hwnd = hwnd as usize as HWND;
-        let observed_raw = unsafe {
-            let mut raw = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            if GetWindowRect(raw_hwnd, &mut raw) != 0 {
-                (raw.left, raw.top)
-            } else {
-                (x, y)
-            }
-        };
-        unsafe {
-            let ok = SetWindowPos(
-                raw_hwnd,
-                null_mut(),
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            );
-            if ok == 0 {
-                return Err("SetWindowPos(move) failed".into());
-            }
+        if unsafe { !is_window_responsive(hwnd as usize as HWND, 100) } {
+            return self
+                .inspect_window(window_id)
+                .map(|i| i.info)
+                .ok_or_else(|| "deskpane:app_window_closed".into());
         }
-        self.bump_geometry_seq(window_id);
-        self.pending_moves
-            .lock()
-            .unwrap()
-            .record(window_id, (x, y), observed_raw);
+        let seq = {
+            let mut g = self.geometry.lock().unwrap();
+            let seq = g.bump_request_seq(window_id);
+            g.pending_moves.record(window_id, seq, (x, y));
+            seq
+        };
+        let geom = self.geometry.clone();
+        let wid = window_id.to_string();
+        let hwnd_val = hwnd as usize;
+        // Execute synchronous SetWindowPos on the serialized FIFO worker so completion
+        // of round trips like A -> B -> A is proven before any later local drag to C.
+        self.geometry_runner.run(FOCUS_ACTIVATION_TIMEOUT, move || unsafe {
+            let target = hwnd_val as HWND;
+            if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_ok() {
+                let ok = SetWindowPos(
+                    target,
+                    null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if ok == 0 {
+                    geom.lock().unwrap().pending_moves.remove_seq(&wid, seq);
+                }
+            }
+            geom.lock().unwrap().mark_completed(&wid, seq);
+        });
         self.inspect_window(window_id)
             .map(|i| i.info)
             .ok_or_else(|| "deskpane:app_window_closed".into())
@@ -1822,23 +1924,22 @@ mod tests {
 
     #[test]
     fn pending_move_is_preserved_across_cross_monitor_resize_with_different_dpi() {
-        // Window is still observed on Monitor 1 (raw 100, 100; 100% DPI), while async moves
+        // Window is still observed on Monitor 1 (raw 100, 100; 100% DPI), while moves
         // to raw B (2200, 100) and then raw C (4900, 100) on Monitor 2 (1920..5760, 200% DPI) are queued.
         let raw_old = BoundsRect { left: 100, top: 100, right: 916, bottom: 708 };
         let vis_old = BoundsRect { left: 108, top: 100, right: 908, bottom: 700 };
         let dest_wa = BoundsRect { left: 1920, top: 0, right: 5760, bottom: 2064 };
         let mut moves = PendingMoveTracker::default();
-        moves.record("win:1", (2200, 100), (100, 100));
-        moves.record("win:1", (4900, 100), (100, 100));
+        moves.record("win:1", 1, (2200, 100));
+        moves.record("win:1", 2, (4900, 100));
 
-        // Observing the stale pre-move raw origin A keeps C intact.
-        moves.observe("win:1", (100, 100));
         assert_eq!(moves.target_for("win:1"), Some((4900, 100)));
-        assert!(!moves.is_destination_settled("win:1", (100, 100)));
+        assert!(!moves.is_destination_settled("win:1"));
 
-        // Intermediate move B landing pops only B and MUST preserve C!
-        moves.observe("win:1", (2200, 100));
+        // Completing move B (seq 1) pops only B and MUST preserve C (seq 2)!
+        moves.complete_up_to("win:1", 1);
         assert_eq!(moves.target_for("win:1"), Some((4900, 100)));
+        assert!(!moves.is_destination_settled("win:1"));
 
         // Resize fits on Monitor 2 without clamping: keep SWP_NOMOVE so the queued move lands.
         let fit = compute_compensated_resize_rect(ResizeContext {
@@ -1873,25 +1974,24 @@ mod tests {
         assert_eq!(clamped.x, 4544);
         assert_eq!(clamped.width, 1232);
         assert_eq!(clamped.height, 816);
-        moves.record("win:1", (clamped.x, clamped.y), (2200, 100));
+        moves.record("win:1", 3, (clamped.x, clamped.y));
 
-        // C landing pops C and keeps the clamped raw destination; clamped landing clears the queue.
-        moves.observe("win:1", (4900, 100));
+        // Completing C (seq 2) keeps clamped (seq 3); completing seq 3 clears queue.
+        moves.complete_up_to("win:1", 2);
         assert_eq!(moves.target_for("win:1"), Some((4544, 100)));
-        moves.observe("win:1", (4544, 100));
+        moves.complete_up_to("win:1", 3);
         assert_eq!(moves.target_for("win:1"), None);
+        assert!(moves.is_destination_settled("win:1"));
 
-        // Return to A while B is pending: immediate observation of A keeps [B, A],
-        // and is_destination_settled allows size correction when round trip finishes at A.
-        moves.record("win:1", (2200, 100), (100, 100));
-        moves.record("win:1", (100, 100), (100, 100));
-        moves.observe("win:1", (100, 100));
+        // Unstarted round trip A -> B -> A stays pending; completed round trip clears completely
+        // so a subsequent local drag to C never gets pulled back to A.
+        moves.record("win:1", 4, (2200, 100));
+        moves.record("win:1", 5, (100, 100));
         assert_eq!(moves.target_for("win:1"), Some((100, 100)));
-        assert!(moves.is_destination_settled("win:1", (100, 100)));
-        moves.observe("win:1", (2200, 100));
-        assert_eq!(moves.target_for("win:1"), Some((100, 100)));
-        moves.observe("win:1", (100, 100));
+        assert!(!moves.is_destination_settled("win:1"));
+        moves.complete_up_to("win:1", 5);
         assert_eq!(moves.target_for("win:1"), None);
+        assert!(moves.is_destination_settled("win:1"));
     }
 
     #[test]
@@ -1935,28 +2035,34 @@ mod tests {
         assert_eq!(shrink.height, 608);
         assert_eq!(shrink.used_insets, (8, 0, 16, 8));
 
-        // Comparing against `used_insets` catches unchanged borders (16 stays 16 -> visible 816)
-        // and partially scaled borders (16 becomes 24 -> visible 808), and rejects stale seqs.
+        // Correction must NOT retire before resize seq completes & outer matches,
+        // even when visible size already equals 800x600.
         let corr_grow = PendingSizeCorrection {
             request_seq: 5,
             desired_vis: (800, 600),
+            issued_outer: (grow.width, grow.height),
             issued_insets: grow.used_insets,
             retries_left: 2,
         };
-        assert!(corr_grow.needs_correction(5, (8, 0, 16, 8), (816, 608)));
-        assert!(corr_grow.needs_correction(5, (12, 0, 24, 12), (808, 604)));
-        assert!(!corr_grow.needs_correction(6, (8, 0, 16, 8), (816, 608)));
-        assert!(!corr_grow.needs_correction(5, grow.used_insets, (816, 608)));
-        assert!(corr_grow.is_satisfied((800, 600)));
+        assert!(!corr_grow.can_retire(4, (816, 608), (800, 600)));
+        assert!(!corr_grow.can_retire(5, (816, 608), (800, 600)));
+        assert!(corr_grow.can_retire(5, (832, 616), (800, 600)));
+        assert!(corr_grow.needs_correction(5, 5, (8, 0, 16, 8), (816, 608)));
+        assert!(corr_grow.needs_correction(5, 5, (12, 0, 24, 12), (808, 604)));
+        assert!(!corr_grow.needs_correction(5, 4, (8, 0, 16, 8), (816, 608)));
+        assert!(!corr_grow.needs_correction(6, 6, (8, 0, 16, 8), (816, 608)));
+        assert!(!corr_grow.needs_correction(5, 5, grow.used_insets, (816, 608)));
 
         let corr_shrink = PendingSizeCorrection {
             request_seq: 7,
             desired_vis: (800, 600),
+            issued_outer: (shrink.width, shrink.height),
             issued_insets: shrink.used_insets,
             retries_left: 2,
         };
-        assert!(corr_shrink.needs_correction(7, (16, 0, 32, 16), (784, 592)));
-        assert!(corr_shrink.needs_correction(7, (12, 0, 24, 12), (792, 596)));
+        assert!(!corr_shrink.can_retire(6, (832, 616), (800, 600)));
+        assert!(corr_shrink.needs_correction(7, 7, (16, 0, 32, 16), (784, 592)));
+        assert!(corr_shrink.needs_correction(7, 7, (12, 0, 24, 12), (792, 596)));
     }
 
     #[test]
