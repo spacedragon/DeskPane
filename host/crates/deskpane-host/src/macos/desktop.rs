@@ -213,6 +213,19 @@ impl MacosDesktop {
         Ok(())
     }
 
+    /// Retry every outstanding release. A new press must not overtake a
+    /// release that never landed, or the next client would inherit a key
+    /// still held by the previous one.
+    fn retry_pending(&self, held: &mut Held) -> Result<(), String> {
+        for button in held.pending_buttons.clone().into_iter().rev() {
+            self.release_button(held, button)?;
+        }
+        for key in held.pending_keys.clone().into_iter().rev() {
+            self.release_key(held, key)?;
+        }
+        Ok(())
+    }
+
     fn release_button(&self, held: &mut Held, button: MouseButton) -> Result<(), String> {
         if !held.buttons.contains(&button) {
             return Ok(());
@@ -367,8 +380,8 @@ impl DesktopBackend for MacosDesktop {
         if !self.decide().input {
             return Err(self.notice_id().into());
         }
-        if held.pending_keys.contains(&key) {
-            self.release_key(&mut held, key)?;
+        if !held.pending_keys.is_empty() || !held.pending_buttons.is_empty() {
+            self.retry_pending(&mut held)?;
         }
         let flags = Self::flags_for(&held.keys, key, true);
         let posted = self.post_key(keys::virtual_key(key), pressed, flags);
@@ -407,6 +420,9 @@ impl DesktopBackend for MacosDesktop {
         }
         if !self.decide().input {
             return Err(self.notice_id().into());
+        }
+        if !held.pending_keys.is_empty() || !held.pending_buttons.is_empty() {
+            self.retry_pending(&mut held)?;
         }
         if held.pending_buttons.contains(&button) {
             self.release_button(&mut held, button)?;
@@ -612,6 +628,22 @@ mod tests {
         desktop.inject_mouse_move(VirtualPoint { desktop_x: -20, desktop_y: 40, win32_abs_x: 0, win32_abs_y: 0 }).unwrap();
         assert_eq!(desktop.cursor_position().unwrap(), Some((-20, 40)));
         assert_eq!(desktop.posts().last(), Some(&Posted::Mouse { kind: 3, button: 0, x: -20, y: 40 }));
+    }
+
+    #[test]
+    fn a_new_press_waits_for_a_failed_release_of_another_input() {
+        let desktop = MacosDesktop::with_probe(allowed());
+        desktop.inject_key(KeyCode::KeyA, true, false).unwrap();
+        desktop.fail_next_posts(2);
+        assert!(desktop.inject_key(KeyCode::KeyA, false, false).is_err());
+        // A different key must not press while KeyA's release is pending,
+        // even when its retry is attempted first.
+        assert!(desktop.inject_key(KeyCode::KeyB, true, false).is_err());
+        assert_eq!(desktop.posts().len(), 1);
+        desktop.sync_permissions();
+        assert_eq!(desktop.posts().len(), 2);
+        desktop.inject_key(KeyCode::KeyB, true, false).unwrap();
+        assert_eq!(desktop.posts().len(), 3);
     }
 
     #[test]

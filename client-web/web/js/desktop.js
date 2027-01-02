@@ -18,6 +18,7 @@ export class Desktop {
   #lastPing = 0;
   #heard;
   #health = null;
+  #invalidated = false;
   #shown = null;
   #acked = null;
   #ackedAt = 0;
@@ -269,14 +270,30 @@ export class Desktop {
 
   #frame(frame) {
     this.#heard = this.#now();
+    // After protection or an error only a key frame can start a new
+    // picture; deltas from the cleared desktop must not redraw it.
+    if (this.#invalidated && !frame.key) return;
     if (this.#streaming !== null) {
       frame.turn = this.#turn;
       this.#picture.accept(frame, this.#health?.epoch);
     }
   }
 
+  /** The picture is gone: clear it at once, drop the input token, and wait
+   *  for a key frame before anything can be shown or controlled again. */
+  #invalidate(reason) {
+    this.#invalidated = true;
+    this.#shown = this.#acked = null;
+    this.#ready = false;
+    this.#input.allow(null, reason);
+    this.#picture.stop({ clear: true });
+    this.#on.change();
+  }
+
   /** Called once the canvas holds the frame. */
   shown({ epoch, seq, key, turn = this.#turn }) {
+    if (this.#invalidated && !key) return;
+    if (key) this.#invalidated = false;
     const first = this.#shown === null;
     const urgent = key || this.#acked?.epoch !== epoch || this.#acked.turn !== turn;
     this.#shown = { epoch, seq, turn };
@@ -316,14 +333,23 @@ export class Desktop {
         return this.#gate();
       case 'video_stream_status':
         if (payload.stream_id !== 0) return;
-        if (this.#lan && ['unsupported', 'error'].includes(payload.state)) return this.#relay('codec');
+        if (this.#lan && ['unsupported', 'error', 'secure_desktop_protected'].includes(payload.state)) {
+          this.video = payload;
+          this.#invalidate('video_unavailable');
+          return this.#relay('codec');
+        }
         if (this.#stopsPending && payload.state === 'stopped' && payload.reason === 'stopped_by_client') {
           this.#stopsPending--;
         }
         // An answer to an earlier request can arrive after a new one.
         if (payload.state === 'stopped' && this.#streaming !== null) return;
         this.video = payload;
-        return this.#on.change();
+        if (['secure_desktop_protected', 'error'].includes(payload.state)) {
+          this.#invalidate(payload.state);
+        } else {
+          this.#on.change();
+        }
+        return;
       case 'audio_stream_status':
         if (payload.stream_id !== this.#audioStream) return;
         this.audio = payload;

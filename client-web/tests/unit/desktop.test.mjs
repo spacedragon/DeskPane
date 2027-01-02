@@ -54,6 +54,31 @@ test('control starts only after the current desktop was shown', (t) => {
   assert.equal(s.input.epoch, 1);
 });
 
+test('a protected or failed desktop clears the picture and waits for a new key frame', (t) => {
+  const stops = [];
+  const accepted = [];
+  const picture = { stop: (options) => stops.push(options), accept: (frame) => accepted.push(frame), lost() {} };
+  const s = start(t, { picture });
+  s.say('video_health', health(1));
+  s.desktop.shown({ epoch: 1, seq: 4, key: true });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, 1);
+  s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
+  assert.deepEqual(stops.at(-1), { clear: true });
+  assert.ok(!s.desktop.picturing);
+  assert.equal(s.input.epoch, null);
+  // A delta from the cleared desktop must not redraw it.
+  s.video({ epoch: 1, seq: 5, key: false });
+  assert.equal(accepted.length, 0);
+  // A new key frame recovers the picture and control.
+  s.video({ epoch: 2, seq: 0, key: true });
+  assert.equal(accepted.length, 1);
+  s.say('video_health', health(2));
+  s.desktop.shown({ epoch: 2, seq: 0, key: true });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, 2);
+});
+
 test('a Mac picture acknowledges the media epoch and input carries the separate Host token', (t) => {
   const s = start(t, { welcome: { capabilities: { video_stream: true, desktop_input: true, macos_keyboard: true } } });
   assert.ok(s.input.macosHost);

@@ -160,6 +160,11 @@ fn slack(period: Duration) -> Duration {
     period.max(Duration::from_micros(16_666))
 }
 
+/// The rate a stream starts at: the request's cap, tightened by a policy cap.
+fn initial_max_fps(requested: u32, policy: &deskpane_protocol::VideoPolicy) -> u32 {
+    policy.max_fps.map_or(requested, |cap| requested.min(u32::from(cap)))
+}
+
 fn frame_period(fps: u32) -> Duration {
     Duration::from_micros(1_000_000 / u64::from(fps.max(1)))
 }
@@ -2277,6 +2282,9 @@ impl ActiveVideoStream {
         let stream_id = req.stream_id;
         let control = recovery.then(|| Arc::new(RecoveryControl::default()));
         let initial_policy = req.policy.unwrap_or_default();
+        // The policy cap applies from the first frame, not only after a
+        // later policy change; the producer reports what it can reach.
+        let max_fps = initial_max_fps(max_fps, &initial_policy);
         let pipeline_cfg = StreamPipelineConfig {
             window_capture: None,
             recovery: control.clone(),
@@ -4125,6 +4133,15 @@ mod tests {
         let late = |ms| Instant::now() - Duration::from_millis(ms);
         assert!(!g.queue_pressure(late(30), frame_period(240), true));
         assert!(g.queue_pressure(late(35), frame_period(240), true));
+    }
+
+    #[test]
+    fn initial_rate_follows_the_policy_cap_from_the_first_frame() {
+        use deskpane_protocol::VideoPolicy;
+        assert_eq!(initial_max_fps(60, &VideoPolicy::default()), 60);
+        assert_eq!(initial_max_fps(60, &VideoPolicy { max_fps: Some(15), ..Default::default() }), 15);
+        assert_eq!(initial_max_fps(30, &VideoPolicy { max_fps: Some(60), ..Default::default() }), 30);
+        assert_eq!(initial_max_fps(60, &VideoPolicy { max_fps: Some(240), ..Default::default() }), 60);
     }
 
     #[test]
