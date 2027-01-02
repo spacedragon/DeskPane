@@ -132,15 +132,46 @@ test('a restarted Host with a low epoch recovers after a protected desktop', (t)
   assert.equal(s.input.epoch, 1);
 });
 
+test('a key before recovery health still repairs under regular heartbeats', (t) => {
+  const accepted = [];
+  const requests = [];
+  const picture = { stop() {}, accept: (frame) => accepted.push(frame), lost() {}, ask: (...args) => requests.push(args) };
+  const s = start(t, { picture });
+  s.say('video_health', health(3));
+  s.desktop.shown({ epoch: 3, seq: 0, key: true });
+  s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
+  s.video({ epoch: 3, seq: 2, key: true });
+  assert.equal(accepted.length, 0);
+  s.say('video_health', health(3, 4, 2));
+  // Heartbeats every 250 ms must not postpone the repair request.
+  for (let i = 0; i < 4; i++) {
+    s.pass(250);
+    s.say('video_health', health(3, 4, 2));
+  }
+  assert.deepEqual(requests, [[3, 'awaiting_picture']]);
+  s.video({ epoch: 3, seq: 2, key: true });
+  s.desktop.shown({ epoch: 3, seq: 2, key: true });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, 4);
+  // Recovery stops further repair requests.
+  s.pass(1000);
+  assert.deepEqual(requests, [[3, 'awaiting_picture']]);
+});
+
 test('returning to the page restarts audio the Host ended with the video', (t) => {
   const s = start(t, { sound: { format: {}, accept() {}, reset() {} } });
+  // Audio waits for the capture to report running.
+  assert.ok(!s.log().some(([type]) => type === 'start_audio_stream'));
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
   assert.ok(s.log().some(([type]) => type === 'start_audio_stream'));
   s.desktop.visible = false;
   s.log();
   s.desktop.visible = true;
   const resumed = s.log();
   assert.ok(resumed.some(([type]) => type === 'start_stream'));
-  assert.ok(resumed.some(([type]) => type === 'start_audio_stream'));
+  assert.ok(!resumed.some(([type]) => type === 'start_audio_stream'));
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  assert.ok(s.log().some(([type]) => type === 'start_audio_stream'));
   // Muted pages stay silent across the same return.
   s.desktop.listening = false;
   s.log();

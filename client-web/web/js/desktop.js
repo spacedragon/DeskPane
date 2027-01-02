@@ -22,8 +22,10 @@ export class Desktop {
   #recoveryHealth = null;
   #blockedEpoch = null;
   #awaitingRecoveryKey = false;
+  #recoveryAsked = false;
   #recoveredAt = 0;
   #audioRequested = false;
+  #audioRestartPending = false;
   #shown = null;
   #acked = null;
   #ackedAt = 0;
@@ -63,6 +65,8 @@ export class Desktop {
     this.hostControl = welcome.control_enabled;
     this.capabilities = welcome.capabilities;
     this.#input.macosHost = !!this.capabilities.macos_keyboard;
+    // A new connection binds a fresh epoch history to the shared picture.
+    this.#picture.resetHistory?.();
     /** What the Host last said about its picture and sound. */
     this.video = null;
     this.audio = null;
@@ -101,11 +105,17 @@ export class Desktop {
 
   #startMedia() {
     this.#watch();
-    if (this.#listening) this.#startSound();
+    if (this.#listening) {
+      // The replacement capture may not be ready yet; start sound once
+      // the stream reports running instead of racing its startup.
+      this.#audioRestartPending = true;
+      this.#startSound();
+    }
   }
 
   #relay(reason) {
     if (!this.#lan || this.#ended) return;
+    this.#audioRequested = false;
     this.#lan.close();
     // Clear the local key state without sending a second release over iroh.
     this.#input.allow(null, 'signal_lost');
@@ -251,6 +261,7 @@ export class Desktop {
       this.#health = null;
       this.#stopsPending++;
       this.#audioRequested = false;
+      this.video = null;
       this.#send('stop_stream', { stream_id: 0 });
       this.#streaming = null;
       this.#picture.stop();
@@ -316,6 +327,7 @@ export class Desktop {
     this.#recoveryHealth = null;
     this.#blockedEpoch = this.#health?.epoch ?? null;
     this.#awaitingRecoveryKey = false;
+    this.#recoveryAsked = false;
     this.#shown = this.#acked = null;
     this.#ready = false;
     this.#input.allow(null, reason);
@@ -368,9 +380,15 @@ export class Desktop {
         // redraw the cleared picture, and the epoch may be one the old
         // picture already used.
         if (this.#invalidated && (!this.#wanted || payload.input_epoch != null)) {
+          // Only the first recovery health starts the wait clock. The
+          // Host's regular health heartbeat must not postpone the
+          // repair request forever.
+          if (this.#recoveryHealth === null) this.#recoveredAt = this.#now();
+          else if (payload.epoch !== this.#recoveryHealth.epoch || payload.latest !== this.#recoveryHealth.latest) {
+            this.#recoveryAsked = false;
+          }
           this.#recoveryHealth = payload;
-          this.#awaitingRecoveryKey = true;
-          this.#recoveredAt = this.#now();
+          if (!this.#recoveryAsked) this.#awaitingRecoveryKey = true;
         }
         if (this.#picture.refreshPending) this.#picture.confirmRefresh(payload.epoch);
         return this.#gate();
@@ -387,6 +405,7 @@ export class Desktop {
         // An answer to an earlier request can arrive after a new one.
         if (payload.state === 'stopped' && this.#streaming !== null) return;
         this.video = payload;
+        if (payload.state === 'running') this.#startSound();
         if (['secure_desktop_protected', 'error'].includes(payload.state)) {
           this.#invalidate(payload.state);
         } else {
@@ -415,6 +434,10 @@ export class Desktop {
         this.display = payload.selected_display_id ?? this.display;
         // The same display can come back with another size or place.
         if (this.#lan) return this.#relay('display');
+        // Replacing the capture ends its audio; restart it once the new
+        // stream reports running, if sound is still wanted.
+        this.#audioRequested = false;
+        this.#audioRestartPending = true;
         if (this.target) this.#watch();
         else this.#streaming = null;
         this.#gate('display_changed');
@@ -454,6 +477,7 @@ export class Desktop {
     }
     if (this.#awaitingRecoveryKey && this.#health?.epoch != null && now - this.#recoveredAt >= 400) {
       this.#awaitingRecoveryKey = false;
+      this.#recoveryAsked = true;
       this.#picture.ask?.(this.#health.epoch, 'awaiting_picture');
     }
     if (!this.#shown) return;
@@ -471,10 +495,11 @@ export class Desktop {
   }
 
   #startSound() {
-    if (this.#audible && !this.#audioRequested && this.#visible) {
-      this.#audioRequested = true;
-      this.#send('start_audio_stream', { stream_id: --this.#audioStream });
-    }
+    if (!this.#audible || this.#audioRequested || !this.#visible) return;
+    if (this.#audioRestartPending && this.video?.state !== 'running') return;
+    this.#audioRestartPending = false;
+    this.#audioRequested = true;
+    this.#send('start_audio_stream', { stream_id: --this.#audioStream });
   }
 
   /** The Host captures and sends its sound only while someone wants to hear it. */

@@ -190,11 +190,10 @@ impl VideoStreamProducerHandle for VideoProducer {
 
     fn set_fps(&self, fps: Option<u16>) {
         // Clearing the cap restores the 60 fps default instead of leaving
-        // whatever rate was last set in place.
+        // whatever rate was last set in place. The reported rate changes
+        // only when the native update is confirmed (on_event code 7), so
+        // a failed update never publishes a rate capture cannot reach.
         let fps = geometry::capture_fps(fps.map(u32::from).unwrap_or(60));
-        if let Some(ctx) = *self.ctx.lock().unwrap() {
-            unsafe { &*(ctx as *const Live) }.fps.store(fps, Ordering::Release);
-        }
         let guard = self.handle.lock().unwrap();
         if let Some(handle) = *guard {
             unsafe { ffi::dp_capture_set_fps(handle as *mut c_void, fps) };
@@ -336,10 +335,23 @@ impl Session {
     fn fail_audio(&mut self, message: &str) {
         let Some(hook) = self.audio.take() else { return };
         self.set_live_audio(false, hook.generation);
-        let _ = hook.tx.try_send(AudioPipelineEvent::Error {
+        let event = AudioPipelineEvent::Error {
             stream_id: hook.stream_id,
             message: message.into(),
-        });
+        };
+        // A terminal error must not be dropped under backpressure: if the
+        // queue is full, deliver it from a thread once room appears.
+        // The hook is already removed, so a delayed delivery cannot
+        // affect a replacement registration.
+        match hook.tx.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(event)) => {
+                let tx = hook.tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.blocking_send(event);
+                });
+            }
+        }
     }
 
     // Native configuration is enqueued, never joined, under this lock.
@@ -520,6 +532,16 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, code: c_int, text: *const c_char
         match code {
             5 => return session.note_audio_ready(generation),
             6 => return session.note_audio_failed(generation),
+            7 => {
+                if !text.is_null() {
+                    let text = unsafe { std::ffi::CStr::from_ptr(text) }
+                        .to_str().ok()
+                        .and_then(|text| text.parse::<u32>().ok());
+                    if let Some(fps) = text.filter(|fps| *fps > 0) {
+                        live.fps.store(fps, Ordering::Release);
+                    }
+                }
+            }
             2 | 3 => {
                 session.capture = None;
                 session.fail_audio("audio-output-failed");
@@ -754,8 +776,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_full_audio_queue_still_delivers_the_terminal_error() {
+        let session = Shared::default();
+        session.lock().unwrap().capture = Some((0, 0));
+        let (tx, mut rx) = mpsc::channel(4);
+        let encoder = OpusAudioEncoder::new(OpusEncoderConfig::default()).unwrap();
+        let producer = open_audio(&session, AudioCaptureConfig::default(), tx, encoder).unwrap();
+        let generation = session.lock().unwrap().audio.as_ref().unwrap().generation;
+        session.lock().unwrap().note_audio_ready(generation);
+        let pcm = vec![0.2_f32; 480];
+        for _ in 0..3 { deliver_audio(&mut session.lock().unwrap(), 2, 1, &pcm); }
+        // Queue now holds Started + 3 frames. The failure must not be dropped.
+        session.lock().unwrap().note_audio_failed(generation);
+        assert!(session.lock().unwrap().audio.is_none());
+        drop(producer);
+        for _ in 0..4 { assert!(rx.try_recv().is_ok()); }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match rx.try_recv() {
+                Ok(AudioPipelineEvent::Error { .. }) => break,
+                _ if std::time::Instant::now() < deadline => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                _ => panic!("terminal error was dropped under backpressure"),
+            }
+        }
+        // Reopening the same stream ID is unaffected by the delayed error.
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let encoder2 = OpusAudioEncoder::new(OpusEncoderConfig::default()).unwrap();
+        let _producer2 = open_audio(&session, AudioCaptureConfig::default(), tx2, encoder2).unwrap();
+        let gen2 = session.lock().unwrap().audio.as_ref().unwrap().generation;
+        session.lock().unwrap().note_audio_ready(gen2);
+        assert!(matches!(rx2.try_recv(), Ok(AudioPipelineEvent::Started { .. })));
+    }
+
     #[test]
-    fn video_producer_set_fps_updates_the_reported_rate() {
+    fn video_producer_set_fps_reports_only_after_native_confirmation() {
         let probe = crate::video_stream::ControlProbe::new();
         let mut live = Live {
             session: Shared::default(), sink: probe.sink(), stream_id: 1,
@@ -763,16 +818,26 @@ mod tests {
             announced: AtomicBool::new(false), lost: AtomicBool::new(false),
         };
         let ctx: *mut c_void = std::ptr::from_mut(&mut live).cast();
+        live.session.lock().unwrap().capture = Some((0, ctx as usize));
         let producer = VideoProducer {
             session: Shared::default(),
             handle: Mutex::new(None),
             ctx: Mutex::new(Some(ctx as usize)),
         };
         producer.set_fps(Some(15));
+        // A request alone publishes nothing; only native confirmation does.
+        assert_eq!(live.fps.load(Ordering::Acquire), 60);
+        let confirm = |text: &str| unsafe {
+            on_event(ctx, 7, std::ffi::CString::new(text).unwrap().as_ptr(), 0);
+        };
+        confirm("15");
         assert_eq!(live.fps.load(Ordering::Acquire), 15);
         producer.set_fps(Some(480));
+        assert_eq!(live.fps.load(Ordering::Acquire), 15, "clamped request still unconfirmed");
+        confirm("60");
         assert_eq!(live.fps.load(Ordering::Acquire), 60);
-        producer.set_fps(None);
+        // A failed update never confirms, so the reported rate stays put.
+        producer.set_fps(Some(30));
         assert_eq!(live.fps.load(Ordering::Acquire), 60);
         std::mem::forget(producer);
     }

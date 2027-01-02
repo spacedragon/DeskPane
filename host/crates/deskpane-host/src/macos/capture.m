@@ -30,6 +30,7 @@ static const int kDpPermission = 3;
 static const int kDpPictureLost = 4;
 static const int kDpAudioReady = 5;
 static const int kDpAudioFailed = 6;
+static const int kDpFpsConfirmed = 7;
 
 typedef struct {
     int requested;
@@ -1054,7 +1055,11 @@ void dp_capture_set_fps(void *handle, uint32_t fps) {
             return;
         }
         [capture->stream updateConfiguration:[capture streamConfiguration] completionHandler:^(NSError *error) {
-            (void)error;
+            if (error == nil) {
+                char text[16];
+                snprintf(text, sizeof(text), "%u", fps);
+                [capture emit:kDpFpsConfirmed message:text generation:0];
+            }
         }];
         if (capture->encoder != NULL) {
             int32_t rate = (int32_t)fps;

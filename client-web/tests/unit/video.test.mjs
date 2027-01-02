@@ -40,6 +40,40 @@ test('a recovery key bypasses the old decode queue even with identical codec par
   assert.deepEqual(shown, [2]);
 });
 
+test('binding a new connection forgets the old epoch history', (t) => {
+  const decoders = mockDecoders(t);
+  const shown = [];
+  const picture = new Picture({ getContext: () => ({ drawImage() {}, clearRect() {} }) }, {
+    shown: (frame) => shown.push(frame.epoch), needKey() {},
+  });
+  const send = (epoch, seq) => picture.accept({
+    epoch, seq, key: seq === 0, codec: 2, data: new Uint8Array([0, 0, 1, 7, 100, 0, 33]),
+  });
+  send(100, 0);
+  decoders[0].finish();
+  assert.deepEqual(shown, [100]);
+  picture.resetHistory();
+  send(1, 0);
+  decoders[1].finish();
+  assert.deepEqual(shown, [100, 1]);
+});
+
+test('a same-connection epoch wrap from the maximum to one is a new cycle', (t) => {
+  const decoders = mockDecoders(t);
+  const shown = [];
+  const picture = new Picture({ getContext: () => ({ drawImage() {}, clearRect() {} }) }, {
+    shown: (frame) => shown.push(frame.epoch), needKey() {},
+  });
+  const send = (epoch, seq) => picture.accept({
+    epoch, seq, key: seq === 0, codec: 2, data: new Uint8Array([0, 0, 1, 7, 100, 0, 33]),
+  });
+  send(0xff_ffff, 0);
+  decoders[0].finish();
+  send(1, 0);
+  decoders.at(-1).finish();
+  assert.deepEqual(shown, [0xff_ffff, 1]);
+});
+
 function session(t) {
   const decoders = mockDecoders(t);
   let now = 1000, host;

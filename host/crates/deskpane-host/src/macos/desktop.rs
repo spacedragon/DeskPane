@@ -398,7 +398,10 @@ impl DesktopBackend for MacosDesktop {
         if !self.decide().input {
             return Err(self.notice_id().into());
         }
-        let held = self.inner.held.lock().unwrap();
+        let mut held = self.inner.held.lock().unwrap();
+        if !held.pending_keys.is_empty() || !held.pending_buttons.is_empty() {
+            self.retry_pending(&mut held)?;
+        }
         let button = drag_button(&held.buttons);
         let kind = if button.is_some() { 3 } else { 0 };
         let posted = self.post_mouse(kind, button.unwrap_or(0), f64::from(point.desktop_x), f64::from(point.desktop_y));
@@ -447,6 +450,11 @@ impl DesktopBackend for MacosDesktop {
         if !self.decide().input {
             return Err(self.notice_id().into());
         }
+        let mut held = self.inner.held.lock().unwrap();
+        if !held.pending_keys.is_empty() || !held.pending_buttons.is_empty() {
+            self.retry_pending(&mut held)?;
+        }
+        drop(held);
         let posted = self.post_scroll(geometry::wheel_lines(delta_x), geometry::wheel_lines(delta_y));
         if posted {
             Ok(())
@@ -644,6 +652,25 @@ mod tests {
         assert_eq!(desktop.posts().len(), 2);
         desktop.inject_key(KeyCode::KeyB, true, false).unwrap();
         assert_eq!(desktop.posts().len(), 3);
+    }
+
+    #[test]
+    fn moves_and_wheel_wait_for_pending_releases_and_leave_a_neutral_state() {
+        let desktop = MacosDesktop::with_probe(allowed());
+        desktop.inject_key(KeyCode::KeyA, true, false).unwrap();
+        desktop.fail_next_posts(3);
+        assert!(desktop.inject_key(KeyCode::KeyA, false, false).is_err());
+        let point = VirtualPoint { desktop_x: 9, desktop_y: 10, win32_abs_x: 0, win32_abs_y: 0 };
+        assert!(desktop.inject_mouse_move(point).is_err());
+        assert!(desktop.inject_mouse_wheel(0, 1).is_err());
+        assert_eq!(desktop.posts().len(), 1, "only the original press was posted");
+        desktop.sync_permissions();
+        let held = desktop.inner.held.lock().unwrap();
+        assert!(held.keys.is_empty() && held.buttons.is_empty() && held.pending_keys.is_empty() && held.pending_buttons.is_empty());
+        drop(held);
+        desktop.inject_mouse_move(point).unwrap();
+        desktop.inject_mouse_wheel(0, 1).unwrap();
+        assert_eq!(desktop.posts().len(), 4);
     }
 
     #[test]

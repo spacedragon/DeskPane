@@ -59,6 +59,14 @@ export class Picture {
     return this.#inside.size;
   }
 
+  /** Bind to a new connection: forget the previous connection's epoch
+   *  history so a valid lower epoch from a restarted Host is not
+   *  discarded, and drop its decoder so late output cannot draw. */
+  resetHistory() {
+    this.#epochWatermark = null;
+    this.#drop();
+  }
+
   get waiting() {
     return this.#waiting;
   }

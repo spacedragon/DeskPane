@@ -4462,9 +4462,10 @@ impl AppController {
                     display_id: display_id.clone(),
                 })));
             if self.video_router.network_video_active {
-                let start_audio =
-                    self.host_supports_audio_stream && !self.video_router.network_audio_active;
-                self.start_active_network_video_stream(start_audio);
+                // Replacing the capture ends its audio, so the previous
+                // request is stale even though it still looks active.
+                self.video_router.network_audio_active = false;
+                self.start_active_network_video_stream(self.host_supports_audio_stream);
             }
         }
         if self.set_visit_display(host_id, &display_id) {
