@@ -6819,6 +6819,384 @@ async fn same_client_closing_older_stream_preserves_newer_stream_geometry_work()
     assert!(tracking.move_owner.lock().unwrap().is_none());
 }
 
+#[tokio::test]
+async fn split_active_streams_preserve_deferred_move_and_resize_across_both_poll_orders() {
+    use deskpane_host::remote_app::geometry::{
+        compute_compensated_resize_rect, BoundsRect, ProbeBudgetTracker, ResizeContext,
+    };
+    use deskpane_host::remote_app::LaunchError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct SplitGeometryState {
+        pending_submitter: Option<String>,
+        move_owner: Option<String>,
+        resize_owner: Option<String>,
+        move_seq: u64,
+        resize_seq: u64,
+        deferred_move: Option<(u64, i32, i32)>,
+        pending_resize: Option<(u64, u32, u32)>,
+        budgets: ProbeBudgetTracker,
+        applied_move: Option<(i32, i32)>,
+        applied_resize: Option<(u32, u32)>,
+    }
+
+    struct SplitOwnershipBackend {
+        inner: MockRemoteAppBackend,
+        responsive: AtomicBool,
+        state: Mutex<SplitGeometryState>,
+    }
+
+    impl SplitOwnershipBackend {
+        fn flush_move_and_resize(&self, wid: &str) {
+            let mut st = self.state.lock().unwrap();
+            let mut on_dest = st.applied_move.is_some();
+            if let Some((_mv_seq, x, y)) = st.deferred_move.take() {
+                st.applied_move = Some((x, y));
+                st.budgets.remove_move(wid);
+                on_dest = true;
+            }
+            if let Some((_rs_seq, req_w, req_h)) = st.pending_resize.take() {
+                // Source monitor is 1280x720; destination monitor is 2560x1440.
+                let (work_area, origin) = if on_dest {
+                    (
+                        BoundsRect {
+                            left: 1920,
+                            top: 0,
+                            right: 4480,
+                            bottom: 1440,
+                        },
+                        st.applied_move.unwrap_or((2000, 100)),
+                    )
+                } else {
+                    (
+                        BoundsRect {
+                            left: 0,
+                            top: 0,
+                            right: 1280,
+                            bottom: 720,
+                        },
+                        (100, 100),
+                    )
+                };
+                let plan = compute_compensated_resize_rect(ResizeContext {
+                    raw: BoundsRect {
+                        left: origin.0,
+                        top: origin.1,
+                        right: origin.0 + 800,
+                        bottom: origin.1 + 550,
+                    },
+                    vis: BoundsRect {
+                        left: origin.0,
+                        top: origin.1,
+                        right: origin.0 + 800,
+                        bottom: origin.1 + 550,
+                    },
+                    work_area: Some(work_area),
+                    pending_raw_origin: Some(origin),
+                    req_width: req_w,
+                    req_height: req_h,
+                    source_dpi_scale: 1.0,
+                    dest_dpi_scale: 1.0,
+                });
+                st.applied_resize = Some((plan.target_vis_w, plan.target_vis_h));
+                st.budgets.remove_resize(wid);
+            }
+        }
+    }
+
+    impl RemoteAppBackend for SplitOwnershipBackend {
+        fn supported(&self) -> bool {
+            self.inner.supported()
+        }
+        fn process_audio_supported(&self) -> bool {
+            self.inner.process_audio_supported()
+        }
+        fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String> {
+            self.inner.list_catalog()
+        }
+        fn list_windows(&self) -> Result<Vec<deskpane_protocol::RemoteWindowInfo>, String> {
+            self.inner.list_windows()
+        }
+        fn launch_app(
+            &self,
+            app_id: &str,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, LaunchError> {
+            self.inner.launch_app(app_id)
+        }
+        fn inspect_window(
+            &self,
+            window_id: &str,
+        ) -> Option<deskpane_host::remote_app::WindowInspection> {
+            self.inner.inspect_window(window_id)
+        }
+        fn hit_test(
+            &self,
+            window_id: &str,
+            x: i32,
+            y: i32,
+        ) -> deskpane_host::remote_app::HitTestOutcome {
+            self.inner.hit_test(window_id, x, y)
+        }
+        fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
+            self.inner.focus_window(window_id, restore)
+        }
+        fn set_geometry_submitter(&self, _window_id: &str, submitter: &str) {
+            self.state.lock().unwrap().pending_submitter = Some(submitter.to_string());
+        }
+        fn move_window(
+            &self,
+            window_id: &str,
+            x: i32,
+            y: i32,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            let mut st = self.state.lock().unwrap();
+            st.move_owner = st.pending_submitter.take();
+            st.move_seq += 1;
+            let seq = st.move_seq;
+            st.budgets.reset_move(window_id, seq);
+            if self.responsive.load(Ordering::Acquire) {
+                st.deferred_move = None;
+                st.applied_move = Some((x, y));
+            } else {
+                st.deferred_move = Some((seq, x, y));
+            }
+            drop(st);
+            self.inner
+                .inspect_window(window_id)
+                .map(|i| i.info)
+                .ok_or_else(|| "deskpane:app_window_closed".into())
+        }
+        fn resize_window(
+            &self,
+            window_id: &str,
+            width: u32,
+            height: u32,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            let mut st = self.state.lock().unwrap();
+            st.resize_owner = st.pending_submitter.take();
+            st.resize_seq += 1;
+            let seq = st.resize_seq;
+            st.budgets.reset_resize(window_id, seq);
+            st.pending_resize = Some((seq, width, height));
+            drop(st);
+            if self.responsive.load(Ordering::Acquire) {
+                self.flush_move_and_resize(window_id);
+            }
+            self.inner
+                .inspect_window(window_id)
+                .map(|i| i.info)
+                .ok_or_else(|| "deskpane:app_window_closed".into())
+        }
+        fn cancel_pending_geometry_for(&self, window_id: &str, submitter: &str) {
+            let mut st = self.state.lock().unwrap();
+            if st.move_owner.as_deref() == Some(submitter) {
+                st.move_owner = None;
+                st.deferred_move = None;
+                st.budgets.remove_move(window_id);
+            }
+            if st.resize_owner.as_deref() == Some(submitter) {
+                st.resize_owner = None;
+                st.pending_resize = None;
+                st.budgets.remove_resize(window_id);
+            }
+        }
+        fn has_pending_geometry(&self, _window_id: &str) -> bool {
+            let st = self.state.lock().unwrap();
+            st.deferred_move.is_some() || st.pending_resize.is_some()
+        }
+        fn prepare_pending_geometry_for(&self, window_id: &str, submitter: &str) -> bool {
+            let proceed = {
+                let mut st = self.state.lock().unwrap();
+                let mv_seq = st.deferred_move.map(|(s, ..)| s);
+                let rs_seq = st.pending_resize.map(|(s, ..)| s);
+                let owns_mv = mv_seq.is_some() && st.move_owner.as_deref() == Some(submitter);
+                let owns_rs = rs_seq.is_some() && st.resize_owner.as_deref() == Some(submitter);
+                if !owns_mv && !owns_rs {
+                    return false;
+                }
+                let mv_ok = if let Some(seq) = mv_seq.filter(|_| owns_mv) {
+                    if st.budgets.consume_move(window_id, seq) {
+                        true
+                    } else {
+                        st.deferred_move = None;
+                        st.move_seq += 1;
+                        st.move_owner = None;
+                        st.budgets.remove_move(window_id);
+                        false
+                    }
+                } else {
+                    false
+                };
+                let rs_ok = if let Some(seq) = rs_seq.filter(|_| owns_rs) {
+                    if st.budgets.consume_resize(window_id, seq) {
+                        true
+                    } else {
+                        st.pending_resize = None;
+                        st.resize_seq += 1;
+                        st.resize_owner = None;
+                        st.budgets.remove_resize(window_id);
+                        false
+                    }
+                } else {
+                    false
+                };
+                mv_ok || rs_ok
+            };
+            proceed && self.responsive.load(Ordering::Acquire)
+        }
+        fn apply_pending_size_correction(
+            &self,
+            window_id: &str,
+        ) -> Option<deskpane_protocol::RemoteWindowInfo> {
+            self.flush_move_and_resize(window_id);
+            self.inner.inspect_window(window_id).map(|i| i.info)
+        }
+        fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
+            self.inner.request_quit_window(window_id)
+        }
+    }
+
+    let wid = "win:00001000:4100:1";
+    for move_polls_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path().to_path_buf()).unwrap();
+        let mut state = HostState::default();
+        state.paired_clients.push(PairedClient {
+            kind: deskpane_protocol::code::Kind::App,
+            client_id: "mac-a".into(),
+            client_name: "Mac A".into(),
+            auth_token: "tok-a".into(),
+            clipboard_enabled: true,
+            terminal_enabled: true,
+            file_transfer_enabled: true,
+            gamepad_enabled: true,
+            gamepad_revision: 0,
+            paired_at_unix: 1,
+        });
+        store.save_state(&state).unwrap();
+        let desktop = Arc::new(MockDesktopBackend::default());
+        let backend = Arc::new(SplitOwnershipBackend {
+            inner: MockRemoteAppBackend::with_sample_apps(),
+            responsive: AtomicBool::new(false),
+            state: Mutex::new(SplitGeometryState::default()),
+        });
+        let mut rt = HostRuntime::new(store, state, desktop, None);
+        rt.remote_app_backend = backend.clone();
+        let rt = Arc::new(rt);
+
+        // Two active streams from the same client remain open simultaneously.
+        let mut s1 = spawn_session(rt.clone());
+        write_message(
+            &mut s1,
+            &app_hello(
+                "mac-a",
+                "tok-a",
+                SessionRequest::RemoteApp {
+                    target: RemoteAppTarget::Attach {
+                        window_id: wid.into(),
+                    },
+                    stream_id: Some(1),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let MessageBody::Welcome(w1) = recv(&mut s1).await else {
+            panic!("expected Welcome for stream 1");
+        };
+        let sid1 = w1.remote_app.unwrap().stream_id;
+
+        let mut s2 = spawn_session(rt.clone());
+        write_message(
+            &mut s2,
+            &app_hello(
+                "mac-a",
+                "tok-a",
+                SessionRequest::RemoteApp {
+                    target: RemoteAppTarget::Attach {
+                        window_id: wid.into(),
+                    },
+                    stream_id: Some(2),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let MessageBody::Welcome(w2) = recv(&mut s2).await else {
+            panic!("expected Welcome for stream 2");
+        };
+        let sid2 = w2.remote_app.unwrap().stream_id;
+
+        // Stream 1 owns the deferred move to the destination monitor (2000, 100).
+        write_message(
+            &mut s1,
+            &WireMessage::v1(MessageBody::RemoteAppMove(RemoteAppMove {
+                stream_id: sid1,
+                x: 2000,
+                y: 100,
+            })),
+        )
+        .await
+        .unwrap();
+        let _ = recv(&mut s1).await;
+
+        // Stream 2 owns the waiting resize sized for the destination monitor (1600x900).
+        write_message(
+            &mut s2,
+            &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+                stream_id: sid2,
+                width: 1600,
+                height: 900,
+            })),
+        )
+        .await
+        .unwrap();
+        let _ = recv(&mut s2).await;
+
+        let (owner_mv, owner_rs) = {
+            let st = backend.state.lock().unwrap();
+            (
+                st.move_owner.clone().unwrap(),
+                st.resize_owner.clone().unwrap(),
+            )
+        };
+        assert_ne!(owner_mv, owner_rs, "streams must own distinct operations");
+
+        // Two unresponsive polling rounds from both active streams must NOT exhaust
+        // either operation's four-attempt budget.
+        for _ in 0..2 {
+            assert!(!backend.prepare_pending_geometry_for(wid, &owner_mv));
+            assert!(!backend.prepare_pending_geometry_for(wid, &owner_rs));
+        }
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(st.deferred_move.is_some());
+            assert!(st.pending_resize.is_some());
+        }
+
+        // Window recovers; verify BOTH polling orders flush the move AND keep the
+        // full destination-monitor resize (1600x900, not source-clamped 1280x720).
+        backend.responsive.store(true, Ordering::Release);
+        let order = if move_polls_first {
+            [owner_mv.as_str(), owner_rs.as_str()]
+        } else {
+            [owner_rs.as_str(), owner_mv.as_str()]
+        };
+        assert!(backend.prepare_pending_geometry_for(wid, order[0]));
+        assert!(backend.apply_pending_size_correction(wid).is_some());
+        assert!(!backend.has_pending_geometry(wid));
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.applied_move, Some((2000, 100)));
+            assert_eq!(st.applied_resize, Some((1600, 900)));
+        }
+
+        drop(s1);
+        drop(s2);
+    }
+}
+
 #[test]
 fn deferred_resize_preserves_original_size_across_display_limits_and_retry_exhaustion_cancels_job() {
     use deskpane_host::remote_app::geometry::{

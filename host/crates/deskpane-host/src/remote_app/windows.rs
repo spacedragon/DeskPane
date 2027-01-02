@@ -55,7 +55,7 @@ use super::backend::{
 };
 use super::geometry::{
     compute_compensated_resize_rect, BoundsRect, PendingMoveTracker, PendingSizeCorrection,
-    PerWindowGeometryRunner, ResizeContext,
+    PerWindowGeometryRunner, ProbeBudgetTracker, ResizeContext,
 };
 use super::ownership::{
     belongs_to_window_tree_with_foreground, evaluate_audio_isolation, foreground_belongs_to_tree,
@@ -211,26 +211,60 @@ struct GeometryState {
     pending_submitter: HashMap<String, String>,
     move_submitters: HashMap<String, String>,
     resize_submitters: HashMap<String, String>,
-    probe_budgets: HashMap<String, u8>,
+    probe_budgets: ProbeBudgetTracker,
 }
 
 impl GeometryState {
-    fn reset_probe_budget(&mut self, window_id: &str) {
-        self.probe_budgets.insert(window_id.to_string(), 4);
-    }
-
-    fn consume_probe_budget(&mut self, window_id: &str) -> bool {
-        match self.probe_budgets.get_mut(window_id) {
-            Some(left) if *left > 0 => {
-                *left -= 1;
-                true
-            }
-            Some(_) => false,
-            None => {
-                self.probe_budgets.insert(window_id.to_string(), 3);
-                true
-            }
+    fn try_consume_owned_probe_budgets(
+        &mut self,
+        window_id: &str,
+        submitter: Option<&str>,
+    ) -> bool {
+        let mv_seq = self.deferred_moves.get(window_id).map(|&(s, ..)| s);
+        let rs_seq = self
+            .pending_size_corrections
+            .get(window_id)
+            .map(|e| e.request_seq);
+        if mv_seq.is_none() && rs_seq.is_none() {
+            return false;
         }
+        let owns_mv = mv_seq.is_some()
+            && submitter.is_none_or(|s| {
+                self.move_submitters.get(window_id).map(String::as_str) == Some(s)
+            });
+        let owns_rs = rs_seq.is_some()
+            && submitter.is_none_or(|s| {
+                self.resize_submitters.get(window_id).map(String::as_str) == Some(s)
+            });
+        if !owns_mv && !owns_rs {
+            // Another stream owns the pending geometry; do not spend its probe budget.
+            return false;
+        }
+        let mv_ok = if let Some(seq) = mv_seq.filter(|_| owns_mv) {
+            if self.probe_budgets.consume_move(window_id, seq) {
+                true
+            } else {
+                // Expire ONLY the owned matching move atomically by bumping its seq
+                // under the same lock so a fresh submission arriving concurrently is
+                // never cancelled (workers check seq before calling SetWindowPos).
+                self.cancel_move_state(window_id);
+                false
+            }
+        } else {
+            false
+        };
+        let rs_ok = if let Some(seq) = rs_seq.filter(|_| owns_rs) {
+            if self.probe_budgets.consume_resize(window_id, seq) {
+                true
+            } else {
+                // Expire ONLY the owned matching resize atomically under the same lock.
+                self.cancel_resize_state(window_id);
+                false
+            }
+        } else {
+            false
+        };
+        mv_ok || rs_ok
     }
     fn bump_move_seq(&mut self, window_id: &str) -> u64 {
         let seq = self
@@ -291,19 +325,21 @@ impl GeometryState {
         self.pending_moves.remove(window_id);
         self.deferred_moves.remove(window_id);
         self.move_submitters.remove(window_id);
+        self.probe_budgets.remove_move(window_id);
     }
 
     fn cancel_resize_state(&mut self, window_id: &str) {
         self.bump_resize_seq(window_id);
         self.pending_size_corrections.remove(window_id);
         self.resize_submitters.remove(window_id);
+        self.probe_budgets.remove_resize(window_id);
     }
 
     fn cancel_pending(&mut self, window_id: &str) {
         self.cancel_move_state(window_id);
         self.cancel_resize_state(window_id);
         self.pending_submitter.remove(window_id);
-        self.probe_budgets.remove(window_id);
+        self.probe_budgets.remove_window(window_id);
     }
 
     fn clear_window(&mut self, window_id: &str) {
@@ -344,41 +380,11 @@ impl WindowsRemoteAppBackend {
             self.clear_window_pending(window_id);
             return false;
         };
-        let proceed = {
-            let mut g = self.geometry.lock().unwrap();
-            let has_mv = g.deferred_moves.contains_key(window_id);
-            let has_rs = g.pending_size_corrections.contains_key(window_id);
-            if !has_mv && !has_rs {
-                return false;
-            }
-            let owns_mv = has_mv
-                && submitter.is_none_or(|s| {
-                    g.move_submitters.get(window_id).map(String::as_str) == Some(s)
-                });
-            let owns_rs = has_rs
-                && submitter.is_none_or(|s| {
-                    g.resize_submitters.get(window_id).map(String::as_str) == Some(s)
-                });
-            if !owns_mv && !owns_rs {
-                // Another stream owns the pending geometry; do not spend its probe budget.
-                return false;
-            }
-            if !g.consume_probe_budget(window_id) {
-                // Expire ONLY the owned matching work atomically by bumping its seq
-                // under the same lock so a fresh submission arriving concurrently is
-                // never cancelled (workers check seq before calling SetWindowPos).
-                if owns_mv {
-                    g.cancel_move_state(window_id);
-                }
-                if owns_rs {
-                    g.cancel_resize_state(window_id);
-                }
-                g.probe_budgets.remove(window_id);
-                false
-            } else {
-                true
-            }
-        };
+        let proceed = self
+            .geometry
+            .lock()
+            .unwrap()
+            .try_consume_owned_probe_budgets(window_id, submitter);
         if !proceed {
             return false;
         }
@@ -820,7 +826,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             let (seq, move_pending) = {
                 let mut g = self.geometry.lock().unwrap();
                 let seq = g.bump_resize_seq(window_id);
-                g.reset_probe_budget(window_id);
+                g.probe_budgets.reset_resize(window_id, seq);
                 if let Some(sub) = g.pending_submitter.remove(window_id) {
                     g.resize_submitters.insert(window_id.to_string(), sub);
                 }
@@ -1147,6 +1153,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     if ok != 0 {
                         if g.deferred_moves.get(&wid).is_some_and(|&(s, ..)| s == mv_seq) {
                             g.deferred_moves.remove(&wid);
+                            g.probe_budgets.remove_move(&wid);
                         }
                         g.mark_move_completed(&wid, mv_seq);
                     }
@@ -1213,11 +1220,14 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             (vis_rect.bottom - vis_rect.top).max(0) as u32,
         );
         if pending.can_retire(completed_seq, observed_outer, observed_vis) {
-            self.geometry
-                .lock()
-                .unwrap()
-                .pending_size_corrections
-                .remove(window_id);
+            let mut g = self.geometry.lock().unwrap();
+            if g.pending_size_corrections
+                .get(window_id)
+                .is_some_and(|e| e.request_seq == current_seq)
+            {
+                g.pending_size_corrections.remove(window_id);
+                g.probe_budgets.remove_resize(window_id);
+            }
             return None;
         }
         let cur_insets = (
@@ -1383,7 +1393,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let seq = {
             let mut g = self.geometry.lock().unwrap();
             let seq = g.bump_move_seq(window_id);
-            g.reset_probe_budget(window_id);
+            g.probe_budgets.reset_move(window_id, seq);
             if let Some(sub) = g.pending_submitter.remove(window_id) {
                 g.move_submitters.insert(window_id.to_string(), sub);
             }
@@ -2636,5 +2646,76 @@ mod tests {
         }
         assert!(recovered);
         assert!(!took_focus_after_timeout.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn split_stream_probe_budgets_survive_unresponsive_rounds_and_expire_independently() {
+        let wid = "win:00001000:4100:1";
+        for move_polls_first in [true, false] {
+            let mut g = GeometryState::default();
+            let mv_seq = g.bump_move_seq(wid);
+            g.probe_budgets.reset_move(wid, mv_seq);
+            g.move_submitters.insert(wid.into(), "stream-a".into());
+            g.pending_moves.record(wid, mv_seq, (2000, 100));
+            g.deferred_moves.insert(wid.into(), (mv_seq, 2000, 100, 3));
+
+            let rs_seq = g.bump_resize_seq(wid);
+            g.probe_budgets.reset_resize(wid, rs_seq);
+            g.resize_submitters.insert(wid.into(), "stream-b".into());
+            g.pending_size_corrections.insert(
+                wid.into(),
+                PendingSizeCorrection {
+                    request_seq: rs_seq,
+                    desired_vis: (1600, 900),
+                    effective_target: (1600, 900),
+                    issued_outer: (0, 0),
+                    issued_insets: (0, 0, 0, 0),
+                    deferred_apply: true,
+                    retries_left: 3,
+                    stable_polls_left: 2,
+                },
+            );
+
+            // Two unresponsive rounds from BOTH active streams leave two attempts each.
+            for _ in 0..2 {
+                assert!(g.try_consume_owned_probe_budgets(wid, Some("stream-a")));
+                assert!(g.try_consume_owned_probe_budgets(wid, Some("stream-b")));
+            }
+            assert!(g.deferred_moves.contains_key(wid));
+            assert!(g.pending_size_corrections.contains_key(wid));
+
+            // On recovery, whichever stream polls first proceeds and both operations survive.
+            let order = if move_polls_first {
+                ["stream-a", "stream-b"]
+            } else {
+                ["stream-b", "stream-a"]
+            };
+            assert!(g.try_consume_owned_probe_budgets(wid, Some(order[0])));
+            assert!(g.deferred_moves.contains_key(wid));
+            assert!(g.pending_size_corrections.contains_key(wid));
+            assert!(g.try_consume_owned_probe_budgets(wid, Some(order[1])));
+            assert!(g.deferred_moves.contains_key(wid));
+            assert!(g.pending_size_corrections.contains_key(wid));
+
+            // Exhausting stream A's remaining 4th attempt succeeds; the 5th expires
+            // ONLY the move, never stream B's resize.
+            assert!(g.try_consume_owned_probe_budgets(wid, Some("stream-a")));
+            assert!(g.deferred_moves.contains_key(wid));
+            assert!(!g.try_consume_owned_probe_budgets(wid, Some("stream-a")));
+            assert!(!g.deferred_moves.contains_key(wid));
+            assert!(g.current_move_seq(wid) > mv_seq);
+            assert!(g.pending_size_corrections.contains_key(wid));
+            assert_eq!(g.current_resize_seq(wid), rs_seq);
+
+            // A fresh move submission gets a new sequence and full budget.
+            let mv_seq_2 = g.bump_move_seq(wid);
+            g.probe_budgets.reset_move(wid, mv_seq_2);
+            g.move_submitters.insert(wid.into(), "stream-a".into());
+            g.deferred_moves.insert(wid.into(), (mv_seq_2, 2100, 120, 3));
+            for _ in 0..4 {
+                assert!(g.try_consume_owned_probe_budgets(wid, Some("stream-a")));
+            }
+            assert!(g.deferred_moves.contains_key(wid));
+        }
     }
 }

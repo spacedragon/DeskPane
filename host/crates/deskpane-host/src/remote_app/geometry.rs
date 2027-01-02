@@ -18,6 +18,75 @@ use std::time::Duration;
 
 type GeometryJob = Box<dyn FnOnce(u64, &AtomicU64) + Send>;
 
+/// Default responsiveness probe attempts allocated to each pending geometry
+/// operation (`move` or `resize`) and request sequence.
+pub const DEFAULT_PROBE_BUDGET: u8 = 4;
+
+/// Per-operation, per-request-sequence responsiveness probe budgets.
+///
+/// Separate budgets ensure two active streams owning different operations on
+/// the same window (for example stream A owns a deferred move while stream B
+/// owns a resize waiting on that move) never exhaust each other's retry
+/// budget during unresponsive polls.
+#[derive(Debug, Default)]
+pub struct ProbeBudgetTracker {
+    moves: HashMap<String, (u64, u8)>,
+    resizes: HashMap<String, (u64, u8)>,
+}
+
+impl ProbeBudgetTracker {
+    pub fn reset_move(&mut self, window_id: &str, seq: u64) {
+        self.moves
+            .insert(window_id.to_string(), (seq, DEFAULT_PROBE_BUDGET));
+    }
+
+    pub fn reset_resize(&mut self, window_id: &str, seq: u64) {
+        self.resizes
+            .insert(window_id.to_string(), (seq, DEFAULT_PROBE_BUDGET));
+    }
+
+    pub fn consume_move(&mut self, window_id: &str, seq: u64) -> bool {
+        Self::consume(&mut self.moves, window_id, seq)
+    }
+
+    pub fn consume_resize(&mut self, window_id: &str, seq: u64) -> bool {
+        Self::consume(&mut self.resizes, window_id, seq)
+    }
+
+    pub fn remove_move(&mut self, window_id: &str) {
+        self.moves.remove(window_id);
+    }
+
+    pub fn remove_resize(&mut self, window_id: &str) {
+        self.resizes.remove(window_id);
+    }
+
+    pub fn remove_window(&mut self, window_id: &str) {
+        self.moves.remove(window_id);
+        self.resizes.remove(window_id);
+    }
+
+    fn consume(map: &mut HashMap<String, (u64, u8)>, window_id: &str, seq: u64) -> bool {
+        match map.get_mut(window_id) {
+            Some((budget_seq, left)) if *budget_seq == seq => {
+                if *left > 0 {
+                    *left -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                map.insert(
+                    window_id.to_string(),
+                    (seq, DEFAULT_PROBE_BUDGET.saturating_sub(1)),
+                );
+                true
+            }
+        }
+    }
+}
+
 /// Simple signed rectangle mirroring Win32 `RECT` without requiring `windows-sys`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundsRect {
