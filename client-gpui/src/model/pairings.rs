@@ -153,10 +153,6 @@ impl Change {
                     hosts[index]["wakeInterfaces"] = serde_json::to_value(interfaces)?;
                 }
             }
-            Self::Name { host, name } => {
-                let index = granted(&saved, &host.host_id, &[Grant::of(host)])?;
-                hosts[index]["hostName"] = name.trim().into();
-            }
             Self::PowerCapability { host_id, grants, capable } => {
                 let index = granted(&saved, host_id, grants)?;
                 hosts[index]["powerCapable"] = (*capable).into();

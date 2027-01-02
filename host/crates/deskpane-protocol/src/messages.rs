@@ -566,7 +566,8 @@ pub enum PhysicalInterfaceKind {
     Other,
 }
 /// What a paired app client asks a Host to do with its own power state.
-/// Sleep follows the Host's own sleep/hibernate setting.
+/// Sleep uses the Host's sleep configuration on macOS and Linux; on
+/// Windows it requests S3 sleep only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PowerAction {

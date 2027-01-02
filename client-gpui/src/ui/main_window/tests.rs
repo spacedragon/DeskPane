@@ -3,7 +3,8 @@ use super::{
     DeviceAction, PowerSegment, SidebarNav, app_settings::sidebar_entry, device_actions,
     frosted_preview_image_bounds, tcp_entries,
 };
-use gpui_kit::{ParentElement, Styled, div};
+use gpui_kit::{ParentElement, Styled, div, InteractiveElement as _, StatefulInteractiveElement as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Bounds, Context, DevicePixels, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     Render, TestAppContext, Window, point, px, size,
@@ -265,8 +266,33 @@ impl Render for PowerProbe {
             },
         );
         // As in the hero card, the bar sits at the bottom, with room above
-        // for the menu.
-        div().size_full().flex().flex_col().child(div().flex_1()).child(actions)
+        // for the menu; the dismiss layer covers the empty area above it.
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.open && ev.keystroke.key == "escape" {
+                    this.open = false;
+                    cx.notify();
+                }
+            }))
+            .when(open, |root| {
+                root.child(
+                    div()
+                        .id("power-menu-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open = false;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(div().flex_1())
+            .child(actions)
     }
 }
 
@@ -292,6 +318,39 @@ fn power_segment_opens_a_menu_with_shutdown_and_sleep() {
         assert_eq!(probe.actions, [DeviceAction::PowerShutdown]);
         assert!(!probe.open);
     });
+}
+
+#[test]
+fn power_menu_closes_on_an_outside_click_and_on_escape() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| PowerProbe::default());
+    let width = 646.;
+    cx.simulate_resize(size(px(width), px(300.)));
+    cx.run_until_parked();
+    let power_point = point(px(width * 0.7), px(268.));
+    // Open the menu, then click the empty area above the bar.
+    cx.simulate_mouse_move(power_point, None, Modifiers::none());
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(probe.open));
+    cx.simulate_click(point(px(width * 0.5), px(60.)), Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(!probe.open));
+    // Reopen and dismiss with Escape.
+    cx.simulate_mouse_move(power_point, None, Modifiers::none());
+    cx.simulate_click(power_point, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(probe.open));
+    let keystroke = cx.update(|_, cx| Keystroke::parse_with_os("escape", cx.platform_info().os).unwrap());
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    view.read_with(cx, |probe, _| assert!(!probe.open));
 }
 
 #[test]

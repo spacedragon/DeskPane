@@ -268,14 +268,6 @@ fn device_actions<V: 'static>(
             .children(dropdown)
     };
     let power_el = power_button("qa-power", window, cx);
-    let power_overlay = power_open.then(|| {
-        div()
-            .id("power-menu-overlay")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_click(cx.listener(move |view, _, window, cx| toggle_power(view, window, cx)))
-    });
     let mut button = |id: &'static str,
                       label: &'static str,
                       description: &'static str,
@@ -355,11 +347,6 @@ fn device_actions<V: 'static>(
         .border_color(rgb(tokens::BORDER))
         .flex()
         .items_center()
-        .when(power_open, |row| {
-            // Clicking anywhere else in the bar closes the menu; the
-            // segments and the menu itself paint above this overlay.
-            row.children(power_overlay)
-        })
         .when(picture, |row| {
             row.child(button(
                 "qa-view-only",
@@ -396,11 +383,7 @@ fn device_actions<V: 'static>(
             LucideIcon::Settings,
             Some(DeviceAction::Settings),
         ));
-    row.on_key_down(cx.listener(move |view, ev: &KeyDownEvent, window, cx| {
-        if power_open && ev.keystroke.key == "escape" {
-            toggle_power(view, window, cx);
-        }
-    }))
+    row
 }
 
 /// Cover bounds for the frosted preview only. The Host-blurred field is a
@@ -2754,7 +2737,30 @@ impl Render for MainWindowView {
             .text_size(px(14.0))
             .flex()
             .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.power_menu_open && ev.keystroke.key == "escape" {
+                    this.power_menu_open = false;
+                    cx.notify();
+                }
+            }))
             .child(self.render_sidebar(cx))
+            .when(self.power_menu_open, |root| {
+                // Clicking anywhere outside the menu closes it. This
+                // layer sits below the content, so the power segment
+                // and menu items stay clickable; a sidebar click just
+                // closes the menu instead of navigating.
+                root.child(
+                    div()
+                        .id("power-menu-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.power_menu_open = false;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(content)
             .children(self.render_popovers(cx))
             .children(self.render_pair_modal(cx))

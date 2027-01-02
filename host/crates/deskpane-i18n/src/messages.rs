@@ -1413,17 +1413,17 @@ message!(power_confirm_title(action: Display, name: Display),
     "对“{name}”{action}？",
     "對「{name}」{action}？");
 message!(power_confirm_shutdown,
-    "The computer will shut down. You will need to turn it on again to use it.",
-    "这台电脑将关机。之后需要重新开机才能使用。",
-    "這台電腦將關機。之後需要重新開機才能使用。");
+    "The computer will shut down. Unsaved work will be lost, and you will need to turn it on again to use it.",
+    "这台电脑将关机。未保存的内容会丢失，之后需要重新开机才能使用。",
+    "這台電腦將關機。未儲存的內容會遺失，之後需要重新開機才能使用。");
 message!(power_confirm_sleep,
-    "The computer will go to sleep. It will wake when you use it again.",
-    "这台电脑将进入睡眠。之后使用时会自动唤醒。",
-    "這台電腦將進入睡眠。之後使用時會自動喚醒。");
+    "The computer will go to sleep. To use it again, wake it with Power on from the same local network, or wake it at the computer itself.",
+    "这台电脑将进入睡眠。之后要使用时，请在同一局域网内点「开机」，或在电脑旁唤醒。",
+    "這台電腦將進入睡眠。之後要使用時，請在同一區域網路內點「開機」，或在電腦旁喚醒。");
 message!(power_confirm_wake,
-    "Send a wake signal to this computer over the local network.",
-    "向这台电脑发送局域网唤醒信号。",
-    "向這台電腦發送區域網路喚醒訊號。");
+    "Send a wake signal to this computer over the local network. This only works on the same local network and is not guaranteed to succeed.",
+    "向这台电脑发送局域网唤醒信号。仅在同一局域网内有效，且不保证成功。",
+    "向這台電腦發送區域網路喚醒訊號。僅在同一區域網路內有效，且不保證成功。");
 message!(power_cancel,
     "Cancel",
     "取消",

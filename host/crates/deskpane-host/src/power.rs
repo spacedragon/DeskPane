@@ -8,10 +8,12 @@
 //! runs the system call. Tests always use [`FakePower`]; the real
 //! [`SystemPower`] executor is only the production default.
 //!
-//! Sleep follows the Host's own configuration: Windows suspends through
-//! `SetSuspendState`, macOS sleeps through System Events, and Linux uses
-//! `loginctl`/`systemctl suspend`, so a machine configured to hibernate
-//! hibernates. Shutdown is a normal poweroff on every platform.
+//! Sleep is `pmset sleepnow` on macOS and `systemctl suspend` on Linux
+//! (elogind's `loginctl` as fallback), following the system's sleep
+//! configuration there. Windows sleep is `SetSuspendState` with the S3
+//! flag only, which does not follow a hibernate setting and may fail on
+//! modern-standby-only machines. Shutdown is a normal poweroff on every
+//! platform.
 
 use std::{
     collections::HashSet,
@@ -67,11 +69,17 @@ pub struct FakePower {
     pub calls: std::sync::Mutex<Vec<PowerAction>>,
     pub preflight_failure: std::sync::Mutex<Option<PowerFailure>>,
     pub execute_failure: std::sync::Mutex<Option<PowerFailure>>,
+    /// How long preflight blocks, to exercise the serve timeout.
+    pub preflight_delay: std::sync::Mutex<std::time::Duration>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl PowerExecutor for FakePower {
     fn preflight(&self, _action: PowerAction) -> Result<(), PowerFailure> {
+        let delay = *self.preflight_delay.lock().unwrap();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         self.preflight_failure.lock().unwrap().map_or(Ok(()), Err)
     }
     fn execute(&self, action: PowerAction) -> Result<(), PowerFailure> {
@@ -114,6 +122,38 @@ fn in_path(name: &str) -> bool {
     })
 }
 
+/// Flags and reason for a poweroff request. `SHUTDOWN_POWEROFF` cuts
+/// power, `SHUTDOWN_FORCE_SELF` covers the calling session, and
+/// `SHUTDOWN_FORCE_OTHERS` is required when other users are logged on
+/// (a Host running as a service in session 0 would otherwise get
+/// `ERROR_SHUTDOWN_USERS_LOGGED_ON`). No hybrid flag, so wake-on-LAN
+/// keeps working. The reason marks a planned, user-requested shutdown.
+#[cfg(target_os = "windows")]
+const SHUTDOWN_FLAGS: windows_sys::Win32::System::Shutdown::SHUTDOWN_FLAGS =
+    windows_sys::Win32::System::Shutdown::SHUTDOWN_POWEROFF
+        | windows_sys::Win32::System::Shutdown::SHUTDOWN_FORCE_SELF
+        | windows_sys::Win32::System::Shutdown::SHUTDOWN_FORCE_OTHERS;
+#[cfg(target_os = "windows")]
+const SHUTDOWN_REASON: windows_sys::Win32::System::Shutdown::SHUTDOWN_REASON =
+    windows_sys::Win32::System::Shutdown::SHTDN_REASON_FLAG_PLANNED
+        | windows_sys::Win32::System::Shutdown::SHTDN_REASON_MAJOR_APPLICATION
+        | windows_sys::Win32::System::Shutdown::SHTDN_REASON_MINOR_MAINTENANCE;
+
+/// Maps an `InitiateShutdownW` result code to a failure kind.
+#[cfg(target_os = "windows")]
+fn map_shutdown_result(result: u32) -> Result<(), PowerFailure> {
+    if result == 0 {
+        Ok(())
+    } else if result == windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD
+        || result == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED
+    {
+        Err(PowerFailure::PermissionDenied)
+    } else {
+        tracing::warn!(code = result, "InitiateShutdownW failed");
+        Err(PowerFailure::Failed)
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl PowerExecutor for SystemPower {
     fn preflight(&self, _action: PowerAction) -> Result<(), PowerFailure> {
@@ -123,14 +163,9 @@ impl PowerExecutor for SystemPower {
     }
 
     fn execute(&self, action: PowerAction) -> Result<(), PowerFailure> {
-        use windows_sys::Win32::{
-            Foundation::ERROR_PRIVILEGE_NOT_HELD,
-            System::{
-                Power::SetSuspendState,
-                Shutdown::{
-                    InitiateShutdownW, SHUTDOWN_FORCE_SELF, SHUTDOWN_POWEROFF,
-                },
-            },
+        use windows_sys::Win32::System::{
+            Power::SetSuspendState,
+            Shutdown::InitiateShutdownW,
         };
         match action {
             // `InitiateShutdownW` works from a service in session 0,
@@ -143,17 +178,11 @@ impl PowerExecutor for SystemPower {
                         std::ptr::null(),
                         std::ptr::null(),
                         0,
-                        SHUTDOWN_POWEROFF | SHUTDOWN_FORCE_SELF,
-                        0,
+                        SHUTDOWN_FLAGS,
+                        SHUTDOWN_REASON,
                     )
                 };
-                if result == 0 {
-                    Ok(())
-                } else if result == ERROR_PRIVILEGE_NOT_HELD {
-                    Err(PowerFailure::PermissionDenied)
-                } else {
-                    Err(PowerFailure::Failed)
-                }
+                map_shutdown_result(result)
             }),
             // `SetSuspendState` requires `SeShutdownPrivilege` and
             // requests sleep (S3) only; it does not follow the system's
@@ -245,14 +274,13 @@ impl PowerExecutor for SystemPower {
                 }
             }
             // Shutdown goes through System Events, which needs the
-            // automation permission. Probe it with a harmless read:
-            // error -1743 means the permission is not granted, which
-            // is a refusal, not a transient failure.
-            PowerAction::Shutdown => match run_applescript("tell application \"System Events\" to get name of first process") {
+            // automation permission. Ask without prompting: a denial
+            // or a not-yet-asked state is a refusal, not a transient
+            // failure. The user grants it once from System Settings.
+            PowerAction::Shutdown => match automation_permitted("com.apple.systemevents") {
                 Ok(()) => Ok(()),
-                Err(AppleScriptError::NotAuthorized) => Err(PowerFailure::PermissionDenied),
-                Err(AppleScriptError::Failed) => Err(PowerFailure::Failed),
-                Err(AppleScriptError::Missing) => Err(PowerFailure::Unsupported),
+                Err(AutomationCheck::NotPermitted) => Err(PowerFailure::PermissionDenied),
+                Err(AutomationCheck::Failed) => Err(PowerFailure::Failed),
             },
         }
     }
@@ -266,38 +294,92 @@ impl PowerExecutor for SystemPower {
             },
             PowerAction::Shutdown => match run_applescript("tell application \"System Events\" to shut down") {
                 Ok(()) => Ok(()),
-                Err(AppleScriptError::NotAuthorized) => Err(PowerFailure::PermissionDenied),
-                Err(AppleScriptError::Failed) => Err(PowerFailure::Failed),
-                Err(AppleScriptError::Missing) => Err(PowerFailure::Unsupported),
+                Err(AutomationCheck::NotPermitted) => Err(PowerFailure::PermissionDenied),
+                Err(AutomationCheck::Failed) => Err(PowerFailure::Failed),
             },
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-enum AppleScriptError {
-    /// The automation permission is not granted (error -1743).
-    NotAuthorized,
+enum AutomationCheck {
+    NotPermitted,
     Failed,
-    Missing,
+}
+
+/// Whether this process may automate the given app, without prompting.
+/// `AEDeterminePermissionToAutomateTarget` with `askUserIfNeeded` false
+/// answers `noErr` only when permission was granted; a denial and a
+/// not-yet-asked state both come back as error -1743.
+#[cfg(target_os = "macos")]
+fn automation_permitted(bundle_id: &str) -> Result<(), AutomationCheck> {
+    #[repr(C)]
+    struct AEAddressDesc {
+        _opaque: [u8; 0],
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AECreateDesc(
+            desc_type: u32,
+            data_ptr: *const std::ffi::c_void,
+            data_size: usize,
+            desc: *mut AEAddressDesc,
+        ) -> i32;
+        fn AEDeterminePermissionToAutomateTarget(
+            target: *const AEAddressDesc,
+            event_class: u32,
+            event_id: u32,
+            ask_user_if_needed: u8,
+        ) -> i32;
+        fn AEDisposeDesc(desc: *mut AEAddressDesc) -> i32;
+    }
+    const TYPE_APPLICATION_BUNDLE_ID: u32 = 0x626e646c; // 'bndl'
+    const K_AS_APPLE_SCRIPT_SUITE: u32 = 0x61736372; // 'ascr'
+    const K_AS_GET_SCRIPT_TERMINOLOGY: u32 = 0x67657474; // 'gett'
+    const NO_ERR: i32 = 0;
+    const ERR_AE_EVENT_NOT_PERMITTED: i32 = -1743;
+    unsafe {
+        let mut target = std::mem::MaybeUninit::<AEAddressDesc>::uninit();
+        let created = AECreateDesc(
+            TYPE_APPLICATION_BUNDLE_ID,
+            bundle_id.as_ptr().cast(),
+            bundle_id.len(),
+            target.as_mut_ptr(),
+        );
+        if created != NO_ERR {
+            return Err(AutomationCheck::Failed);
+        }
+        let status = AEDeterminePermissionToAutomateTarget(
+            target.as_ptr(),
+            K_AS_APPLE_SCRIPT_SUITE,
+            K_AS_GET_SCRIPT_TERMINOLOGY,
+            0,
+        );
+        let _ = AEDisposeDesc(target.as_mut_ptr());
+        match status {
+            NO_ERR => Ok(()),
+            ERR_AE_EVENT_NOT_PERMITTED => Err(AutomationCheck::NotPermitted),
+            _ => Err(AutomationCheck::Failed),
+        }
+    }
 }
 
 /// Runs one AppleScript line through `osascript`, mapping its result.
-/// macOS prompts for automation permission only on first use; after a
-/// grant or denial the same call answers without prompting.
+/// A denial (error -1743) is a permission refusal; a missing binary is
+/// reported as a failure of the call, not as an unsupported platform.
 #[cfg(target_os = "macos")]
-fn run_applescript(script: &str) -> Result<(), AppleScriptError> {
+fn run_applescript(script: &str) -> Result<(), AutomationCheck> {
     match std::process::Command::new("/usr/bin/osascript").args(["-e", script]).output() {
         Ok(output) if output.status.success() => Ok(()),
         Ok(output) => {
             let text = String::from_utf8_lossy(&output.stderr);
             if text.contains("-1743") {
-                Err(AppleScriptError::NotAuthorized)
+                Err(AutomationCheck::NotPermitted)
             } else {
-                Err(AppleScriptError::Failed)
+                Err(AutomationCheck::Failed)
             }
         }
-        Err(_) => Err(AppleScriptError::Missing),
+        Err(_) => Err(AutomationCheck::Failed),
     }
 }
 
@@ -308,10 +390,11 @@ impl PowerExecutor for SystemPower {
             return Err(PowerFailure::Unsupported);
         }
         // logind decides who may power off or suspend. `challenge` (a
-        // password prompt we cannot show) and `no` are refusals, not
-        // acceptances. Without busctl, fall back to program presence.
-        if matches!(logind_can(action), Some(false)) {
-            return Err(PowerFailure::PermissionDenied);
+        // password prompt we cannot show) and `no` are refusals, and
+        // `na` means the hardware cannot do it. Without busctl, fall
+        // back to program presence.
+        if let Some(Err(failure)) = logind_can(action) {
+            return Err(failure);
         }
         Ok(())
     }
@@ -365,11 +448,13 @@ fn execute_linux(
 }
 
 /// Whether logind allows this action, as answered by its
-/// `CanPowerOff`/`CanSuspend` methods: `Some(true)` for "yes",
-/// `Some(false)` for "challenge" or "no", `None` when the answer
-/// cannot be obtained (for example, `busctl` is not installed).
+/// `CanPowerOff`/`CanSuspend` methods: `Some(Ok(()))` for "yes",
+/// `Some(Err(PermissionDenied))` for "challenge" or "no",
+/// `Some(Err(Unsupported))` for "na" (the hardware cannot do it), and
+/// `None` when the answer cannot be obtained (for example, `busctl`
+/// is not installed).
 #[cfg(target_os = "linux")]
-fn logind_can(action: PowerAction) -> Option<bool> {
+fn logind_can(action: PowerAction) -> Option<Result<(), PowerFailure>> {
     let method = match action {
         PowerAction::Shutdown => "CanPowerOff",
         PowerAction::Sleep => "CanSuspend",
@@ -387,15 +472,15 @@ fn logind_can(action: PowerAction) -> Option<bool> {
     parse_logind_answer(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Maps a busctl reply for `CanPowerOff`/`CanSuspend` to an answer:
-/// `Some(true)` for "yes", `Some(false)` for "challenge" or "no",
-/// `None` when the reply cannot be understood.
+/// Maps a busctl reply for `CanPowerOff`/`CanSuspend` to an answer.
 #[cfg(target_os = "linux")]
-fn parse_logind_answer(text: &str) -> Option<bool> {
+fn parse_logind_answer(text: &str) -> Option<Result<(), PowerFailure>> {
     if text.contains("\"yes\"") {
-        Some(true)
+        Some(Ok(()))
     } else if text.contains("\"challenge\"") || text.contains("\"no\"") {
-        Some(false)
+        Some(Err(PowerFailure::PermissionDenied))
+    } else if text.contains("\"na\"") {
+        Some(Err(PowerFailure::Unsupported))
     } else {
         None
     }
@@ -543,6 +628,10 @@ fn authorized_client<'a>(
     })
 }
 
+/// Preflight must finish well before the client gives up waiting for
+/// the reply; a slower preflight is refused rather than executed.
+const POWER_PREFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Serves one `SessionRequest::Power`. Authorizes, pre-flights, replies,
 /// then acts. The connection ends afterwards either way.
 pub async fn serve<S>(stream: &mut S, runtime: &Arc<HostRuntime>, hello: &deskpane_protocol::Hello)
@@ -569,16 +658,35 @@ where
         return;
     }
     let executor = runtime.power_executor.clone();
-    if let Err(failure) = executor.preflight(action) {
-        let _ = write_message(
-            stream,
-            &WireMessage::v1(MessageBody::PowerResult(PowerResult {
-                accepted: false,
-                reason: Some(failure.reason_code().into()),
-            })),
-        )
-        .await;
-        return;
+    let preflight_executor = executor.clone();
+    // Preflight runs off the async worker and must answer well within
+    // the client's reply timeout; a preflight that does not finish is
+    // refused, never executed.
+    let preflight = tokio::task::spawn_blocking(move || preflight_executor.preflight(action));
+    match tokio::time::timeout(POWER_PREFLIGHT_TIMEOUT, preflight).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(failure))) => {
+            let _ = write_message(
+                stream,
+                &WireMessage::v1(MessageBody::PowerResult(PowerResult {
+                    accepted: false,
+                    reason: Some(failure.reason_code().into()),
+                })),
+            )
+            .await;
+            return;
+        }
+        Ok(Err(_)) | Err(_) => {
+            let _ = write_message(
+                stream,
+                &WireMessage::v1(MessageBody::PowerResult(PowerResult {
+                    accepted: false,
+                    reason: Some("power_failed".into()),
+                })),
+            )
+            .await;
+            return;
+        }
     }
     // Accepted first; the machine may be gone before the call returns.
     if write_message(
@@ -731,12 +839,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn logind_answers_only_yes_counts() {
-        // The busctl reply is exercised through the same shape; the
-        // parsing lives in logind_can, so check its contract via the
-        // plan-independent helper below.
-        assert_eq!(parse_logind_answer("s \"yes\""), Some(true));
-        assert_eq!(parse_logind_answer("s \"challenge\""), Some(false));
-        assert_eq!(parse_logind_answer("s \"no\""), Some(false));
+        assert_eq!(parse_logind_answer("s \"yes\""), Some(Ok(())));
+        assert_eq!(parse_logind_answer("s \"challenge\""), Some(Err(PowerFailure::PermissionDenied)));
+        assert_eq!(parse_logind_answer("s \"no\""), Some(Err(PowerFailure::PermissionDenied)));
+        // Hardware that cannot suspend or power off is unsupported,
+        // not a permission problem.
+        assert_eq!(parse_logind_answer("s \"na\""), Some(Err(PowerFailure::Unsupported)));
         assert_eq!(parse_logind_answer("unexpected"), None);
     }
 
@@ -794,6 +902,54 @@ mod tests {
         }
         let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         assert_eq!(fake.calls.lock().unwrap().as_slice(), &[PowerAction::Shutdown]);
+    }
+
+    #[tokio::test]
+    async fn a_preflight_that_outlives_its_deadline_is_refused_without_executing() {
+        use crate::{
+            config::{HostStore, PairedClient},
+            desktop::mock::MockDesktopBackend,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.paired_clients.push(PairedClient {
+            kind: deskpane_protocol::code::Kind::App,
+            client_id: "visitor".into(),
+            client_name: "Visitor".into(),
+            auth_token: "token".into(),
+            clipboard_enabled: false,
+            gamepad_enabled: false,
+            gamepad_revision: 0,
+            terminal_enabled: false,
+            file_transfer_enabled: false,
+            paired_at_unix: 1,
+        });
+        store.save_state(&state).unwrap();
+        let mut runtime = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), None);
+        let fake = Arc::new(FakePower::default());
+        *fake.preflight_delay.lock().unwrap() = Duration::from_secs(POWER_PREFLIGHT_TIMEOUT.as_secs() + 1);
+        runtime.power_executor = fake.clone() as Arc<dyn PowerExecutor>;
+        let runtime = Arc::new(runtime);
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let hello = deskpane_protocol::Hello {
+            client_id: "visitor".into(),
+            client_name: "Visitor".into(),
+            auth_token: "token".into(),
+            capabilities: deskpane_protocol::Capabilities { power: true, ..Default::default() },
+            session: Some(SessionRequest::Power { action: PowerAction::Shutdown }),
+        };
+        let began = Instant::now();
+        serve(&mut server, &runtime, &hello).await;
+        assert!(began.elapsed() < Duration::from_secs(POWER_PREFLIGHT_TIMEOUT.as_secs() + 3));
+        let message = tokio::time::timeout(Duration::from_secs(3), deskpane_protocol::read_message(&mut client))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let MessageBody::PowerResult(result) = message.body else { panic!("expected PowerResult, got {:?}", message.body) };
+        assert!(!result.accepted && result.reason.as_deref() == Some("power_failed"));
+        assert!(fake.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -875,5 +1031,21 @@ mod tests {
         let selected = select(&[veth, tailscale, real]);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].mac_address, "aa:bb:cc:dd:ee:32");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn shutdown_flags_force_others_and_reason_is_planned() {
+        use windows_sys::Win32::System::Shutdown::{
+            SHUTDOWN_FORCE_OTHERS, SHUTDOWN_FORCE_SELF, SHUTDOWN_POWEROFF, SHTDN_REASON_FLAG_PLANNED,
+        };
+        assert_ne!(SHUTDOWN_FLAGS & SHUTDOWN_POWEROFF, 0);
+        assert_ne!(SHUTDOWN_FLAGS & SHUTDOWN_FORCE_SELF, 0);
+        assert_ne!(SHUTDOWN_FLAGS & SHUTDOWN_FORCE_OTHERS, 0);
+        assert_ne!(SHUTDOWN_REASON & SHTDN_REASON_FLAG_PLANNED, 0);
+        assert_eq!(map_shutdown_result(0), Ok(()));
+        assert_eq!(map_shutdown_result(5), Err(PowerFailure::PermissionDenied));
+        assert_eq!(map_shutdown_result(1314), Err(PowerFailure::PermissionDenied));
+        assert_eq!(map_shutdown_result(1234), Err(PowerFailure::Failed));
     }
 }
