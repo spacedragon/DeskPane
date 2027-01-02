@@ -277,6 +277,53 @@ pub fn gamepad_row(
     )
 }
 
+/// Shared per-device VSync toggle for Settings and the in-session
+/// Control Center. macOS only: it controls whether new decoded frames
+/// wait for a refresh cycle or are submitted at once. Other platforms
+/// have no display-link gate to bypass.
+pub fn vsync_row(
+    controller: &Entity<AppController>,
+    surface: Surface,
+    cx: &App,
+) -> Div {
+    let dark = surface == Surface::Session;
+    let enabled = controller.read(cx).profile(surface).vsync;
+    let controller = controller.clone();
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(tr::vsync())
+                .child(
+                    div()
+                        .text_size(px(if dark { 11. } else { 12. }))
+                        .text_color(rgb(if dark { 0xA1A1AA } else { tokens::MUTED_FG }))
+                        .child(tr::vsync_hint()),
+                ),
+        )
+        .child(
+            Switch::new("vsync")
+                .accessibility_label(tr::vsync())
+                .checked(enabled)
+                .color(rgb(0x3B82F6))
+                .on_change(move |checked, _, cx| {
+                    let on = *checked;
+                    controller.update(cx, |ctrl, cx| {
+                        ctrl.edit_profile(surface, |p| p.vsync = on);
+                        cx.notify();
+                    });
+                }),
+        )
+}
+
 fn office_chroma_444_switch(
     surface: Surface,
     state: &crate::model::chroma::ChromaDisplayState,
