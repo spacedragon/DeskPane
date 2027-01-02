@@ -521,7 +521,7 @@ fn apply(
 }
 
 /// Puts DeskPane's display in `layout`, see `Backend::set_layout`.
-pub fn set_layout(instance_id: &str, layout: VirtualDisplayLayout) -> Result<(), Failure> {
+pub fn set_layout(instance_id: &str, layout: VirtualDisplayLayout, primary: Option<&str>) -> Result<(), Failure> {
     let ours = |paths: &[DISPLAYCONFIG_PATH_INFO]| {
         paths
             .iter()
@@ -531,7 +531,29 @@ pub fn set_layout(instance_id: &str, layout: VirtualDisplayLayout) -> Result<(),
     if matches!(layout, VirtualDisplayLayout::Replace | VirtualDisplayLayout::ReplaceOnly) {
         let (paths, modes) = query_plain()?;
         let ours = ours(&paths)?;
-        return apply(plan_replace_primary(&paths, &modes, ours)?, set_plain);
+        let target = if layout == VirtualDisplayLayout::ReplaceOnly {
+            let invalid = || Failure::new(reason::REPLACE_UNAVAILABLE, "cannot identify a unique original primary");
+            let path = primary.filter(|p| !p.is_empty()).ok_or_else(invalid)?;
+            let mut found = None;
+            for (i, p) in paths.iter().enumerate() {
+                if i == ours || !read_monitor_path(p)?.eq_ignore_ascii_case(path) {
+                    continue;
+                }
+                if found.replace(i).is_some() {
+                    return Err(invalid());
+                }
+            }
+            Some(found.ok_or_else(invalid)?)
+        } else {
+            None
+        };
+        let plan = plan_replace_primary(&paths, &modes, ours, target)?;
+        tracing::info!(
+            ?layout, active = paths.len(), kept = plan.0.len(), matched = target.is_some(),
+            ours_primary = source_rect(&paths[ours], &modes).is_some_and(|(x, y, _, _)| (x, y) == (0, 0)),
+            "virtual display replacement plan"
+        );
+        return apply(plan, set_plain);
     }
     let (mut paths, mut modes) = query_active()?;
     let ours = ours(&paths)?;
@@ -542,8 +564,8 @@ pub fn set_layout(instance_id: &str, layout: VirtualDisplayLayout) -> Result<(),
 }
 
 /// A configuration with `ours` as the primary display at `(0, 0)` in its
-/// present mode. Turns off only the original primary display (and any path
-/// showing the same picture as that primary), keeping unrelated secondary
+/// present mode. An explicit target removes only that path. Legacy Replace
+/// removes the current primary and its clones, keeping unrelated secondary
 /// displays and third-party virtual displays untouched with their own modes.
 ///
 /// With a single physical monitor this emits only `ours` with source mode 0
@@ -552,6 +574,7 @@ fn plan_replace_primary(
     paths: &[DISPLAYCONFIG_PATH_INFO],
     modes: &[DISPLAYCONFIG_MODE_INFO],
     ours_idx: usize,
+    target_idx: Option<usize>,
 ) -> Result<Config, Failure> {
     let mode = |index: usize, kind| {
         modes
@@ -570,19 +593,19 @@ fn plan_replace_primary(
     let mut out_paths = vec![own_path];
     let mut out_modes = vec![own_source, own_target];
 
-    let primary_idx = paths
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != ours_idx)
-        .find(|(_, p)| source_rect(p, modes).is_some_and(|(x, y, _, _)| (x, y) == (0, 0)))
-        .map(|(i, _)| i);
+    let primary_idx = target_idx.or_else(|| {
+        paths.iter().enumerate()
+            .filter(|(i, _)| *i != ours_idx)
+            .find(|(_, p)| source_rect(p, modes).is_some_and(|(x, y, _, _)| (x, y) == (0, 0)))
+            .map(|(i, _)| i)
+    });
 
     for (i, p) in paths.iter().enumerate() {
         if i == ours_idx {
             continue;
         }
         if let Some(prim) = primary_idx {
-            if i == prim || same_picture(p, &paths[prim], modes) {
+            if i == prim || (target_idx.is_none() && same_picture(p, &paths[prim], modes)) {
                 continue;
             }
         }
@@ -612,7 +635,7 @@ fn plan_replace_primary(
 /// A configuration with `ours` as the only display, in its present mode.
 /// Displays that are not mentioned are turned off.
 fn plan_replace(ours: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Result<Config, Failure> {
-    plan_replace_primary(std::slice::from_ref(ours), modes, 0)
+    plan_replace_primary(std::slice::from_ref(ours), modes, 0, None)
 }
 
 /// What `Output` does not say about a display, to put it back. Kept without
@@ -922,9 +945,9 @@ impl Backend for WindowsBackend {
         Ok(())
     }
 
-    fn set_layout(&mut self, layout: VirtualDisplayLayout) -> Result<(), Failure> {
+    fn set_layout(&mut self, layout: VirtualDisplayLayout, primary: Option<&str>) -> Result<(), Failure> {
         let owned = self.ownership()?;
-        set_layout(&owned.instance_id, layout)
+        set_layout(&owned.instance_id, layout, primary)
     }
 
     fn add_mode(&mut self, mode: DisplayMode) -> Result<bool, Failure> {
@@ -1249,12 +1272,29 @@ mod tests {
         p_ours.targetInfo.Anonymous.modeInfoIdx = 4;
         p_ours.sourceInfo.Anonymous.modeInfoIdx = 5;
         let modes: Vec<_> = m_main.into_iter().chain(m_sec).chain(m_ours).collect();
-        let (paths, planned) = plan_replace_primary(&[p_main, p_sec, p_ours], &modes, 2).unwrap();
+        let (paths, planned) = plan_replace_primary(&[p_main, p_sec, p_ours], &modes, 2, None).unwrap();
         assert_eq!(paths.len(), 2, "only original primary is turned off");
         assert_eq!(planned.len(), 4, "source and target mode for ours and secondary");
         assert_eq!(source_rect(&paths[0], &planned), Some((0, 0, 2560, 1440)), "ours is main");
         assert_eq!(source_rect(&paths[1], &planned), Some((3840, 0, 1920, 1080)), "secondary untouched");
         assert!(same_luid(paths[1].targetInfo.adapterId, luid(3)) && paths[1].targetInfo.id == 777);
+    }
+
+    #[test]
+    fn replacing_by_identity_skips_the_displaced_primary_only() {
+        let (main, m_main) = plain(1, 520, -2560, 2560, 1440);
+        let (mut secondary, m_sec) = plain(3, 777, 3840, 1920, 1080);
+        let (mut ours, m_ours) = plain(2, 256, 0, 3840, 2160);
+        secondary.targetInfo.Anonymous.modeInfoIdx = 2;
+        secondary.sourceInfo.Anonymous.modeInfoIdx = 3;
+        ours.targetInfo.Anonymous.modeInfoIdx = 4;
+        ours.sourceInfo.Anonymous.modeInfoIdx = 5;
+        let modes: Vec<_> = m_main.into_iter().chain(m_sec).chain(m_ours).collect();
+        let (paths, planned) = plan_replace_primary(&[main, secondary, ours], &modes, 2, Some(0)).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(source_rect(&paths[0], &planned), Some((0, 0, 3840, 2160)));
+        assert_eq!(source_rect(&paths[1], &planned), Some((3840, 0, 1920, 1080)));
+        assert_eq!(paths[1].targetInfo.id, 777);
     }
 
     #[test]

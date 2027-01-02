@@ -4,7 +4,7 @@ use super::*;
 use crate::bridge::{NativeBridge, VideoDeviceInfo, VideoSignalSnapshot};
 use crate::model::{
     state::{ControlState as Mode, HostLink, VideoSignal, VideoSourcePreference, VideoSourceRouter},
-    store::{ClientPrefsStore, PairingStore},
+    store::PairingStore,
 };
 use crate::transport::client::shared_runtime;
 use crate::ui::{controller::{AppController, TextEvents}, preferences::Surface};
@@ -81,11 +81,37 @@ impl Wire {
         c.set_clipboard_sync("host", enabled);
         assert_eq!(self.flush(c), [MessageBody::ClipboardToggle(ClipboardToggle { enabled })]);
         if enabled {
-            shared_runtime().block_on(crate::ui::controller::tests::wait_for_clipboard_grant(
-                &self.host.runtime, &mut self.session,
-            ));
-            assert!(self.exchange([]).is_empty(), "reopening replayed an old copy");
+            self.wait_for_grant();
         }
+    }
+
+    fn wait_for_grant(&mut self) {
+        shared_runtime().block_on(crate::ui::controller::tests::wait_for_clipboard_grant(
+            &self.host.runtime, &mut self.session,
+        ));
+        assert!(self.exchange([]).is_empty(), "reopening replayed an old copy");
+    }
+
+    fn saved_on_host(&self) -> bool {
+        let state = self.host.runtime.store.load_state().unwrap();
+        assert!(state.control_enabled && !state.clipboard_blocked);
+        state.paired_clients[0].clipboard_enabled
+    }
+
+    #[track_caller]
+    fn assert_withdrawn(&self) {
+        // The FIFO barrier proves delivery. Revocation must already be effective,
+        // but the Host saves it on a separate task, even after the session closes.
+        shared_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                assert!(!self.host.runtime.state.lock().await.paired_clients[0].clipboard_enabled);
+                let mut poll = tokio::time::interval(Duration::from_millis(5));
+                loop {
+                    poll.tick().await;
+                    if !self.saved_on_host() { break; }
+                }
+            }).await.expect("Host did not persist the device withdrawal");
+        });
     }
 
     fn event(&self, c: &AppController, frame: MessageBody) -> HostClientEvent {

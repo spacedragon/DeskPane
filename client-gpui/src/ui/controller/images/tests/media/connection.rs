@@ -709,28 +709,44 @@ fn display_edits_hold_a_close_through_an_idless_failure() {
 
 #[test]
 fn display_edits_accept_headless_extend_when_a_monitor_returns_during_setup() {
-    use deskpane_protocol::VirtualDisplayLayout::{Extend, ReplaceOnly};
-    for legacy in [false, true] {
+    use deskpane_protocol::VirtualDisplayLayout::{Extend, Mirror, ReplaceOnly};
+    for (layout, legacy) in [(Mirror, false), (Mirror, true), (ReplaceOnly, false), (ReplaceOnly, true)] {
         offline(|c, cx, _| {
             let (mut vd, mock) = display_edit_session(c, cx);
             let event = |status| HostClientEvent::VirtualDisplayStatus(1, status);
             let mut old = vd.current();
             if legacy { old.requested_layout = None; }
-            c.set_virtual_display_layout_for("host", ReplaceOnly);
+            c.set_virtual_display_layout_for("host", layout);
             c.set_virtual_display_enabled("host", false);
             let req = one_display_request(c);
             c.handle_host_event(event(old.clone()), cx);
             assert!(c.host_client.memory_sent().is_empty());
             {
                 let mut state = mock.state();
-                state.monitor_after_mode = state.physical.pop();
+                // Losing the only physical monitor makes our output primary.
+                // The returning monitor joins it as a secondary display.
+                let ours = state.ours.as_mut().unwrap();
+                (ours.primary, ours.x) = (true, 0);
+                let mut monitor = state.physical.pop().unwrap();
+                (monitor.primary, monitor.x) = (false, -(monitor.width as i32));
+                state.monitor_after_mode = Some(monitor);
             }
-            let mut ack = vd.request_in("client", 1, req.mode, req.layout, Instant::now());
+            assert_eq!(req.layout, layout);
+            // Current Hosts can still extend a headless mirror. Older Hosts
+            // also extended an explicit replacement and echoed the request.
+            let mut ack = if layout == ReplaceOnly {
+                let mut status = vd.request_in("client", 1, req.mode, Extend, Instant::now());
+                status.requested_layout = Some(layout);
+                status
+            } else {
+                vd.request_in("client", 1, req.mode, req.layout, Instant::now())
+            };
+            assert_eq!(ack.state, deskpane_protocol::VirtualDisplayState::Active, "{ack:?}");
             // The old and new reports have identical modes and final layouts.
             assert_eq!(ack.requested, old.requested);
             assert_eq!(ack.layout, Some(Extend));
             assert_eq!(old.requested_layout, (!legacy).then_some(Extend));
-            assert_eq!(ack.requested_layout, Some(ReplaceOnly));
+            assert_eq!(ack.requested_layout, Some(layout));
             assert!(!ack.alone);
             if legacy { ack.requested_layout = None; }
             c.handle_host_event(event(ack.clone()), cx);
@@ -927,7 +943,8 @@ fn reconnecting_repeats_a_local_close_before_control() {
                 let frames = link.take_control_in_silence(&what);
                 assert_eq!(frames[0], off(), "{what}");
                 assert_eq!(frames.iter().filter(|f| matches!(f, MessageBody::ClipboardToggle(_))).count(), 1);
-                assert!(!link.saved_on_host() && !c.access.lease.permitted(), "{what}");
+                assert!(!c.access.lease.permitted(), "{what}");
+                link.wire.assert_withdrawn();
 
                 // Turning it on here is what brings text back. The open one
                 // needs no further policy exchange.
@@ -935,7 +952,8 @@ fn reconnecting_repeats_a_local_close_before_control() {
                     c.set_clipboard_sync("host", true);
                     let on = link.next();
                     assert_eq!(on, MessageBody::ClipboardToggle(ClipboardToggle { enabled: true }));
-                    link.wire.exchange([on]);
+                    assert!(link.wire.exchange([on]).is_empty());
+                    link.wire.wait_for_grant();
                     assert!(link.saved_on_host() && c.access.lease.permitted(), "{what}");
                     assert_eq!(link.copy_on_host("wanted"), ["wanted"], "{what}");
                     c.set_clipboard_sync("host", false);
@@ -980,7 +998,7 @@ fn a_close_that_could_not_be_saved_survives_a_reconnect() {
         let (mut link, welcome) = net.accept(c, cx, Host::new(), 120_000);
         assert!(welcome.clipboard_enabled && link.saved_on_host());
         assert_eq!(link.take_control_in_silence("unsaved close")[0], off());
-        assert!(!link.saved_on_host());
+        link.wire.assert_withdrawn();
 
         // Only the unsaved close is remembered, not a later choice.
         let saved = || PairingStore::new(folder.join("hosts")).load().hosts[0].clipboard_enabled;

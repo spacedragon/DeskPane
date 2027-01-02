@@ -34,6 +34,8 @@ pub mod display {
         pub fn request(self) {
             match self {}
         }
+        pub fn set_unsynced_video(self, _unsynced: bool) {}
+    pub fn set_frame_rate_range_for_hz(self, _hz: u32) {}
     }
 
     pub enum SurfaceEvent {

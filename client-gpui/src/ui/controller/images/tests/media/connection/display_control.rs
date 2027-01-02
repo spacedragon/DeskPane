@@ -310,11 +310,18 @@ fn desktop_cursor_follows_presented_pixels_across_auto_scene_changes() {
             c.shared_video.frame_wakeup_tx.clone(),
         ).unwrap();
         late(SurfaceEvent::Committed);
+        // Changing the release policy must not promote a submission to a
+        // presentation or retire the cursor on the picture still on screen.
+        assert!(c.vsync_enabled());
+        c.edit_profile(Surface::Session, |p| p.vsync = false);
+        assert!(!c.vsync_enabled());
         check(c, RemoteOnly, false);
         c.stream.draw_without_window(tag(7, 4, true));
         c.handle_host_event(running(LocalSynced), cx);
         check(c, RemoteOnly, true);
         c.handle_host_event(HostClientEvent::SceneChanged(Scene::Office), cx);
+        c.edit_profile(Surface::Session, |p| p.vsync = true);
+        assert!(c.vsync_enabled());
         check(c, LocalSynced, true);
         c.stream.draw_without_window(tag(7, 5, false));
         let now = crate::bridge::NativeBridge::mach_now_ns() as f64 / 1e9;

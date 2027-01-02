@@ -2015,6 +2015,19 @@ impl MainWindowView {
                                             cx,
                                         )),
                                 )
+                                .when(cfg!(target_os = "macos"), |card| {
+                                    card.child(
+                                        div()
+                                            .pt(px(10.))
+                                            .border_t_1()
+                                            .border_color(rgb(tokens::BORDER_SUBTLE))
+                                            .child(preferences::vsync_row(
+                                                &self.controller,
+                                                Surface::Settings,
+                                                cx,
+                                            )),
+                                    )
+                                })
                             })
                             .child(self.volume_controls(cx)),
                     )

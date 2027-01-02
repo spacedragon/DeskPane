@@ -58,6 +58,7 @@ impl AppController {
         self.forward_system_shortcuts = p.forward_shortcuts;
         self.relative_mouse_mode = p.relative_mouse;
         self.auto_reconnect = p.auto_reconnect;
+        self.sync_video_presentation();
         self.sync_native_control_hooks();
     }
 

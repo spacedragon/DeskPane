@@ -741,6 +741,11 @@ pub struct VideoPacingQueue<T> {
     slot: Option<Instant>,
     /// Newest frame between two slots. Shown if nothing follows it.
     spare: Option<PacedVideoFrame<T>>,
+    /// DeskPane modification. With VSync off, frames are not thinned to
+    /// refresh slots or held back as spares; they release at their hold
+    /// expiry (`pop_due`), keeping the audio-sync hold but not the
+    /// refresh quantization.
+    unsynced: bool,
 }
 
 impl<T> Default for VideoPacingQueue<T> {
@@ -752,12 +757,16 @@ impl<T> Default for VideoPacingQueue<T> {
             arrivals: VecDeque::with_capacity(ARRIVALS),
             slot: None,
             spare: None,
+            unsynced: false,
         }
     }
 }
 
 /// Measures a rate over at least 130 ms at 120 fps.
 const ARRIVALS: usize = 16;
+/// Hard bound on held frames. At this depth, intermediate frames are
+/// merged away instead of letting a no-draw burst retain every buffer.
+const MAX_PACED_QUEUE: usize = 128;
 
 impl<T> VideoPacingQueue<T> {
     pub fn set_refresh(&mut self, refresh: Duration) {
@@ -765,16 +774,49 @@ impl<T> VideoPacingQueue<T> {
         self.slot = None;
     }
 
-    /// Above 60 fps or 60 Hz the longest hold needs more frames. Releasing
-    /// them early instead would lose the sync with the sound. The rest holds
-    /// the surplus that arrives before the rate of a stream is known.
-    fn capacity(&self) -> usize {
-        let hz = 1. / self.refresh.as_secs_f64();
-        if self.slot.is_none() && hz < 61. {
-            return MAX_PACED_VIDEO_FRAMES;
+    /// Enables or disables unsynced release. Enabling promotes any held
+    /// spare into the queue. Returns true only when the deadline task
+    /// needs to take over a nonempty queue from the display link.
+    pub fn set_unsynced(&mut self, unsynced: bool) -> bool {
+        let enabling = unsynced && !self.unsynced;
+        if enabling {
+            if let Some(spare) = self.spare.take() {
+                self.queue.push_back(spare);
+            }
+            self.slot = None;
         }
-        ((MAX_MEDIA_VIDEO_HOLD_MS / 1e3 * hz).ceil() as usize + ARRIVALS / 2)
-            .max(MAX_PACED_VIDEO_FRAMES)
+        self.unsynced = unsynced;
+        enabling && !self.queue.is_empty()
+    }
+
+    /// Whether the front frame's hold has expired.
+    pub fn has_due(&self, now: Instant) -> bool {
+        self.queue.front().is_some_and(|front| front.release_at <= now)
+    }
+
+    /// The arrival interval implied by recent arrivals, or the display
+    /// refresh when too few arrivals have been seen to estimate one.
+    fn arrival_interval(&self) -> Duration {
+        if self.arrivals.len() >= 2 {
+            let span = self.arrivals.back().unwrap()
+                .saturating_duration_since(*self.arrivals.front().unwrap());
+            return span / (self.arrivals.len() - 1) as u32;
+        }
+        self.refresh
+    }
+
+    /// Frames that can be in flight for `hold_ms` at the arrival rate.
+    /// A fixed bound evicts the front before its hold expires whenever
+    /// hold * rate exceeds it (for example 100 ms at 90 fps needs 10
+    /// frames, not the old fixed 8), so the bound follows the hold.
+    fn capacity_for(&self, hold_ms: f64) -> usize {
+        let interval_ms = self.arrival_interval().as_secs_f64() * 1_000.0;
+        let needed = if interval_ms > 0.0 {
+            (hold_ms / interval_ms).ceil() as usize + ARRIVALS / 2
+        } else {
+            MAX_PACED_VIDEO_FRAMES
+        };
+        needed.max(MAX_PACED_VIDEO_FRAMES).min(MAX_PACED_QUEUE)
     }
 
     /// Applies the same spacing to what arrived before the rate was known.
@@ -805,11 +847,17 @@ impl<T> VideoPacingQueue<T> {
     }
 
     pub fn len(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.spare.is_some())
     }
 
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty() && self.spare.is_none()
+    }
+
+    /// Only synchronized playback needs refresh ticks to drain the queue.
+    /// Unsynced playback notifies the window when the next hold expires.
+    pub fn needs_animation_frame(&self) -> bool {
+        !self.unsynced && !self.is_empty()
     }
 
     pub fn dropped_overflow(&self) -> u64 {
@@ -849,9 +897,13 @@ impl<T> VideoPacingQueue<T> {
         };
         // Thin before queueing, evenly and at one frame per refresh. Otherwise
         // surplus frames fill the queue and everything behind them gets late.
-        if self.surplus(now) {
+        // Unsynced frames skip thinning: they release at hold expiry.
+        // Arrivals are still tracked so the capacity follows the rate.
+        let faster = self.surplus(now);
+        if !self.unsynced && faster {
             let slot = self.slot.unwrap_or_else(|| self.thin());
             if adjusted_release + self.refresh / 32 < slot {
+                self.make_room_for_newest();
                 self.spare = Some(item);
                 return;
             }
@@ -861,11 +913,27 @@ impl<T> VideoPacingQueue<T> {
             self.slot = None;
         }
         self.spare = None;
-        while self.queue.len() >= self.capacity() {
+        // Evict only a front frame whose hold has already expired, and
+        // only once the queue exceeds what this hold needs. An undue
+        // front is never dropped to make room: it is due within the hold
+        // and a later wake or draw will release it.
+        while self.queue.len() >= self.capacity_for(clamped_ms)
+            && self.queue.front().is_some_and(|front| front.release_at <= now)
+        {
             self.queue.pop_front();
             self.dropped_overflow = self.dropped_overflow.saturating_add(1);
         }
+        self.make_room_for_newest();
         self.queue.push_back(item);
+    }
+
+    // The newest frame occupies one slot whether queued or held as a
+    // spare. Preserve the earliest deadline by dropping an intermediate.
+    fn make_room_for_newest(&mut self) {
+        if self.queue.len() >= MAX_PACED_QUEUE {
+            self.queue.remove(1);
+            self.dropped_overflow = self.dropped_overflow.saturating_add(1);
+        }
     }
 
     /// Select once per draw, never once per decoder wakeup. Quantize the
@@ -892,31 +960,33 @@ impl<T> VideoPacingQueue<T> {
         }
         // A 150 ms target can exceed the surface budget.
         // Release at capacity instead of evicting every frame before its due time.
-        if self.queue.front()?.release_at > near && self.queue.len() < self.capacity() {
+        if self.queue.front()?.release_at > near
+            && self.queue.len() < self.capacity_for(MAX_MEDIA_VIDEO_HOLD_MS)
+        {
             return None;
         }
         let item = self.queue.pop_front()?;
         Some((item.frame, now.saturating_duration_since(item.enqueued_at).as_secs_f64() * 1_000.))
     }
 
-    /// Pops the newest frame whose `release_at <= now`, discarding any older overdue frames.
-    /// Returns `(frame, actual_hold_ms)` if a frame is ready now.
+    /// Pops the newest frame whose `release_at <= now` and discards any
+    /// older due frames. Returns `(frame, actual_hold_ms)` if a frame is
+    /// ready now. Frames whose hold has not expired are never touched:
+    /// under backpressure the queue therefore holds only undue frames
+    /// and the next pop stays within about one hold of the newest
+    /// arrival, instead of draining oldest-first and lagging without
+    /// bound. One pop per call, so a due wake per release still
+    /// releases every frame when draws keep up.
     pub fn pop_due(&mut self, now: Instant) -> Option<(T, f64)> {
-        let mut ready: Option<PacedVideoFrame<T>> = None;
-        while let Some(front) = self.queue.front() {
-            if front.release_at <= now {
-                ready = self.queue.pop_front();
-            } else {
-                break;
-            }
+        let mut due: Option<PacedVideoFrame<T>> = None;
+        while self.queue.front().is_some_and(|front| front.release_at <= now) {
+            due = self.queue.pop_front();
         }
-        ready.map(|item| {
-            let held_ms = now
-                .saturating_duration_since(item.enqueued_at)
-                .as_secs_f64()
-                * 1000.0;
-            (item.frame, held_ms)
-        })
+        let item = due?;
+        Some((
+            item.frame,
+            now.saturating_duration_since(item.enqueued_at).as_secs_f64() * 1_000.0,
+        ))
     }
 
     /// Immediately flushes the queue and returns the freshest held frame (used on fast Game switch).
@@ -935,6 +1005,97 @@ impl<T> VideoPacingQueue<T> {
     /// Returns the next scheduled wakeup instant if a future frame is waiting.
     pub fn next_release_at(&self) -> Option<Instant> {
         self.queue.front().map(|f| f.release_at)
+    }
+}
+
+/// Bounded retry state for the pacer due-wake task. The backoff is
+/// bound to the front frame of the last unsuccessful attempt: it is
+/// reset as soon as that front changes or the queue clears, and it
+/// grows only once per attempt when the front is still due, so the
+/// task yields instead of polling. A generation (epoch) change
+/// cancels a pending attempt.
+#[derive(Default)]
+pub struct DueWakeRetry {
+    failures: u32,
+    not_before: Option<Instant>,
+    generation: Option<Option<u32>>,
+    /// Front deadline of the last attempt not yet checked for progress.
+    attempt_front: Option<Instant>,
+    /// Whether an attempt is waiting to be checked at the next observe.
+    attempt_pending: bool,
+}
+
+impl DueWakeRetry {
+    /// Arms for `generation`. Returns false when the generation
+    /// changed since the last arm, cancelling the pending attempt and
+    /// resetting the retry state.
+    pub fn arm(&mut self, generation: Option<u32>) -> bool {
+        if self.generation.is_some_and(|armed| armed != generation) {
+            self.failures = 0;
+            self.not_before = None;
+            self.attempt_front = None;
+            self.attempt_pending = false;
+            self.generation = Some(generation);
+            return false;
+        }
+        self.generation = Some(generation);
+        true
+    }
+
+    /// Minimum extra wait imposed by a previous no-progress attempt.
+    pub fn floor(&self, now: Instant) -> Duration {
+        self.not_before
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    /// Checks the queue state after a sleep, before the next attempt.
+    /// A changed or cleared front resets the backoff immediately; an
+    /// unchanged front records one no-progress step per attempt,
+    /// never more. Returns the backoff floor for the next wait.
+    pub fn observe(&mut self, now: Instant, next_release: Option<Instant>, empty: bool) -> Duration {
+        if let Some(front) = self.attempt_front {
+            if next_release != Some(front) || empty {
+                self.failures = 0;
+                self.not_before = None;
+                self.attempt_front = None;
+                self.attempt_pending = false;
+            } else if self.attempt_pending {
+                self.attempt_pending = false;
+                self.failures = self.failures.saturating_add(1).min(4);
+                self.not_before =
+                    Some(now + Duration::from_millis(25 * (1u64 << (self.failures - 1))));
+            }
+        }
+        self.not_before
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    /// Records an attempt against `front`, to be checked by the next
+    /// [`Self::observe`].
+    pub fn record_attempt(&mut self, front: Option<Instant>) {
+        self.attempt_front = front;
+        self.attempt_pending = true;
+    }
+}
+
+/// How long the independent due-wake task sleeps before checking again.
+/// Idle or synced queues poll slowly; a future release sleeps until it;
+/// an already-due frame retries after a short interval instead of
+/// spinning while power or thermal limits defer its draw.
+pub fn due_wake_wait(
+    unsynced: bool,
+    empty: bool,
+    next_release: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    if !unsynced || empty {
+        return Duration::from_millis(250);
+    }
+    match next_release {
+        // The caller races this against an enqueue signal, so waiting
+        // the full interval is safe and does not overshoot the release.
+        Some(at) if at > now => at.saturating_duration_since(now).max(Duration::from_millis(1)),
+        _ => Duration::from_millis(25),
     }
 }
 
@@ -1153,8 +1314,10 @@ mod tests {
         for seq in 1..=12u32 {
             q.push(seq, 1, t0 + Duration::from_millis(seq as u64 * 16), 80.0);
         }
-        assert_eq!(q.len(), MAX_PACED_VIDEO_FRAMES);
-        assert_eq!(q.dropped_overflow(), 4);
+        // An 80 ms hold at a 16 ms arrival interval needs 5 frames plus
+        // headroom, so all 12 fit and none is evicted before its hold.
+        assert_eq!(q.len(), 12);
+        assert_eq!(q.dropped_overflow(), 0);
 
         // Epoch change drops stale epoch frames cleanly
         q.retain_epoch(2);
@@ -1165,5 +1328,437 @@ mod tests {
         let (frame, held_ms) = q.pop_due(t0 + Duration::from_millis(55)).unwrap();
         assert_eq!(frame, 100);
         assert!(held_ms >= 50.0);
+    }
+
+    #[test]
+    fn unsynced_pacing_keeps_frames_and_releases_at_hold_expiry() {
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        // Arrive faster than the 60 Hz refresh; synced pacing would thin
+        // these to one per refresh and park the rest as spares.
+        for seq in 1..=8u32 {
+            q.push(seq, 1, t0 + Duration::from_millis(seq as u64 * 2), 10.0);
+        }
+        assert_eq!(q.len(), 8);
+        assert!(!q.has_due(t0 + Duration::from_millis(10)));
+        assert!(q.has_due(t0 + Duration::from_millis(12)));
+        // The hold still applies: nothing due before it expires.
+        assert!(q.pop_due(t0 + Duration::from_millis(11)).is_none());
+        // All eight are due at t0+26: the newest is presented and the
+        // older due frames are coalesced, not kept for later draws.
+        let (frame, _) = q.pop_due(t0 + Duration::from_millis(26)).unwrap();
+        assert_eq!(frame, 8);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn only_synchronized_holds_request_continuous_animation() {
+        let mut q = VideoPacingQueue::default();
+        let t = Instant::now();
+        assert!(!q.needs_animation_frame());
+        q.push(1, 1, t, 30.0);
+        assert!(q.needs_animation_frame());
+        assert!(q.set_unsynced(true));
+        assert!(!q.needs_animation_frame());
+        assert_eq!(q.next_release_at(), Some(t + Duration::from_millis(30)));
+        assert!(!q.set_unsynced(false));
+        assert!(q.needs_animation_frame());
+        assert_eq!(q.pop_for_display(t + Duration::from_millis(30)).unwrap().0, 1);
+        assert!(!q.needs_animation_frame());
+    }
+
+    #[test]
+    fn a_spare_counts_toward_the_limit_before_and_after_a_live_switch() {
+        let mut q = VideoPacingQueue::default();
+        q.set_refresh(Duration::from_millis(1));
+        let t = Instant::now();
+        for seq in 0..256 {
+            q.push(seq, 1, t + Duration::from_micros(seq * 500), 150.0);
+            assert!(q.len() <= MAX_PACED_QUEUE);
+        }
+        assert_eq!(q.spare.as_ref().unwrap().frame, 255);
+        assert_eq!(q.len(), MAX_PACED_QUEUE);
+        assert_eq!(q.dropped_overflow(), 1);
+        assert!(q.set_unsynced(true));
+        assert!(!q.set_unsynced(true));
+        assert_eq!(q.len(), MAX_PACED_QUEUE);
+        assert_eq!(q.dropped_overflow(), 1);
+        assert_eq!(q.pop_due(t + Duration::from_millis(150)).unwrap().0, 0);
+        assert_eq!(q.pop_due(t + Duration::from_millis(280)).unwrap().0, 255);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn enabling_unsynced_promotes_a_held_spare() {
+        let mut q = VideoPacingQueue::default();
+        let t0 = Instant::now();
+        for seq in 1..=20u32 {
+            q.push(seq, 1, t0 + Duration::from_millis(seq as u64 * 2), 100.0);
+        }
+        assert!(!q.is_empty());
+        q.set_unsynced(true);
+        let (frame, _) = q.pop_due(t0 + Duration::from_millis(200)).unwrap();
+        assert_eq!(frame, 20);
+    }
+
+    #[test]
+    fn sustained_90fps_100ms_hold_releases_every_frame_with_due_wakes() {
+        // The reported regression: 60 Hz display, 90 fps input, 100 ms
+        // hold, two seconds. The old fixed capacity of 8 evicted 172 of
+        // 180 undue frames and left 0 to release.
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        let mut released: Vec<u32> = Vec::new();
+        // One due wake per release, as the independent task fires:
+        // push arrivals up to each release, then pop exactly once.
+        let mut next = 1u32;
+        let mut releasing = 1u32;
+        while releasing <= 180 {
+            let release = t0 + Duration::from_micros(u64::from(releasing) * 11_111 + 100_000);
+            while next <= 180 && t0 + Duration::from_micros(u64::from(next) * 11_111) <= release {
+                q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 11_111), 100.0);
+                next += 1;
+            }
+            if let Some((frame, _)) = q.pop_due(release) {
+                released.push(frame);
+            }
+            releasing += 1;
+        }
+        assert_eq!(released.len(), 180);
+        assert_eq!(released, (1..=180u32).collect::<Vec<_>>());
+        assert_eq!(q.dropped_overflow(), 0);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn sustained_120fps_120ms_hold_releases_every_frame_over_four_seconds() {
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        let mut released: Vec<u32> = Vec::new();
+        let mut next = 1u32;
+        let mut releasing = 1u32;
+        while releasing <= 480 {
+            let release = t0 + Duration::from_micros(u64::from(releasing) * 8_333 + 120_000);
+            while next <= 480 && t0 + Duration::from_micros(u64::from(next) * 8_333) <= release {
+                q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 8_333), 120.0);
+                next += 1;
+            }
+            if let Some((frame, _)) = q.pop_due(release) {
+                released.push(frame);
+            }
+            releasing += 1;
+        }
+        assert_eq!(released, (1..=480u32).collect::<Vec<_>>());
+        assert_eq!(q.dropped_overflow(), 0);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn backpressure_coalesces_due_frames_and_bounds_tail_latency() {
+        // Draws only at 60 Hz while input runs at 120 fps. Expired
+        // frames merge into the newest due one; undue frames are kept,
+        // so the last frame is never more than about one hold late.
+        for (hold_ms, max_held_ms_bound) in [(40.0, 60.0), (120.0, 140.0)] {
+            let mut q = VideoPacingQueue::default();
+            q.set_unsynced(true);
+            let t0 = Instant::now();
+            let mut next = 1u32;
+            let mut draw_at = t0 + Duration::from_micros(16_667);
+            let mut max_held_ms = 0.0f64;
+            let mut max_depth = 0usize;
+            while draw_at <= t0 + Duration::from_secs(2) {
+                while next <= 240 && t0 + Duration::from_micros(u64::from(next) * 8_333) <= draw_at {
+                    q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 8_333), hold_ms);
+                    next += 1;
+                    max_depth = max_depth.max(q.len());
+                }
+                if let Some((_, held_ms)) = q.pop_due(draw_at) {
+                    max_held_ms = max_held_ms.max(held_ms);
+                }
+                draw_at += Duration::from_micros(16_667);
+            }
+            assert!(
+                max_held_ms <= max_held_ms_bound,
+                "hold {hold_ms}: max held {max_held_ms} ms"
+            );
+            assert_eq!(q.dropped_overflow(), 0);
+            // Depth stays within what one hold needs at 120 fps.
+            assert!(max_depth <= 32, "hold {hold_ms}: depth {max_depth}");
+            // Push the last arrivals the draw loop did not reach.
+            while next <= 240 {
+                q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 8_333), hold_ms);
+                next += 1;
+            }
+            // Tail: remaining frames are undue and release in order as
+            // due wakes fire, each within about one hold.
+            let mut tail_held_ms = 0.0f64;
+            let mut tail_count = 0usize;
+            let mut last_frame = 0u32;
+            while !q.is_empty() {
+                let release = q.next_release_at().unwrap();
+                let (frame, held_ms) = q.pop_due(release).unwrap();
+                assert!(frame > last_frame);
+                last_frame = frame;
+                tail_count += 1;
+                tail_held_ms = tail_held_ms.max(held_ms);
+            }
+            assert!(
+                tail_held_ms <= max_held_ms_bound + 1.0,
+                "hold {hold_ms}: tail held {tail_held_ms} ms"
+            );
+            assert_eq!(last_frame, 240);
+            assert!(tail_count > 0);
+        }
+    }
+
+    #[test]
+    fn a_burst_coalesces_only_expired_frames() {
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        // An 18-frame burst at 120 fps, then one draw 150 ms in.
+        for seq in 1..=18u32 {
+            q.push(seq, 1, t0 + Duration::from_micros(u64::from(seq) * 8_333), 100.0);
+        }
+        let (frame, _) = q.pop_due(t0 + Duration::from_millis(150)).unwrap();
+        assert_eq!(frame, 6);
+        // Frames 7..=18 are still inside their hold and are kept.
+        assert_eq!(q.len(), 12);
+        assert_eq!(q.dropped_overflow(), 0);
+        let (frame, _) = q.pop_due(t0 + Duration::from_millis(300)).unwrap();
+        assert_eq!(frame, 18);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn due_wake_retry_backs_off_and_cancels_on_generation_change() {
+        let mut retry = DueWakeRetry::default();
+        let now = Instant::now();
+        assert!(retry.arm(Some(1)));
+        let front = now;
+        // Attempts that make no progress back off 25, 50, 100, then 200.
+        let mut at = now;
+        for expected in [25u64, 50, 100, 200, 200] {
+            retry.record_attempt(Some(front));
+            at += Duration::from_millis(expected / 2);
+            assert_eq!(retry.observe(at, Some(front), false), Duration::from_millis(expected));
+            at += Duration::from_millis(expected);
+        }
+        // A wake with no new attempt does not grow the backoff further.
+        assert_eq!(retry.observe(at, Some(front), false), Duration::ZERO);
+        assert!(!retry.arm(Some(2)));
+        assert!(retry.arm(Some(2)));
+    }
+
+    #[test]
+    fn external_refresh_progress_resets_backoff_for_the_next_frame() {
+        // The review timeline: attempts back off to 200 ms, an external
+        // refresh clears the queue at 281 ms, and a new frame enqueued
+        // at 282 ms with a 100 ms hold must be due at 382 ms, not
+        // delayed by the stale backoff.
+        let mut retry = DueWakeRetry::default();
+        let t0 = Instant::now();
+        let front = t0;
+        assert!(retry.arm(Some(1)));
+        let mut at = t0;
+        for wait in [25u64, 50, 100, 200] {
+            retry.record_attempt(Some(front));
+            at += Duration::from_millis(wait);
+            assert_eq!(retry.observe(at, Some(front), false), Duration::from_millis(wait));
+        }
+        // External refresh at 281 ms clears the queue.
+        assert_eq!(retry.observe(t0 + Duration::from_millis(281), None, true), Duration::ZERO);
+        // New frame at 282 ms, due at 382 ms: no backoff remains.
+        let wait = due_wake_wait(true, false, Some(t0 + Duration::from_millis(382)), t0 + Duration::from_millis(282))
+            .max(retry.observe(t0 + Duration::from_millis(282), Some(t0 + Duration::from_millis(382)), false));
+        assert_eq!(wait, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn power_recovery_frame_is_not_delayed_by_a_stale_backoff() {
+        // A 20 ms hold attempted once under deferral, then delivered
+        // by the next allowed refresh: the backoff resets on that
+        // front change, so a following frame is not held to 43 ms.
+        let mut retry = DueWakeRetry::default();
+        let t0 = Instant::now();
+        assert!(retry.arm(Some(1)));
+        retry.record_attempt(Some(t0 + Duration::from_millis(20)));
+        assert_eq!(retry.observe(t0, Some(t0 + Duration::from_millis(20)), false), Duration::from_millis(25));
+        // The refresh pops the frame at 20 ms.
+        assert_eq!(retry.observe(t0 + Duration::from_millis(20), None, true), Duration::ZERO);
+        // The next frame's wait is its own hold, not a stale floor.
+        let wait = due_wake_wait(true, false, Some(t0 + Duration::from_millis(40)), t0 + Duration::from_millis(20))
+            .max(retry.observe(t0 + Duration::from_millis(20), Some(t0 + Duration::from_millis(40)), false));
+        assert_eq!(wait, Duration::from_millis(20));
+    }
+
+    #[test]
+    fn asynchronous_draws_do_not_accumulate_backoff_across_frames() {
+        // Four deferred attempts, each consumed by the next refresh a
+        // few milliseconds later: the backoff must stay at zero, so a
+        // later isolated frame is due on its own deadline.
+        let mut retry = DueWakeRetry::default();
+        let t0 = Instant::now();
+        assert!(retry.arm(Some(1)));
+        let mut front = t0;
+        for step in 0..4u32 {
+            retry.record_attempt(Some(front));
+            front += Duration::from_millis(17);
+            assert_eq!(retry.observe(t0 + Duration::from_millis(u64::from(step) * 17 + 5), Some(front), false), Duration::ZERO);
+        }
+        let isolated = t0 + Duration::from_millis(103);
+        let wait = due_wake_wait(true, false, Some(isolated + Duration::from_millis(40)), isolated)
+            .max(retry.observe(isolated, Some(isolated + Duration::from_millis(40)), false));
+        assert_eq!(wait, Duration::from_millis(40));
+    }
+
+    #[test]
+    fn front_progress_with_frames_behind_reschedules_to_the_next_deadline() {
+        // Attempts back off to 200 ms. A second frame arrives at
+        // 274 ms (front unchanged), an external refresh pops the old
+        // front at 281 ms while frames remain, and a third arrives at
+        // 282 ms. The task must reschedule to 374 ms, not sleep to
+        // the stale 200 ms floor.
+        let mut retry = DueWakeRetry::default();
+        let t0 = Instant::now();
+        let front = t0;
+        assert!(retry.arm(Some(1)));
+        // Attempts at 0, 50, 125, 225 ms; observe runs after each
+        // sleep, before the next attempt, and the backoff grows.
+        retry.record_attempt(Some(front));
+        assert_eq!(retry.observe(t0 + Duration::from_millis(50), Some(front), false), Duration::from_millis(25));
+        retry.record_attempt(Some(front));
+        assert_eq!(retry.observe(t0 + Duration::from_millis(125), Some(front), false), Duration::from_millis(50));
+        retry.record_attempt(Some(front));
+        assert_eq!(retry.observe(t0 + Duration::from_millis(225), Some(front), false), Duration::from_millis(100));
+        retry.record_attempt(Some(front));
+        // 274 ms: second frame enqueued, front still the old deadline;
+        // the pop signal does not fire, and the sleep continues.
+        // 281 ms: refresh pops the old front; the next deadline is 374.
+        // The pop signal wakes the task at 282 ms: observe sees the
+        // changed front and resets the backoff.
+        let wait = due_wake_wait(true, false, Some(t0 + Duration::from_millis(374)), t0 + Duration::from_millis(282))
+            .max(retry.observe(t0 + Duration::from_millis(282), Some(t0 + Duration::from_millis(374)), false));
+        assert_eq!(wait, Duration::from_millis(92));
+    }
+
+    #[test]
+    fn isolated_frame_after_drain_is_selected_on_first_eligible_refresh() {
+        // Synchronized Media at 60 Hz, 30 fps input, 12 ms hold.
+        // Frame A is picked at 0 ms, draining the queue. B arrives at
+        // 21 ms and is eligible at 33 ms; a render at 33 ms must
+        // select it, not wait for an unrelated wake.
+        let mut q = VideoPacingQueue::default();
+        q.set_refresh(Duration::from_micros(16_667));
+        let t0 = Instant::now();
+        q.push(1, 1, t0 - Duration::from_millis(12), 12.0);
+        assert_eq!(q.pop_for_display(t0).unwrap().0, 1);
+        assert!(q.is_empty());
+        q.push(2, 1, t0 + Duration::from_millis(21), 12.0);
+        assert!(q.pop_for_display(t0 + Duration::from_millis(21)).is_none());
+        assert_eq!(q.pop_for_display(t0 + Duration::from_millis(33)).unwrap().0, 2);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn continuous_30fps_synced_media_never_stalls() {
+        let mut q = VideoPacingQueue::default();
+        q.set_refresh(Duration::from_micros(16_667));
+        let t0 = Instant::now();
+        let mut next = 1u32;
+        let mut draw_at = t0;
+        let mut seen = Vec::new();
+        while draw_at <= t0 + Duration::from_micros(2_100_000) {
+            while next <= 60 && t0 + Duration::from_micros(u64::from(next) * 33_333) <= draw_at {
+                q.push(next, 1, t0 + Duration::from_micros(u64::from(next) * 33_333), 12.0);
+                next += 1;
+            }
+            if let Some((frame, _)) = q.pop_for_display(draw_at) {
+                seen.push(frame);
+            }
+            draw_at += Duration::from_micros(16_667);
+        }
+        assert_eq!(seen.len(), 60, "every frame selected on a refresh");
+        assert_eq!(seen, (1..=60u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn burst_over_the_hard_bound_keeps_first_and_last_frames() {
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        // 200 frames during a 120 ms hold, no draws at all.
+        for seq in 1..=200u32 {
+            q.push(seq, 1, t0 + Duration::from_micros(u64::from(seq) * 500), 120.0);
+            assert!(q.len() <= 128, "after push {seq}: len {}", q.len());
+        }
+        assert_eq!(q.len(), 128);
+        assert_eq!(q.dropped_overflow(), 72);
+        // First and last deliveries are on time.
+        let (frame, held_ms) = q.pop_due(t0 + Duration::from_micros(500) + Duration::from_millis(120)).unwrap();
+        assert_eq!(frame, 1);
+        assert!((held_ms - 120.0).abs() < 1.0);
+        let (frame, _) = q.pop_due(t0 + Duration::from_micros(200 * 500) + Duration::from_millis(120)).unwrap();
+        assert_eq!(frame, 200);
+    }
+
+    #[test]
+    fn due_wakes_release_the_tail_without_any_new_arrival() {
+        // Independent due wake: after the last arrival, frames still
+        // release on schedule, driven only by due_wake_wait and pop_due.
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        for seq in 1..=9u32 {
+            q.push(seq, 1, t0 + Duration::from_millis(seq as u64 * 11), 100.0);
+        }
+        let mut released: Vec<u32> = Vec::new();
+        let mut now = t0 + Duration::from_millis(99);
+        for _ in 0..40 {
+            if q.is_empty() {
+                break;
+            }
+            let wait = due_wake_wait(true, q.is_empty(), q.next_release_at(), now);
+            now += wait;
+            if let Some((frame, _)) = q.pop_due(now) {
+                released.push(frame);
+            }
+        }
+        assert_eq!(released, (1..=9u32).collect::<Vec<_>>());
+        assert_eq!(q.dropped_overflow(), 0);
+    }
+
+    #[test]
+    fn tail_frame_releases_only_at_hold_expiry() {
+        let mut q = VideoPacingQueue::default();
+        q.set_unsynced(true);
+        let t0 = Instant::now();
+        q.push(7, 1, t0, 100.0);
+        assert!(q.pop_due(t0 + Duration::from_millis(99)).is_none());
+        assert!(q.has_due(t0 + Duration::from_millis(100)));
+        let (frame, held_ms) = q.pop_due(t0 + Duration::from_millis(100)).unwrap();
+        assert_eq!(frame, 7);
+        assert!((held_ms - 100.0).abs() < 1.0);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn due_wake_wait_sleeps_until_release_and_polls_slowly_when_idle() {
+        let now = Instant::now();
+        assert_eq!(due_wake_wait(false, false, Some(now), now), Duration::from_millis(250));
+        assert_eq!(due_wake_wait(true, true, None, now), Duration::from_millis(250));
+        assert_eq!(
+            due_wake_wait(true, false, Some(now + Duration::from_millis(30)), now),
+            Duration::from_millis(30)
+        );
+        assert_eq!(
+            due_wake_wait(true, false, Some(now + Duration::from_secs(1)), now),
+            Duration::from_secs(1)
+        );
+        assert_eq!(due_wake_wait(true, false, Some(now), now), Duration::from_millis(25));
+        assert_eq!(due_wake_wait(true, false, None, now), Duration::from_millis(25));
     }
 }
