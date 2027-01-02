@@ -5156,8 +5156,16 @@ impl AppController {
     /// Set the mute preference on one surface and keep this session's
     /// audio stream in step: muting stops it, unmuting starts it once
     /// when video is active. Both mute entry points go through here.
+    /// The stream is touched only when the surface edits the current
+    /// session's device; muting a device that is not playing must
+    /// never stop or start the active session's audio.
     pub fn set_audio_muted(&mut self, muted: bool, surface: Surface) {
+        let current = self.profile_id(surface) == self.media_host_id.as_deref()
+            && self.media_host_id.is_some();
         self.edit_profile(surface, |p| p.audio.muted = muted);
+        if !current {
+            return;
+        }
         if muted {
             self.stop_network_audio_stream();
         } else if self.video_router.network_video_active && !self.video_router.network_audio_active {

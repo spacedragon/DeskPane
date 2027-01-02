@@ -4324,26 +4324,21 @@ async fn handle_control_session<S>(
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
             Some(status) = audio_status_rx.recv() => {
-                if let Some(active) = slot_guard.active_audio.as_mut() {
-                    if active.stream_id == status.stream_id {
-                        if status.state == AudioStreamState::Running {
-                            active.generation = status.generation;
-                        } else if status.state == AudioStreamState::Error
-                            && (status.generation == 0 || status.generation == active.generation)
-                        {
-                            // Terminal for this registration only. A
-                            // delayed error from a previous registration
-                            // on the same stream ID leaves the new
-                            // stream (and its PCM reservation) intact.
-                            if let Some(active) = slot_guard.active_audio.take() {
-                                active.stop();
-                            }
-                        }
+                // Generations are bound at start, so only this start's
+                // own statuses may act on the active stream. Delayed
+                // statuses from a previous start on the same stream ID
+                // are neither forwarded nor able to tear it down.
+                let current = slot_guard.active_audio.as_ref()
+                    .is_some_and(|a| a.stream_id == status.stream_id && a.generation == status.generation);
+                if current && status.state == AudioStreamState::Error {
+                    if let Some(active) = slot_guard.active_audio.take() {
+                        active.stop();
+                    }
+                    if let Some(video) = &slot_guard.active_video {
+                        video.set_pcm(false);
                     }
                 }
-                if slot_guard.active_audio.as_ref().is_some_and(|a| a.stream_id == status.stream_id)
-                    || status.state == AudioStreamState::Error
-                {
+                if current || slot_guard.active_audio.is_none() && status.state == AudioStreamState::Error {
                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(status)));
                 }
             }

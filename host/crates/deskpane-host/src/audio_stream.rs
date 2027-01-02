@@ -227,6 +227,11 @@ impl ActiveAudioStream {
             req.bitrate_bps.clamp(32_000, 320_000)
         };
 
+        // Bind this start to a unique instance at acceptance time, so
+        // statuses from a previous start on the same stream ID can be
+        // told apart from this one before any Running status arrives.
+        static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let instance = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed) + 1;
         let pcm = req.codec == deskpane_protocol::AudioCodec::PcmS16le;
         let bitrate_bps = if pcm { 1_536_000 } else { bitrate_bps };
         let capture_cfg = AudioCaptureConfig {
@@ -270,13 +275,13 @@ impl ActiveAudioStream {
                         frame_duration_ms,
                         bitrate_bps,
                         device_name,
-                        generation,
+                        generation: _generation,
                     } => {
                         // Reserve the first packet before publishing the boundary.
                         // Control and media can arrive in either order.
                         reserved_seq = process_audio.then(|| sequence.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
                         let _ = status_tx.send(AudioStreamStatus {
-                            generation,
+                            generation: instance,
                             first_seq: reserved_seq,
                             stream_id,
                             state: AudioStreamState::Running,
@@ -391,10 +396,10 @@ impl ActiveAudioStream {
                             }
                         }
                     }
-                    AudioPipelineEvent::Error { stream_id, message, generation } => {
+                    AudioPipelineEvent::Error { stream_id, message, generation: _ } => {
                         tracing::warn!(stream_id, "audio stream failed: {message}");
                         let _ = status_tx.send(AudioStreamStatus {
-                            generation,
+                            generation: instance,
                             first_seq: None,
                             stream_id,
                             state: AudioStreamState::Error,
@@ -410,7 +415,7 @@ impl ActiveAudioStream {
                     }
                     AudioPipelineEvent::Stopped { stream_id } => {
                         let _ = status_tx.send(AudioStreamStatus {
-                            generation: 0,
+                            generation: instance,
                             first_seq: None,
                             stream_id,
                             state: AudioStreamState::Stopped,
@@ -441,7 +446,7 @@ impl ActiveAudioStream {
 
         Ok(Self {
             stream_id,
-            generation: 0,
+            generation: instance,
             pcm,
             producer,
             sender_task,

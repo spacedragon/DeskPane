@@ -918,6 +918,7 @@ async fn end_to_end_iroh_datagram_opus_decodes_via_native_bridge() {
                         frame_duration_ms: config.frame_duration_ms,
                         bitrate_bps: config.bitrate_bps,
                         device_name: "Synthetic 440Hz Loopback".into(),
+                        generation: 0,
                     })
                     .await;
 

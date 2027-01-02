@@ -624,6 +624,14 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
                 return;
             }
             if (!dp_fps_confirm_valid(generation, strong->configGeneration, live, YES)) {
+                // Superseded by a newer submission (for example a rate
+                // change). An audio registration that was waiting on
+                // this completion must be re-driven against the newest
+                // desired rate instead of losing its ready/failure
+                // notification.
+                if (ready && audioGeneration == strong->audioGeneration) {
+                    [strong updateStreamConfigurationWithFps:strong->desiredFps audioGeneration:audioGeneration announceAudioReady:YES];
+                }
                 return;
             }
             if (audioGeneration != 0 && audioGeneration != strong->audioGeneration) {
