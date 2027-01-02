@@ -282,18 +282,21 @@ impl PendingMoveTracker {
     }
 }
 
-/// Tracks the latest requested visible size, the outer dimensions actually
-/// written, and the **scaled** frame insets used to issue the resize so a
-/// settled mixed-DPI transition can never retire early and always catches
-/// unchanged, partially scaled, or over-scaled borders.
+/// Tracks the latest requested visible size (un-clamped, for deferred retries),
+/// the effective clamped target from the last successful write (for retirement),
+/// the outer dimensions actually written, and the **scaled** frame insets used
+/// to issue the resize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingSizeCorrection {
     pub request_seq: u64,
+    /// Original un-clamped requested visible dimensions (used while deferred).
     pub desired_vis: (u32, u32),
+    /// Clamped visible target from the last successful write (used to retire).
+    pub effective_target: (u32, u32),
     pub issued_outer: (i32, i32),
     pub issued_insets: (i32, i32, i32, i32),
-    /// True when a responsiveness probe failed and this target still needs its
-    /// first real write once the window recovers.
+    /// True when a responsiveness probe or initial write failed and this target
+    /// still needs its first successful write once the window recovers.
     pub deferred_apply: bool,
     pub retries_left: u8,
 }
@@ -301,7 +304,7 @@ pub struct PendingSizeCorrection {
 impl PendingSizeCorrection {
     /// Returns `true` only once the latest resize write has completed, the
     /// observed outer dimensions match what was issued, and the visible size
-    /// matches the request within 1px.
+    /// matches the **effective** (clamped) target within 1px.
     pub fn can_retire(
         &self,
         completed_seq: u64,
@@ -327,13 +330,13 @@ impl PendingSizeCorrection {
             && (self.deferred_apply
                 || (completed_seq >= self.request_seq
                     && observed_insets != self.issued_insets
-                    && (observed_vis.0.abs_diff(self.desired_vis.0) >= 2
-                        || observed_vis.1.abs_diff(self.desired_vis.1) >= 2)))
+                    && (observed_vis.0.abs_diff(self.effective_target.0) >= 2
+                        || observed_vis.1.abs_diff(self.effective_target.1) >= 2)))
     }
 
     pub fn is_satisfied(&self, observed_vis: (u32, u32)) -> bool {
-        observed_vis.0.abs_diff(self.desired_vis.0) < 2
-            && observed_vis.1.abs_diff(self.desired_vis.1) < 2
+        observed_vis.0.abs_diff(self.effective_target.0) < 2
+            && observed_vis.1.abs_diff(self.effective_target.1) < 2
     }
 }
 

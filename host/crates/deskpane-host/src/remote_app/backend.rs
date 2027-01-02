@@ -89,6 +89,11 @@ pub trait RemoteAppBackend: Send + Sync {
     fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String>;
     fn resize_window(&self, window_id: &str, width: u32, height: u32)
         -> Result<RemoteWindowInfo, String>;
+    /// Fast non-blocking check for whether `window_id` has pending deferred
+    /// geometry or size-correction work so idle polling never probes or locks.
+    fn has_pending_geometry(&self, _window_id: &str) -> bool {
+        false
+    }
     /// Applies a bounded post-settle corrective resize if a mixed-DPI move changed
     /// actual frame insets from the estimate used to issue the resize. Callers must
     /// hold app control (`with_app_control`) before invoking.

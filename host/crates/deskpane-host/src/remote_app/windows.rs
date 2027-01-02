@@ -770,6 +770,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                         // Preserve original un-clamped request size so retries after moving
                         // to a larger display do not stay stuck at the first display's clamp.
                         desired_vis: (width, height),
+                        effective_target: (plan.target_vis_w, plan.target_vis_h),
                         issued_outer: (plan.width, plan.height),
                         issued_insets: plan.used_insets,
                         deferred_apply: !responsive,
@@ -779,8 +780,10 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 seq
             };
             // Preserve the latest intent even if the responsiveness probe failed so
-            // recovery retries it without needing another user resize.
+            // recovery retries it without needing another user resize; cancel any
+            // older queued resize so it cannot race ahead of this intent.
             if !responsive {
+                self.geometry_runner.cancel_resize(window_id);
                 return self
                     .inspect_window(window_id)
                     .map(|i| i.info)
@@ -848,6 +851,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                                 PendingSizeCorrection {
                                     request_seq: seq,
                                     desired_vis: (width, height),
+                                    effective_target: (plan.target_vis_w, plan.target_vis_h),
                                     issued_outer: (plan.width, plan.height),
                                     issued_insets: plan.used_insets,
                                     deferred_apply: false,
@@ -863,6 +867,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                                 PendingSizeCorrection {
                                     request_seq: seq,
                                     desired_vis: (width, height),
+                                    effective_target: (plan.target_vis_w, plan.target_vis_h),
                                     issued_outer: (plan.width, plan.height),
                                     issued_insets: plan.used_insets,
                                     deferred_apply: true,
@@ -916,7 +921,18 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         }
     }
 
+    fn has_pending_geometry(&self, window_id: &str) -> bool {
+        let g = self.geometry.lock().unwrap();
+        g.deferred_moves.contains_key(window_id)
+            || g.pending_size_corrections.contains_key(window_id)
+    }
+
     fn apply_pending_size_correction(&self, window_id: &str) -> Option<RemoteWindowInfo> {
+        // Fast check before any Win32 calls or responsiveness probes so idle
+        // stalled windows never contend on `handoff_mu`.
+        if !self.has_pending_geometry(window_id) {
+            return None;
+        }
         let (hwnd, expected_pid, expected_ctime) = parse_window_id(window_id)?;
         if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err() {
             self.clear_window_pending(window_id);
@@ -935,9 +951,10 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             let mut g = self.geometry.lock().unwrap();
             match g.deferred_moves.get(window_id).copied() {
                 Some((seq, x, y, retries)) if retries > 0 => {
+                    let next_r = retries - 1;
                     g.deferred_moves
-                        .insert(window_id.to_string(), (seq, x, y, retries - 1));
-                    (Some((seq, x, y)), false)
+                        .insert(window_id.to_string(), (seq, x, y, next_r));
+                    (Some((seq, x, y, next_r)), false)
                 }
                 Some((seq, ..)) => {
                     // Exhausted retries: invalidate queued move job and clear tracker entry.
@@ -952,7 +969,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         if exhausted_mv {
             self.geometry_runner.cancel_move(window_id);
         }
-        if let Some((mv_seq, x, y)) = deferred_mv {
+        if let Some((mv_seq, x, y, next_mv_retries)) = deferred_mv {
             let geom = self.geometry.clone();
             let wid = window_id.to_string();
             let hwnd_val = hwnd as usize;
@@ -962,6 +979,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 move |job_epoch, cur_epoch| unsafe {
                     let target = hwnd_val as HWND;
                     if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
+                        || geom.lock().unwrap().current_move_seq(&wid) != mv_seq
                         || verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err()
                     {
                         return;
@@ -990,6 +1008,10 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 },
             );
             if !completed {
+                if next_mv_retries == 0 {
+                    self.geometry.lock().unwrap().cancel_move_state(window_id);
+                    self.geometry_runner.cancel_move(window_id);
+                }
                 return None;
             }
         }
@@ -1063,7 +1085,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let wid = window_id.to_string();
         let hwnd_val = hwnd as usize;
         let desired_vis = pending.desired_vis;
-        self.geometry_runner.submit_resize(
+        let completed = self.geometry_runner.submit_resize(
             window_id,
             FOCUS_ACTIVATION_TIMEOUT,
             move |job_epoch, cur_epoch| unsafe {
@@ -1121,6 +1143,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                         PendingSizeCorrection {
                             request_seq: current_seq,
                             desired_vis,
+                            effective_target: (plan.target_vis_w, plan.target_vis_h),
                             issued_outer: (plan.width, plan.height),
                             issued_insets: plan.used_insets,
                             deferred_apply: false,
@@ -1131,6 +1154,11 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 }
             },
         );
+        if !completed && next_retries == 0 {
+            self.geometry.lock().unwrap().cancel_resize_state(window_id);
+            self.geometry_runner.cancel_resize(window_id);
+            return None;
+        }
         self.inspect_window(window_id).map(|i| i.info)
     }
 
@@ -1156,6 +1184,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             seq
         };
         if !responsive {
+            self.geometry_runner.cancel_move(window_id);
             return self
                 .inspect_window(window_id)
                 .map(|i| i.info)
@@ -1170,7 +1199,9 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             FOCUS_ACTIVATION_TIMEOUT,
             move |job_epoch, cur_epoch| unsafe {
                 let target = hwnd_val as HWND;
-                if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch {
+                if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
+                    || geom.lock().unwrap().current_move_seq(&wid) != seq
+                {
                     return;
                 }
                 if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_ok() {
@@ -2253,6 +2284,7 @@ mod tests {
         let corr_grow = PendingSizeCorrection {
             request_seq: 5,
             desired_vis: (800, 600),
+            effective_target: (800, 600),
             issued_outer: (grow.width, grow.height),
             issued_insets: grow.used_insets,
             deferred_apply: false,
@@ -2270,6 +2302,7 @@ mod tests {
         let corr_shrink = PendingSizeCorrection {
             request_seq: 7,
             desired_vis: (800, 600),
+            effective_target: (800, 600),
             issued_outer: (shrink.width, shrink.height),
             issued_insets: shrink.used_insets,
             deferred_apply: false,

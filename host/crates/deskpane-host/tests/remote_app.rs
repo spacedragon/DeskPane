@@ -6247,6 +6247,7 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
     let grow_corr = PendingSizeCorrection {
         request_seq: 2,
         desired_vis: (800, 600),
+        effective_target: (800, 600),
         issued_outer: (grow_plan.width, grow_plan.height),
         issued_insets: grow_plan.used_insets,
         deferred_apply: false,
@@ -6273,6 +6274,7 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
     let shrink_corr = PendingSizeCorrection {
         request_seq: 4,
         desired_vis: (800, 600),
+        effective_target: (800, 600),
         issued_outer: (shrink_plan.width, shrink_plan.height),
         issued_insets: shrink_plan.used_insets,
         deferred_apply: false,
@@ -6323,6 +6325,9 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
         }
         fn resize_window(&self, window_id: &str, width: u32, height: u32) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
             self.inner.resize_window(window_id, width, height)
+        }
+        fn has_pending_geometry(&self, _window_id: &str) -> bool {
+            true
         }
         fn apply_pending_size_correction(&self, _window_id: &str) -> Option<deskpane_protocol::RemoteWindowInfo> {
             self.correction_calls.fetch_add(1, Ordering::AcqRel);
@@ -6479,6 +6484,7 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
     let deferred = PendingSizeCorrection {
         request_seq: 9,
         desired_vis: (960, 640),
+        effective_target: (960, 640),
         issued_outer: (980, 650),
         issued_insets: (10, 0, 20, 10),
         deferred_apply: true,
@@ -6817,6 +6823,7 @@ fn deferred_resize_preserves_original_size_across_display_limits_and_retry_exhau
     let corr = PendingSizeCorrection {
         request_seq: 1,
         desired_vis: (1600, 900),
+        effective_target: (1280, 720),
         issued_outer: (1280, 720),
         issued_insets: (8, 0, 16, 8),
         deferred_apply: true,
@@ -6849,6 +6856,16 @@ fn deferred_resize_preserves_original_size_across_display_limits_and_retry_exhau
     // Unchanged borders still retry while `deferred_apply` is true (e.g. failed initial write).
     assert!(corr.needs_correction(1, 0, (8, 0, 16, 8), (1280, 720)));
     assert!(!corr.can_retire(0, (1280, 720), (1600, 900)));
+
+    // Once clamped write succeeds (`deferred_apply = false`), retirement checks `effective_target`
+    // (1280x720), NOT un-clamped `desired_vis` (1600x900), so a later display change never resurrects it.
+    let clamped_settled = PendingSizeCorrection {
+        deferred_apply: false,
+        effective_target: (1280, 720),
+        issued_outer: (1296, 728),
+        ..corr
+    };
+    assert!(clamped_settled.can_retire(1, (1296, 728), (1280, 720)));
 
     // Holding the worker through resize retry exhaustion cancels the queued runnable job
     // so releasing the worker runs NO stale write, while independent moves are preserved.
