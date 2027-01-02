@@ -122,6 +122,7 @@ impl AppController {
                     }
                     Some(result) => {
                         let message = match result.reason.as_deref() {
+                            Some("power_automation_prompt") => tr::power_automation_prompt().into(),
                             Some("power_permission_denied") => tr::power_denied().into(),
                             Some("power_unsupported") => tr::power_unsupported().into(),
                             // An explicit refusal from the Host, distinct

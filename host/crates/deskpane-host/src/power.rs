@@ -43,6 +43,9 @@ pub enum PowerFailure {
     Unsupported,
     /// The system call was attempted (or could not be prepared) and failed.
     Failed,
+    /// The automation permission was never asked for; a prompt has been
+    /// started in the background and the request must be retried.
+    AutomationPrompt,
 }
 
 impl PowerFailure {
@@ -51,6 +54,7 @@ impl PowerFailure {
             Self::PermissionDenied => "power_permission_denied",
             Self::Unsupported => "power_unsupported",
             Self::Failed => "power_failed",
+            Self::AutomationPrompt => "power_automation_prompt",
         }
     }
 }
@@ -275,12 +279,17 @@ impl PowerExecutor for SystemPower {
             }
             // Shutdown goes through System Events, which needs the
             // automation permission. Ask without prompting: a denial
-            // or a not-yet-asked state is a refusal, not a transient
-            // failure. The user grants it once from System Settings.
+            // is a refusal, and a not-yet-asked state refuses now
+            // while one detached prompt asks once in the background.
+            // The user grants it once, then presses Shut down again.
             PowerAction::Shutdown => match automation_permitted("com.apple.systemevents") {
                 Ok(()) => Ok(()),
                 Err(AutomationCheck::NotPermitted) => Err(PowerFailure::PermissionDenied),
-                Err(AutomationCheck::Failed) => Err(PowerFailure::Failed),
+                Err(AutomationCheck::NotYetAsked) => {
+                    request_automation_permission("com.apple.systemevents");
+                    Err(PowerFailure::AutomationPrompt)
+                }
+                Err(_) => Err(PowerFailure::Failed),
             },
         }
     }
@@ -295,78 +304,169 @@ impl PowerExecutor for SystemPower {
             PowerAction::Shutdown => match run_applescript("tell application \"System Events\" to shut down") {
                 Ok(()) => Ok(()),
                 Err(AutomationCheck::NotPermitted) => Err(PowerFailure::PermissionDenied),
-                Err(AutomationCheck::Failed) => Err(PowerFailure::Failed),
+                Err(_) => Err(PowerFailure::Failed),
             },
         }
     }
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
 enum AutomationCheck {
     NotPermitted,
+    /// The permission was never asked for; asking once (with a prompt)
+    /// may grant it. Distinct from a denial, which never prompts again.
+    NotYetAsked,
+    /// The target application is not running; retry after launching it.
+    ProcNotFound,
     Failed,
 }
 
-/// Whether this process may automate the given app, without prompting.
-/// `AEDeterminePermissionToAutomateTarget` with `askUserIfNeeded` false
-/// answers `noErr` only when permission was granted; a denial and a
-/// not-yet-asked state both come back as error -1743.
+/// Maps an `AEDeterminePermissionToAutomateTarget` status to a result.
+/// `noErr` is permitted; -1743 is a denial; -1744 means the permission
+/// was never asked for; -600 means the target is not running.
 #[cfg(target_os = "macos")]
-fn automation_permitted(bundle_id: &str) -> Result<(), AutomationCheck> {
-    #[repr(C)]
-    struct AEAddressDesc {
-        _opaque: [u8; 0],
+fn map_automation_status(status: i16) -> Result<(), AutomationCheck> {
+    match status {
+        0 => Ok(()),
+        -1743 => Err(AutomationCheck::NotPermitted),
+        -1744 => Err(AutomationCheck::NotYetAsked),
+        -600 => Err(AutomationCheck::ProcNotFound),
+        _ => Err(AutomationCheck::Failed),
     }
-    #[link(name = "ApplicationServices", kind = "framework")]
-    extern "C" {
-        fn AECreateDesc(
-            desc_type: u32,
-            data_ptr: *const std::ffi::c_void,
-            data_size: usize,
-            desc: *mut AEAddressDesc,
-        ) -> i32;
-        fn AEDeterminePermissionToAutomateTarget(
-            target: *const AEAddressDesc,
-            event_class: u32,
-            event_id: u32,
-            ask_user_if_needed: u8,
-        ) -> i32;
-        fn AEDisposeDesc(desc: *mut AEAddressDesc) -> i32;
-    }
-    const TYPE_APPLICATION_BUNDLE_ID: u32 = 0x626e646c; // 'bndl'
-    const K_AS_APPLE_SCRIPT_SUITE: u32 = 0x61736372; // 'ascr'
-    const K_AS_GET_SCRIPT_TERMINOLOGY: u32 = 0x67657474; // 'gett'
-    const NO_ERR: i32 = 0;
-    const ERR_AE_EVENT_NOT_PERMITTED: i32 = -1743;
+}
+
+/// The layout of `AEDesc` as Apple defines it: a descriptor type and a
+/// handle, with two-byte packing (12 bytes on 64-bit platforms).
+#[cfg(target_os = "macos")]
+#[repr(C, packed(2))]
+struct AEDesc {
+    descriptor_type: u32,
+    data_handle: *mut std::ffi::c_void,
+}
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<AEDesc>() == 12);
+
+#[cfg(target_os = "macos")]
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AECreateDesc(
+        desc_type: u32,
+        data_ptr: *const std::ffi::c_void,
+        data_size: isize,
+        desc: *mut AEDesc,
+    ) -> i16;
+    fn AEDeterminePermissionToAutomateTarget(
+        target: *const AEDesc,
+        event_class: u32,
+        event_id: u32,
+        ask_user_if_needed: u8,
+    ) -> i16;
+    fn AEDisposeDesc(desc: *mut AEDesc) -> i16;
+}
+
+#[cfg(target_os = "macos")]
+const TYPE_APPLICATION_BUNDLE_ID: u32 = 0x62756e64; // 'bund'
+#[cfg(target_os = "macos")]
+const TYPE_WILD_CARD: u32 = 0x2a2a2a2a; // '****'
+
+/// Creates a descriptor for an application by bundle ID and disposes it,
+/// exercising the FFI layout without asking for any permission.
+#[cfg(target_os = "macos")]
+fn create_and_dispose(bundle_id: &str) -> Result<(), AutomationCheck> {
     unsafe {
-        let mut target = std::mem::MaybeUninit::<AEAddressDesc>::uninit();
+        let mut target = std::mem::MaybeUninit::<AEDesc>::uninit();
         let created = AECreateDesc(
             TYPE_APPLICATION_BUNDLE_ID,
             bundle_id.as_ptr().cast(),
-            bundle_id.len(),
+            bundle_id.len() as isize,
             target.as_mut_ptr(),
         );
-        if created != NO_ERR {
+        if created != 0 {
+            return Err(AutomationCheck::Failed);
+        }
+        let disposed = AEDisposeDesc(target.as_mut_ptr());
+        if disposed == 0 {
+            Ok(())
+        } else {
+            Err(AutomationCheck::Failed)
+        }
+    }
+}
+
+/// One permission check against an application, without prompting when
+/// `ask_user` is false.
+#[cfg(target_os = "macos")]
+fn check_automation_once(bundle_id: &str, ask_user: bool) -> Result<(), AutomationCheck> {
+    unsafe {
+        let mut target = std::mem::MaybeUninit::<AEDesc>::uninit();
+        let created = AECreateDesc(
+            TYPE_APPLICATION_BUNDLE_ID,
+            bundle_id.as_ptr().cast(),
+            bundle_id.len() as isize,
+            target.as_mut_ptr(),
+        );
+        if created != 0 {
             return Err(AutomationCheck::Failed);
         }
         let status = AEDeterminePermissionToAutomateTarget(
             target.as_ptr(),
-            K_AS_APPLE_SCRIPT_SUITE,
-            K_AS_GET_SCRIPT_TERMINOLOGY,
-            0,
+            TYPE_WILD_CARD,
+            TYPE_WILD_CARD,
+            u8::from(ask_user),
         );
         let _ = AEDisposeDesc(target.as_mut_ptr());
-        match status {
-            NO_ERR => Ok(()),
-            ERR_AE_EVENT_NOT_PERMITTED => Err(AutomationCheck::NotPermitted),
-            _ => Err(AutomationCheck::Failed),
-        }
+        map_automation_status(status)
     }
 }
 
+/// Whether this process may automate the given app, without prompting.
+/// System Events is an on-demand process, so when it is not running the
+/// check is retried briefly after launching it in the background; the
+/// total stays well under the preflight deadline.
+#[cfg(target_os = "macos")]
+fn automation_permitted(bundle_id: &str) -> Result<(), AutomationCheck> {
+    match check_automation_once(bundle_id, false) {
+        Ok(()) => Ok(()),
+        Err(AutomationCheck::ProcNotFound) => {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .args(["-gj", "-b", bundle_id])
+                .output();
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                match check_automation_once(bundle_id, false) {
+                    Ok(()) => return Ok(()),
+                    Err(AutomationCheck::ProcNotFound) => {}
+                    Err(other) => return Err(other),
+                }
+            }
+            Err(AutomationCheck::Failed)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// At most one detached permission prompt at a time. The prompt only
+/// asks; it never shuts anything down, even if approved later.
+#[cfg(target_os = "macos")]
+static PROMPT_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the one detached prompt that may grant automation permission.
+/// The user then presses Shut down again; this never acts on its own.
+#[cfg(target_os = "macos")]
+fn request_automation_permission(bundle_id: &str) {
+    if PROMPT_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let bundle_id = bundle_id.to_owned();
+    std::thread::spawn(move || {
+        let _ = check_automation_once(&bundle_id, true);
+        PROMPT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
+
 /// Runs one AppleScript line through `osascript`, mapping its result.
-/// A denial (error -1743) is a permission refusal; a missing binary is
-/// reported as a failure of the call, not as an unsupported platform.
+/// A denial (error -1743) is a permission refusal.
 #[cfg(target_os = "macos")]
 fn run_applescript(script: &str) -> Result<(), AutomationCheck> {
     match std::process::Command::new("/usr/bin/osascript").args(["-e", script]).output() {
@@ -382,7 +482,6 @@ fn run_applescript(script: &str) -> Result<(), AutomationCheck> {
         Err(_) => Err(AutomationCheck::Failed),
     }
 }
-
 #[cfg(target_os = "linux")]
 impl PowerExecutor for SystemPower {
     fn preflight(&self, action: PowerAction) -> Result<(), PowerFailure> {
@@ -1048,4 +1147,24 @@ mod tests {
         assert_eq!(map_shutdown_result(1314), Err(PowerFailure::PermissionDenied));
         assert_eq!(map_shutdown_result(1234), Err(PowerFailure::Failed));
     }
-}
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn automation_status_mapping_covers_each_outcome() {
+        assert_eq!(map_automation_status(0), Ok(()));
+        assert_eq!(map_automation_status(-1743), Err(AutomationCheck::NotPermitted));
+        assert_eq!(map_automation_status(-1744), Err(AutomationCheck::NotYetAsked));
+        assert_eq!(map_automation_status(-600), Err(AutomationCheck::ProcNotFound));
+        assert_eq!(map_automation_status(-999), Err(AutomationCheck::Failed));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn descriptor_creation_and_disposal_exercise_the_ffi_layout() {
+        // No permission prompt is involved: only the descriptor is made
+        // and disposed, which CI can run on any Mac.
+        assert_eq!(std::mem::size_of::<AEDesc>(), 12);
+        assert_eq!(create_and_dispose("com.apple.systemevents"), Ok(()));
+    }
+
+            }
