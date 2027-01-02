@@ -19,6 +19,7 @@ export class Desktop {
   #heard;
   #health = null;
   #invalidated = false;
+  #pendingRecoveryFrame = null;
   #recoveryHealth = null;
   #blockedEpoch = null;
   #awaitingRecoveryKey = false;
@@ -310,6 +311,11 @@ export class Desktop {
           frame.turn = this.#turn;
           this.#picture.accept(frame, this.#health?.epoch);
         }
+      } else if (frame.key) {
+        // Hold only the newest key frame until a health report can say
+        // whether it belongs to the recovered stream. Dropping it
+        // instead would ask for another key that may again beat health.
+        this.#pendingRecoveryFrame = frame;
       }
       return;
     }
@@ -324,6 +330,7 @@ export class Desktop {
    *  shown or controlled again. */
   #invalidate(reason) {
     this.#invalidated = true;
+    this.#pendingRecoveryFrame = null;
     this.#recoveryHealth = null;
     this.#blockedEpoch = this.#health?.epoch ?? null;
     this.#awaitingRecoveryKey = false;
@@ -389,6 +396,18 @@ export class Desktop {
           }
           this.#recoveryHealth = payload;
           if (!this.#recoveryAsked) this.#awaitingRecoveryKey = true;
+          // A key frame may already be waiting for this report.
+          const pending = this.#pendingRecoveryFrame;
+          this.#pendingRecoveryFrame = null;
+          if (pending && this.#isRecoveryFrame(pending)) {
+            this.#invalidated = false;
+            this.#recoveryHealth = null;
+            this.#awaitingRecoveryKey = false;
+            if (this.#streaming !== null) {
+              pending.turn = this.#turn;
+              this.#picture.accept(pending, this.#health?.epoch);
+            }
+          }
         }
         if (this.#picture.refreshPending) this.#picture.confirmRefresh(payload.epoch);
         return this.#gate();
@@ -475,7 +494,7 @@ export class Desktop {
       if (now - this.#resumedAt >= 4000) return this.#relay('stalled');
       this.#picture.ask(this.#health.epoch, 'awaiting_picture');
     }
-    if (this.#awaitingRecoveryKey && this.#health?.epoch != null && now - this.#recoveredAt >= 400) {
+    if (this.#awaitingRecoveryKey && this.#pendingRecoveryFrame === null && this.#health?.epoch != null && now - this.#recoveredAt >= 400) {
       this.#awaitingRecoveryKey = false;
       this.#recoveryAsked = true;
       this.#picture.ask?.(this.#health.epoch, 'awaiting_picture');

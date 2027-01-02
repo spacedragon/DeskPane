@@ -99,7 +99,7 @@ test('a new health after an error does not let an old key frame redraw', (t) => 
   assert.ok(s.desktop.picturing);
 });
 
-test('a recovery key arriving before its health is asked for again', (t) => {
+test('a recovery key arriving before its health is held, not re-asked', (t) => {
   const accepted = [];
   const requests = [];
   const picture = { stop() {}, accept: (frame) => accepted.push(frame), lost() {}, ask: (...args) => requests.push(args) };
@@ -110,9 +110,8 @@ test('a recovery key arriving before its health is asked for again', (t) => {
   s.video({ epoch: 3, seq: 2, key: true });
   assert.equal(accepted.length, 0);
   s.say('video_health', health(3, 4, 2));
-  s.pass(400);
-  assert.deepEqual(requests, [[3, 'awaiting_picture']]);
-  s.video({ epoch: 3, seq: 2, key: true });
+  assert.equal(accepted.length, 1);
+  assert.deepEqual(requests, []);
   s.desktop.shown({ epoch: 3, seq: 2, key: true });
   assert.ok(s.desktop.picturing);
 });
@@ -143,19 +142,64 @@ test('a key before recovery health still repairs under regular heartbeats', (t) 
   s.video({ epoch: 3, seq: 2, key: true });
   assert.equal(accepted.length, 0);
   s.say('video_health', health(3, 4, 2));
-  // Heartbeats every 250 ms must not postpone the repair request.
+  // The held key is released by the health report itself.
+  assert.equal(accepted.length, 1);
+  s.desktop.shown({ epoch: 3, seq: 2, key: true });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, 4);
+  // Heartbeats after recovery trigger no repair requests.
   for (let i = 0; i < 4; i++) {
     s.pass(250);
     s.say('video_health', health(3, 4, 2));
   }
-  assert.deepEqual(requests, [[3, 'awaiting_picture']]);
+  assert.deepEqual(requests, []);
+});
+
+test('a recovery key before its health is held and released by that health', (t) => {
+  const accepted = [];
+  const requests = [];
+  const picture = { stop() {}, accept: (frame) => accepted.push(frame), lost() {}, ask: (...args) => requests.push(args) };
+  const s = start(t, { picture });
+  s.say('video_health', health(3));
+  s.desktop.shown({ epoch: 3, seq: 0, key: true });
+  s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
   s.video({ epoch: 3, seq: 2, key: true });
+  assert.equal(accepted.length, 0);
+  s.pass(1000);
+  assert.deepEqual(requests, [], 'a held key frame needs no repair request');
+  s.say('video_health', health(3, 4, 2));
+  assert.equal(accepted.length, 1);
   s.desktop.shown({ epoch: 3, seq: 2, key: true });
   assert.ok(s.desktop.picturing);
   assert.equal(s.input.epoch, 4);
-  // Recovery stops further repair requests.
-  s.pass(1000);
+});
+
+test('a held stale key is discarded and a fresh key is requested', (t) => {
+  const accepted = [];
+  const requests = [];
+  const picture = { stop() {}, accept: (frame) => accepted.push(frame), lost() {}, ask: (...args) => requests.push(args) };
+  const s = start(t, { picture });
+  s.say('video_health', health(3));
+  s.desktop.shown({ epoch: 3, seq: 0, key: true });
+  s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
+  s.video({ epoch: 3, seq: 1, key: true });
+  s.say('video_health', health(3, 4, 2));
+  assert.equal(accepted.length, 0);
+  s.pass(400);
   assert.deepEqual(requests, [[3, 'awaiting_picture']]);
+});
+
+test('a read-only page recovers from a held key without a token', (t) => {
+  const accepted = [];
+  const s = start(t, { control: false, picture: { stop() {}, accept: (frame) => accepted.push(frame), lost() {} } });
+  s.say('video_health', health(7, null));
+  s.desktop.shown({ epoch: 7, seq: 0, key: true });
+  s.say('video_stream_status', { stream_id: 0, state: 'error', reason: 'boom' });
+  s.video({ epoch: 7, seq: 1, key: true });
+  s.say('video_health', health(7, null, 1));
+  assert.equal(accepted.length, 1);
+  s.desktop.shown({ epoch: 7, seq: 1, key: true });
+  assert.ok(s.desktop.picturing);
 });
 
 test('returning to the page restarts audio the Host ended with the video', (t) => {
