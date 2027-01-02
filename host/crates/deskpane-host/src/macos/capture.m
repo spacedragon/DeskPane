@@ -714,6 +714,10 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
 }
 
 - (SCStreamConfiguration *)streamConfiguration {
+    return [self streamConfigurationForRate:atomic_load(&self->fps)];
+}
+
+- (SCStreamConfiguration *)streamConfigurationForRate:(uint32_t)rate {
     SCStreamConfiguration *config = [SCStreamConfiguration new];
     config.width = self->width;
     config.height = self->height;
@@ -721,7 +725,6 @@ static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio
     config.scalesToFit = YES;
     config.showsCursor = self->showsCursor;
     config.queueDepth = 3;
-    uint32_t rate = atomic_load(&self->fps);
     if (rate == 0) {
         rate = 60;
     }
@@ -1054,16 +1057,17 @@ void dp_capture_set_fps(void *handle, uint32_t fps) {
     if (capture == NULL || fps == 0) {
         return;
     }
-    // Bind this immutable request to a generation. Only the newest
-    // request may confirm, and only while the capture is alive.
-    uint64_t request = ++capture->fpsRequestGeneration;
     __weak DpCapture *weakSelf = capture;
     dispatch_async(capture->queue, ^{
         DpCapture *strong = weakSelf;
         if (strong == nil || strong->stream == NULL || atomic_load(&strong->stopped)) {
             return;
         }
-        [strong->stream updateConfiguration:[strong streamConfiguration] completionHandler:^(NSError *error) {
+        // Bind this immutable request to a generation on the capture
+        // queue, where configuration, confirmation, and shutdown are
+        // serialized. Only the newest request may confirm.
+        uint64_t request = ++strong->fpsRequestGeneration;
+        [strong->stream updateConfiguration:[strong streamConfigurationForRate:fps] completionHandler:^(NSError *error) {
             // The completion runs on a stream-internal queue. Re-enter
             // the capture queue, where liveness and currency are
             // decided, and never hold a strong reference past teardown.
@@ -1428,6 +1432,20 @@ int dp_test_idle_keeps_the_picture(void) {
         && dp_status_retires_picture(SCFrameStatusBlank)
         && dp_status_retires_picture(SCFrameStatusSuspended)
         && dp_status_retires_picture(SCFrameStatusStopped);
+}
+
+int dp_test_fps_configuration(void) {
+    // The configuration handed to SCStream must carry the requested
+    // rate, not whatever rate was confirmed before it.
+    DpCapture *capture = [DpCapture new];
+    capture->width = 640;
+    capture->height = 400;
+    atomic_store(&capture->fps, 60);
+    if ([capture streamConfigurationForRate:15].minimumFrameInterval.timescale != 15) return 1;
+    if ([capture streamConfigurationForRate:45].minimumFrameInterval.timescale != 45) return 2;
+    if ([capture streamConfiguration].minimumFrameInterval.timescale != 60) return 3;
+    if ([capture streamConfigurationForRate:0].minimumFrameInterval.timescale != 60) return 4;
+    return 0;
 }
 
 int dp_test_fps_order(void) {
