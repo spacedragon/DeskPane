@@ -3952,10 +3952,10 @@ async fn handle_control_session<S>(
                                             if is_held && same_desktop {
                                                 let displays = desktop.list_displays().unwrap_or_default();
                                                 let mut held = slot_guard.held.lock().unwrap();
-                                                let _ = held.apply_event(&ev.event, displays.first(), &displays, desktop.as_ref());
+                                                let failed = held.apply_event(&ev.event, displays.first(), &displays, desktop.as_ref()).is_err();
                                                 // A failed release enters the
                                                 // retry path, not the void.
-                                                if held.release_pending() {
+                                                if failed || held.release_pending() {
                                                     held.release_all(desktop.as_ref());
                                                 }
                                             } else if is_held {
@@ -5016,11 +5016,11 @@ async fn handle_control_session<S>(
                         // An unconfirmed restart keeps held input only
                         // for a bounded grace period, never indefinitely.
                         expired = continuity_broken(slot_guard.held_desktop, video.current_desktop())
-                            || (video.was_running() && !video.permits(Some(health.epoch), independent));
-                        if !expired && !video.was_running() && slot_guard.held_desktop.is_some() {
+                            || (video.has_presented() && !video.permits(Some(health.epoch), independent));
+                        if !expired && !video.has_presented() && slot_guard.held_desktop.is_some() {
                             let since = *slot_guard.restart_grace_since.get_or_insert_with(Instant::now);
                             expired = since.elapsed() > Duration::from_secs(2);
-                        } else if video.was_running() {
+                        } else if video.has_presented() {
                             slot_guard.restart_grace_since = None;
                         }
                     }

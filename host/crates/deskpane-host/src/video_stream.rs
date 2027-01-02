@@ -2989,12 +2989,13 @@ impl ActiveVideoStream {
         lock_gate(&self.gate, "current_desktop").desktop_id
     }
 
-    /// Whether a format has been established, i.e. the stream has
-    /// presented at least once since the last invalidation. A media
-    /// restart clears it, so a same-desktop restart gap is told
-    /// apart from an ordinary lease expiry on a running stream.
-    pub(crate) fn was_running(&self) -> bool {
-        lock_gate(&self.gate, "was_running").format.is_some()
+    /// Whether a frame has been presented since the last
+    /// invalidation. Format readiness alone is not confirmation:
+    /// a restart sets the format before any frame is shown, so
+    /// presented distinguishes an ordinary lease expiry from an
+    /// unconfirmed restart gap.
+    pub(crate) fn has_presented(&self) -> bool {
+        lock_gate(&self.gate, "has_presented").presented.is_some()
     }
 
     pub(crate) fn permit(&self, epoch: Option<u32>, independent: bool) -> Permit {
@@ -3350,6 +3351,16 @@ mod tests {
             assert!(burst_queue_bytes(60, pace, reserve) < bytes);
             assert!(burst_queue_bytes(60, 1_000_000_000, reserve) > bytes);
         }
+    }
+
+    #[test]
+    fn invalidate_clears_presented_so_a_restart_gap_is_not_running() {
+        let mut g = Gate::new(60);
+        g.presented = Some((1, Instant::now()));
+        g.format = Some(status(0, VideoStreamState::Running, None));
+        assert!(g.presented.is_some() && g.format.is_some());
+        g.invalidate();
+        assert!(g.presented.is_none());
     }
 
     #[test]
