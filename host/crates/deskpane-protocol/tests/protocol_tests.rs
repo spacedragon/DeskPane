@@ -462,6 +462,7 @@ fn audio_streaming_protocol_and_datagram_header_roundtrip() {
     assert_eq!(alias_mode, AudioCaptureMode::SystemAll);
 
     let status = WireMessage::v1(MessageBody::AudioStreamStatus(AudioStreamStatus {
+        generation: 0,
         first_seq: Some(0),
         stream_id: BROADCAST_STREAM_ID,
         state: AudioStreamState::Running,

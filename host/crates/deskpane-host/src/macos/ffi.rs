@@ -78,6 +78,8 @@ extern "C" {
     #[cfg(test)]
     pub fn dp_test_audio_plan() -> c_int;
     #[cfg(test)]
+    pub fn dp_test_fps_order() -> c_int;
+    #[cfg(test)]
     pub fn dp_test_audio_ready_order() -> c_int;
     #[cfg(test)]
     pub fn dp_test_audio_ready_generations() -> c_int;

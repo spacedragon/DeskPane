@@ -109,6 +109,10 @@ pub fn default_audio_stream_provider() -> Option<Arc<dyn AudioStreamProvider>> {
 /// Active session audio stream with RAII cleanup of WASAPI capture thread and QUIC datagram sender.
 pub struct ActiveAudioStream {
     pub stream_id: u16,
+    /// Registration generation reported with the Running status; zero
+    /// until a provider reports one. Terminal events for another
+    /// generation must not tear this stream down.
+    pub(crate) generation: u64,
     pub(crate) pcm: bool,
     producer: Box<dyn AudioStreamProducerHandle>,
     sender_task: tokio::task::JoinHandle<()>,
@@ -266,11 +270,13 @@ impl ActiveAudioStream {
                         frame_duration_ms,
                         bitrate_bps,
                         device_name,
+                        generation,
                     } => {
                         // Reserve the first packet before publishing the boundary.
                         // Control and media can arrive in either order.
                         reserved_seq = process_audio.then(|| sequence.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
                         let _ = status_tx.send(AudioStreamStatus {
+                            generation,
                             first_seq: reserved_seq,
                             stream_id,
                             state: AudioStreamState::Running,
@@ -385,9 +391,10 @@ impl ActiveAudioStream {
                             }
                         }
                     }
-                    AudioPipelineEvent::Error { stream_id, message } => {
+                    AudioPipelineEvent::Error { stream_id, message, generation } => {
                         tracing::warn!(stream_id, "audio stream failed: {message}");
                         let _ = status_tx.send(AudioStreamStatus {
+                            generation,
                             first_seq: None,
                             stream_id,
                             state: AudioStreamState::Error,
@@ -403,6 +410,7 @@ impl ActiveAudioStream {
                     }
                     AudioPipelineEvent::Stopped { stream_id } => {
                         let _ = status_tx.send(AudioStreamStatus {
+                            generation: 0,
                             first_seq: None,
                             stream_id,
                             state: AudioStreamState::Stopped,
@@ -433,6 +441,7 @@ impl ActiveAudioStream {
 
         Ok(Self {
             stream_id,
+            generation: 0,
             pcm,
             producer,
             sender_task,

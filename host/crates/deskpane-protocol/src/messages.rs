@@ -1189,6 +1189,10 @@ pub struct AudioStreamStatus {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Registration generation for in-process teardown matching only;
+    /// never sent on the wire.
+    #[serde(skip)]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

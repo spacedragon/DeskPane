@@ -954,6 +954,7 @@ impl AudioStreamProvider for Portal {
             frame_duration_ms: 5,
             bitrate_bps: config.bitrate_bps,
             device_name: "Authorized output monitor".into(),
+                    generation: 0,
         });
         routes.audio = Some((id, config.stream_id, tx));
         Ok(Box::new(Producer(self.clone(), id)))

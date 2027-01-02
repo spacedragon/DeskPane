@@ -478,6 +478,7 @@ int dp_audio_exclusion_available(void);
     uint8_t audioOutput;
     uint8_t bt709;
     uint64_t audioGeneration;
+    uint64_t fpsRequestGeneration;
     BOOL started;
     BOOL audioConfigured;
     BOOL audioReadyAnnounced;
@@ -486,6 +487,10 @@ int dp_audio_exclusion_available(void);
     int64_t next_pts;
 }
 @end
+
+static BOOL dp_fps_confirm_valid(uint64_t request, uint64_t current, BOOL live, BOOL succeeded) {
+    return live && succeeded && request == current;
+}
 
 static BOOL dp_audio_ready_now(BOOL started, BOOL configured, BOOL capture_audio, BOOL announced, BOOL generation_matches, BOOL live) {
     return live && started && configured && capture_audio && !announced && generation_matches;
@@ -1049,24 +1054,35 @@ void dp_capture_set_fps(void *handle, uint32_t fps) {
     if (capture == NULL || fps == 0) {
         return;
     }
-    atomic_store(&capture->fps, fps);
+    // Bind this immutable request to a generation. Only the newest
+    // request may confirm, and only while the capture is alive.
+    uint64_t request = ++capture->fpsRequestGeneration;
+    __weak DpCapture *weakSelf = capture;
     dispatch_async(capture->queue, ^{
-        if (capture->stream == NULL || atomic_load(&capture->stopped)) {
+        DpCapture *strong = weakSelf;
+        if (strong == nil || strong->stream == NULL || atomic_load(&strong->stopped)) {
             return;
         }
-        [capture->stream updateConfiguration:[capture streamConfiguration] completionHandler:^(NSError *error) {
-            if (error == nil) {
+        [strong->stream updateConfiguration:[strong streamConfiguration] completionHandler:^(NSError *error) {
+            // The completion runs on a stream-internal queue. Re-enter
+            // the capture queue, where liveness and currency are
+            // decided, and never hold a strong reference past teardown.
+            dispatch_async(strong->queue, ^{
+                if (!dp_fps_confirm_valid(request, strong->fpsRequestGeneration, !atomic_load(&strong->stopped), error == nil)) {
+                    return;
+                }
+                atomic_store(&strong->fps, fps);
+                if (strong->encoder != NULL) {
+                    int32_t rate = (int32_t)fps;
+                    CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &rate);
+                    VTSessionSetProperty(strong->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, n);
+                    CFRelease(n);
+                }
                 char text[16];
                 snprintf(text, sizeof(text), "%u", fps);
-                [capture emit:kDpFpsConfirmed message:text generation:0];
-            }
+                [strong emit:kDpFpsConfirmed message:text generation:0];
+            });
         }];
-        if (capture->encoder != NULL) {
-            int32_t rate = (int32_t)fps;
-            CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &rate);
-            VTSessionSetProperty(capture->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, n);
-            CFRelease(n);
-        }
     });
 }
 
@@ -1412,6 +1428,17 @@ int dp_test_idle_keeps_the_picture(void) {
         && dp_status_retires_picture(SCFrameStatusBlank)
         && dp_status_retires_picture(SCFrameStatusSuspended)
         && dp_status_retires_picture(SCFrameStatusStopped);
+}
+
+int dp_test_fps_order(void) {
+    // Out-of-order completions: only the newest request confirms.
+    if (dp_fps_confirm_valid(1, 2, YES, YES)) return 1;
+    if (!dp_fps_confirm_valid(2, 2, YES, YES)) return 2;
+    // A rejected update never confirms.
+    if (dp_fps_confirm_valid(2, 2, YES, NO)) return 3;
+    // Shutdown with a request pending never confirms.
+    if (dp_fps_confirm_valid(2, 2, NO, YES)) return 4;
+    return 0;
 }
 
 int dp_test_audio_ready_order(void) {

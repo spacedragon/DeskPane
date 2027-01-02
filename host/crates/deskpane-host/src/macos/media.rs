@@ -308,6 +308,7 @@ fn started_event(hook: &AudioHook) -> AudioPipelineEvent {
         frame_duration_ms: hook.frame_duration_ms,
         bitrate_bps: hook.bitrate_bps,
         device_name: "System audio".into(),
+        generation: hook.generation,
     }
 }
 
@@ -338,6 +339,7 @@ impl Session {
         let event = AudioPipelineEvent::Error {
             stream_id: hook.stream_id,
             message: message.into(),
+            generation: hook.generation,
         };
         // A terminal error must not be dropped under backpressure: if the
         // queue is full, deliver it from a thread once room appears.
@@ -886,6 +888,7 @@ mod tests {
         assert_eq!(unsafe { ffi::dp_test_idr_keeps_parameter_sets() }, 0);
         assert_eq!(unsafe { ffi::dp_test_idle_keeps_the_picture() }, 1);
         assert_eq!(unsafe { ffi::dp_test_audio_plan() }, 0);
+        assert_eq!(unsafe { ffi::dp_test_fps_order() }, 0);
         assert_eq!(unsafe { ffi::dp_test_audio_ready_order() }, 0);
         assert_eq!(unsafe { ffi::dp_test_audio_ready_generations() }, 0, "dp_test_audio_ready_generations failed");
     }

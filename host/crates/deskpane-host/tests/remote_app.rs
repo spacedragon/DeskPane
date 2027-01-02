@@ -1494,7 +1494,8 @@ async fn live_quic_audio_delivers_opus_falls_back_from_unverified_pcm_and_stops_
                         frame_duration_ms: config.frame_duration_ms,
                         bitrate_bps: config.bitrate_bps,
                         device_name: "MockProcessLoopback".into(),
-                    })
+                                generation: 0,
+        })
                     .await;
                 let mut ts = 0u64;
                 while !stop_task.load(Ordering::Acquire) {
@@ -4181,7 +4182,8 @@ async fn shared_pid_audio_stops_immediately_when_bound_window_becomes_hidden_clo
                         frame_duration_ms: config.frame_duration_ms,
                         bitrate_bps: config.bitrate_bps,
                         device_name: "MockProcessLoopback".into(),
-                    })
+                                generation: 0,
+        })
                     .await;
                 let mut ts = 0u64;
                 while !stop_task.load(Ordering::Acquire) {
@@ -5525,7 +5527,8 @@ async fn process_audio_suspends_on_transient_loss_and_recovers_on_renegotiation(
                 frame_duration_ms: config.frame_duration_ms,
                 bitrate_bps: config.bitrate_bps,
                 device_name: "MockProcessLoopback".into(),
-            }).unwrap();
+                        generation: 0,
+        }).unwrap();
             self.senders.send(event_tx).unwrap();
             Ok(Box::new(CountingAudioHandle))
         }

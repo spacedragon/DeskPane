@@ -66,6 +66,7 @@ impl AudioStreamProvider for Synthetic {
             frame_duration_ms: c.frame_duration_ms,
             bitrate_bps: c.bitrate_bps,
             device_name: "synthetic".into(),
+                    generation: 0,
         })
         .unwrap();
         tokio::spawn(async move {

@@ -173,6 +173,12 @@ fn restart_audio_after_display_change(host_supports_audio_stream: bool, muted: b
     host_supports_audio_stream && !muted
 }
 
+/// Every network-audio start funnels through here: a muted session
+/// never starts a stream, whatever the caller asked for.
+fn start_audio_allowed(host_supports_audio_stream: bool, muted: bool) -> bool {
+    host_supports_audio_stream && !muted
+}
+
 fn desktop_after_unpair(
     removed: &str,
     selected: bool,
@@ -4101,7 +4107,9 @@ impl AppController {
     }
 
     fn start_network_audio_stream(&mut self) {
-        if !self.lifecycle.host_link.is_connected() || !self.host_supports_audio_stream {
+        if !self.lifecycle.host_link.is_connected()
+            || !start_audio_allowed(self.host_supports_audio_stream, self.profile(Surface::Session).audio.muted)
+        {
             return;
         }
         let mut req = StartAudioStream::default_low_latency();
@@ -4958,16 +4966,34 @@ impl AppController {
 
     pub fn toggle_audio_mute(&mut self) {
         let muted = !self.profile(Surface::Session).audio.muted;
-        self.edit_profile(Surface::Session, |p| p.audio.muted = muted);
-        // A muted display change deliberately skipped the restart; an
-        // unmute must start the stream it skipped.
-        if !muted
-            && self.video_router.network_video_active
-            && self.host_supports_audio_stream
-            && !self.video_router.network_audio_active
-        {
+        self.set_audio_muted(muted, Surface::Session);
+    }
+
+    /// Set the mute preference on one surface and keep this session's
+    /// audio stream in step: muting stops it, unmuting starts it once
+    /// when video is active. Both mute entry points go through here.
+    pub fn set_audio_muted(&mut self, muted: bool, surface: Surface) {
+        self.edit_profile(surface, |p| p.audio.muted = muted);
+        if muted {
+            self.stop_network_audio_stream();
+        } else if self.video_router.network_video_active && !self.video_router.network_audio_active {
             self.start_network_audio_stream();
         }
+    }
+
+    fn stop_network_audio_stream(&mut self) {
+        if !self.video_router.network_audio_active {
+            return;
+        }
+        self.video_router.network_audio_active = false;
+        self.requested_audio = None;
+        self.actual_audio = None;
+        if self.lifecycle.host_link.is_connected() {
+            self.host_client.send(WireMessage::v1(MessageBody::StopAudioStream(
+                StopAudioStream { stream_id: self.audio_stream_id },
+            )));
+        }
+        self.bridge.stop_network_audio();
     }
 
     pub fn retry_audio_permission(&mut self) {
@@ -5214,7 +5240,7 @@ fn mcp_desktop_session_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, restart_audio_after_display_change, retained_window_session_ids, should_auto_select_network_video};
+    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, restart_audio_after_display_change, retained_window_session_ids, should_auto_select_network_video, start_audio_allowed};
 
     #[test]
     fn display_change_restarts_audio_from_preference_not_stale_active_state() {
@@ -5224,6 +5250,13 @@ mod tests {
         assert!(restart_audio_after_display_change(true, false));
         assert!(!restart_audio_after_display_change(false, false));
         assert!(!restart_audio_after_display_change(true, true));
+    }
+
+    #[test]
+    fn muted_sessions_never_start_network_audio() {
+        assert!(start_audio_allowed(true, false));
+        assert!(!start_audio_allowed(true, true));
+        assert!(!start_audio_allowed(false, false));
     }
     use crate::model::state::VideoSourcePreference;
 

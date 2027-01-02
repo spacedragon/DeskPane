@@ -1755,9 +1755,8 @@ impl MainWindowView {
                     .when(!audio.is_muted_pref, |b| b.outline())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.controller.update(cx, |ctrl, cx| {
-                            ctrl.edit_profile(Surface::Settings, |p| {
-                                p.audio.muted = !p.audio.muted
-                            });
+                            let muted = !ctrl.profile(Surface::Settings).audio.muted;
+                            ctrl.set_audio_muted(muted, Surface::Settings);
                             cx.notify();
                         });
                     })),

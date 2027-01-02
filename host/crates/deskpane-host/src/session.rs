@@ -4163,6 +4163,7 @@ async fn handle_control_session<S>(
                                 if !matches!(req.capture_mode, AudioCaptureMode::SystemAll) {
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
+                                            generation: 0,
                                             first_seq: None,
                                             stream_id: req.stream_id,
                                             state: AudioStreamState::Unsupported,
@@ -4185,6 +4186,7 @@ async fn handle_control_session<S>(
                                     }
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
+                                            generation: 0,
                                             first_seq: None,
                                             stream_id: req.stream_id,
                                             state: AudioStreamState::Starting,
@@ -4224,6 +4226,7 @@ async fn handle_control_session<S>(
                                             );
                                             outbound.push(WireMessage::v1(
                                                 MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                    generation: 0,
                                                     first_seq: None,
                                                     stream_id: req.stream_id,
                                                     state: AudioStreamState::Error,
@@ -4248,6 +4251,7 @@ async fn handle_control_session<S>(
                                     };
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
+                                            generation: 0,
                                             first_seq: None,
                                             stream_id: req.stream_id,
                                             state: AudioStreamState::Unsupported,
@@ -4275,6 +4279,7 @@ async fn handle_control_session<S>(
                                 }
                                 outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                     AudioStreamStatus {
+                                        generation: 0,
                                         first_seq: None,
                                         stream_id: stop.stream_id,
                                         state: AudioStreamState::Stopped,
@@ -4319,7 +4324,26 @@ async fn handle_control_session<S>(
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
             Some(status) = audio_status_rx.recv() => {
-                if slot_guard.active_audio.as_ref().is_some_and(|a| a.stream_id == status.stream_id) {
+                if let Some(active) = slot_guard.active_audio.as_mut() {
+                    if active.stream_id == status.stream_id {
+                        if status.state == AudioStreamState::Running {
+                            active.generation = status.generation;
+                        } else if status.state == AudioStreamState::Error
+                            && (status.generation == 0 || status.generation == active.generation)
+                        {
+                            // Terminal for this registration only. A
+                            // delayed error from a previous registration
+                            // on the same stream ID leaves the new
+                            // stream (and its PCM reservation) intact.
+                            if let Some(active) = slot_guard.active_audio.take() {
+                                active.stop();
+                            }
+                        }
+                    }
+                }
+                if slot_guard.active_audio.as_ref().is_some_and(|a| a.stream_id == status.stream_id)
+                    || status.state == AudioStreamState::Error
+                {
                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(status)));
                 }
             }
