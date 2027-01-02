@@ -180,6 +180,27 @@ test('returning to the page restarts audio the Host ended with the video', (t) =
   assert.ok(!s.log().some(([type]) => type === 'start_audio_stream'));
 });
 
+test('muted pages never request audio on running, display change, or return', (t) => {
+  const s = start(t, { listening: false, sound: { format: {}, accept() {}, reset() {} } });
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  s.say('display_state', { displays: [display('a', true), display('b')], selected_display_id: 'b' });
+  s.desktop.visible = false;
+  s.desktop.visible = true;
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  assert.ok(!s.log().some(([type]) => type === 'start_audio_stream'));
+});
+
+test('a display change restarts audio exactly once when the new stream runs', (t) => {
+  const s = start(t, { sound: { format: {}, accept() {}, reset() {} } });
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  s.log();
+  s.say('display_state', { displays: [display('a', true), display('b')], selected_display_id: 'b' });
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  assert.equal(s.log().filter(([type]) => type === 'start_audio_stream').length, 1);
+});
+
 test('a Mac picture acknowledges the media epoch and input carries the separate Host token', (t) => {
   const s = start(t, { welcome: { capabilities: { video_stream: true, desktop_input: true, macos_keyboard: true } } });
   assert.ok(s.input.macosHost);

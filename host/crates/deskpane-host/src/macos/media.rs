@@ -541,6 +541,7 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, code: c_int, text: *const c_char
                         live.fps.store(fps, Ordering::Release);
                     }
                 }
+                return;
             }
             2 | 3 => {
                 session.capture = None;
@@ -840,6 +841,21 @@ mod tests {
         producer.set_fps(Some(30));
         assert_eq!(live.fps.load(Ordering::Acquire), 60);
         std::mem::forget(producer);
+    }
+
+    #[test]
+    fn a_native_fps_confirmation_through_on_event_publishes_no_error() {
+        let mut probe = crate::video_stream::ControlProbe::new();
+        let mut live = Live {
+            session: Shared::default(), sink: probe.sink(), stream_id: 1,
+            fps: std::sync::atomic::AtomicU32::new(60), desktop_id: 42,
+            announced: AtomicBool::new(false), lost: AtomicBool::new(false),
+        };
+        let ctx: *mut c_void = std::ptr::from_mut(&mut live).cast();
+        live.session.lock().unwrap().capture = Some((0, ctx as usize));
+        unsafe { on_event(ctx, 7, std::ffi::CString::new("15").unwrap().as_ptr(), 0) };
+        assert_eq!(live.fps.load(Ordering::Acquire), 15);
+        assert!(probe.drain_status().is_empty(), "confirmation must not publish an error");
     }
 
     #[test]

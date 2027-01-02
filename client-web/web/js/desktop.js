@@ -495,7 +495,7 @@ export class Desktop {
   }
 
   #startSound() {
-    if (!this.#audible || this.#audioRequested || !this.#visible) return;
+    if (!this.#audible || !this.#listening || this.#audioRequested || !this.#visible) return;
     if (this.#audioRestartPending && this.video?.state !== 'running') return;
     this.#audioRestartPending = false;
     this.#audioRequested = true;

@@ -3098,6 +3098,14 @@ impl ControlProbe {
         self.gate.lock().unwrap().input_epoch
     }
 
+    pub(crate) fn drain_status(&mut self) -> Vec<(u32, VideoStreamStatus)> {
+        let mut drained = Vec::new();
+        while let Ok(item) = self._status.try_recv() {
+            drained.push(item);
+        }
+        drained
+    }
+
     pub(crate) fn accepts(&self, epoch: Option<u32>) -> bool {
         self.gate.lock().unwrap().accepts_input(epoch, true)
     }
