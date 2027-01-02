@@ -620,19 +620,109 @@ test('a fast foreground return waits for health from the restarted stream', (t) 
 async function relaySound(t) {
   const decoded = [];
   const flushed = [];
-  const saved = { AudioContext: globalThis.AudioContext, AudioWorkletNode: globalThis.AudioWorkletNode, AudioDecoder: globalThis.AudioDecoder, EncodedAudioChunk: globalThis.EncodedAudioChunk };
+  const decoders = [];
+  const players = [];
+  const saved = {
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    AudioDecoder: globalThis.AudioDecoder,
+    EncodedAudioChunk: globalThis.EncodedAudioChunk,
+    Audio: globalThis.Audio,
+    MediaStream: globalThis.MediaStream,
+  };
   globalThis.AudioContext = class { state = 'running'; destination = {}; async resume() {} audioWorklet = { addModule: async () => {} }; };
   globalThis.AudioWorkletNode = class { port = { onmessage: null, postMessage: (data) => flushed.push(data) }; connect() {} disconnect() {} };
-  globalThis.AudioDecoder = class { state = 'configured'; configure() {} decode(chunk) { decoded.push(chunk.data); } close() { this.state = 'closed'; } };
+  globalThis.AudioDecoder = class {
+    state = 'configured';
+    closed = false;
+    constructor() { decoders.push(this); }
+    configure() {}
+    decode(chunk) { decoded.push(chunk.data); }
+    close() { this.state = 'closed'; this.closed = true; }
+  };
   globalThis.EncodedAudioChunk = class { constructor({ data }) { this.data = data; } };
+  globalThis.MediaStream = class { constructor(tracks) { this.tracks = tracks; } };
+  globalThis.Audio = class {
+    muted = false;
+    srcObject = null;
+    constructor() { players.push(this); }
+    play() { return Promise.resolve(); }
+  };
   t.after(() => Object.assign(globalThis, saved));
   const sound = new Sound({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
   await sound.unlock();
-  return { sound, decoded, flushed };
+  return { sound, decoded, flushed, decoders, players };
 }
 
+test('muting before first Running or after startup failure sends no invalid stop and unmute starts once', (t) => {
+  const assertValidU16 = (messages) => {
+    for (const [type, payload] of messages) {
+      if (type === 'start_audio_stream' || type === 'stop_audio_stream') {
+        assert.ok(Number.isInteger(payload.stream_id) && payload.stream_id >= 0 && payload.stream_id <= 65535,
+          `invalid u16 stream_id in ${type}: ${payload.stream_id}`);
+      }
+    }
+  };
+  const audioMessages = (s) => {
+    const all = s.log();
+    assertValidU16(all);
+    return all.filter(([type]) => /audio/.test(type)).map(([type, p]) => [type, p.stream_id]);
+  };
+
+  // Early mute before first Running, then unmute before Running, then Running twice.
+  const early = start(t, { sound: { format: {}, accept() {}, reset() {}, resetStream() {} }, listening: true });
+  assert.equal(early.desktop.listening, true);
+  assert.deepEqual(audioMessages(early), []);
+  early.desktop.listening = false;
+  assert.equal(early.desktop.listening, false, 'local mute updates immediately');
+  assert.deepEqual(audioMessages(early), [], 'no stop_audio_stream before first request');
+  early.desktop.listening = true;
+  assert.equal(early.desktop.listening, true);
+  assert.deepEqual(audioMessages(early), [], 'unmute before Running waits for Running');
+  early.say('video_stream_status', { stream_id: 0, state: 'running' });
+  early.say('video_stream_status', { stream_id: 0, state: 'running' });
+  assert.deepEqual(audioMessages(early), [['start_audio_stream', 65535]]);
+
+  // Video startup failure followed by mute, then unmute and Running.
+  const videoFailed = start(t, { sound: { format: {}, accept() {}, reset() {}, resetStream() {} }, listening: true });
+  videoFailed.say('video_stream_status', { stream_id: 0, state: 'error', reason: 'capture-start-failed' });
+  videoFailed.desktop.listening = false;
+  assert.equal(videoFailed.desktop.listening, false);
+  assert.deepEqual(audioMessages(videoFailed), []);
+  videoFailed.desktop.listening = true;
+  assert.deepEqual(audioMessages(videoFailed), []);
+  videoFailed.say('video_stream_status', { stream_id: 0, state: 'running' });
+  assert.deepEqual(audioMessages(videoFailed), [['start_audio_stream', 65535]]);
+
+  // Audio startup failure clears only the matching request; mute sends no stop; late stale status cannot clear a replacement.
+  for (const terminal of ['error', 'unsupported', 'stopped']) {
+    const failed = start(t, { sound: { format: {}, accept() {}, reset() {}, resetStream() {} }, listening: true });
+    failed.say('video_stream_status', { stream_id: 0, state: 'running' });
+    assert.deepEqual(audioMessages(failed), [['start_audio_stream', 65535]]);
+    failed.say('audio_stream_status', { stream_id: 65535, state: terminal });
+    if (terminal !== 'stopped') assert.equal(failed.desktop.hostSound, 'failed');
+    failed.desktop.listening = false;
+    assert.equal(failed.desktop.listening, false);
+    assert.deepEqual(audioMessages(failed), [], `no stop after terminal ${terminal}`);
+    failed.desktop.listening = true;
+    assert.deepEqual(audioMessages(failed), [['start_audio_stream', 65534]]);
+    assert.equal(failed.desktop.hostSound, 'on');
+    // Late terminal status from old stream 65535 must not clear active 65534.
+    failed.say('audio_stream_status', { stream_id: 65535, state: 'error' });
+    failed.say('audio_stream_status', { stream_id: 65535, state: 'stopped' });
+    assert.equal(failed.desktop.hostSound, 'on');
+    failed.say('video_stream_status', { stream_id: 0, state: 'running' });
+    assert.deepEqual(audioMessages(failed), [], 'still active after stale status');
+    failed.desktop.listening = false;
+    assert.deepEqual(audioMessages(failed), [['stop_audio_stream', 65534]]);
+  }
+});
+
 test('a display switch resets relay audio so a new stream sequence 1 decodes after old 2000', async (t) => {
-  const { sound, decoded } = await relaySound(t);
+  const { sound, decoded, flushed, decoders, players } = await relaySound(t);
+  const track = { kind: 'audio', id: 'webrtc-audio-1' };
+  let trackFailed = 0;
+  sound.track(track, () => { trackFailed++; });
   const s = start(t, { sound });
   s.say('video_stream_status', { stream_id: 0, state: 'running' });
   assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [['start_audio_stream', { stream_id: 65535 }]]);
@@ -641,6 +731,11 @@ test('a display switch resets relay audio so a new stream sequence 1 decodes aft
   s.say('display_state', { displays: [display('a', true), display('b')] });
   s.say('video_stream_status', { stream_id: 0, state: 'running' });
   assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [['start_audio_stream', { stream_id: 65534 }]]);
+  assert.equal(decoders[0].closed, true, 'previous relay decoder is closed');
+  assert.ok(flushed.includes(null), 'worklet buffer is flushed');
+  assert.equal(players.length, 1);
+  assert.deepEqual(players[0].srcObject?.tracks, [track], 'WebRTC audio track stays attached across relay reset');
+  assert.equal(trackFailed, 0);
   s.audio(65534, 1);
   assert.equal(decoded.length, 2);
   s.audio(65535, 2001);
@@ -649,8 +744,50 @@ test('a display switch resets relay audio so a new stream sequence 1 decodes aft
   assert.equal(decoded.length, 3);
 });
 
+test('hide and show restarts relay audio with first packet, filters delayed old packets, and preserves WebRTC track', async (t) => {
+  const { sound, decoded, flushed, decoders, players } = await relaySound(t);
+  const track = { kind: 'audio', id: 'webrtc-audio-2' };
+  let trackFailed = 0;
+  sound.track(track, () => { trackFailed++; });
+  const s = start(t, { sound });
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [['start_audio_stream', { stream_id: 65535 }]]);
+  s.audio(65535, 2000);
+  assert.equal(decoded.length, 1);
+
+  s.desktop.visible = false;
+  // Delayed packets from the previous stream while hidden are ignored.
+  s.audio(65535, 2001);
+  assert.equal(decoded.length, 1);
+  s.log();
+
+  s.desktop.visible = true;
+  assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [], 'waits for Running after reshow');
+  s.audio(65535, 2002);
+  assert.equal(decoded.length, 1, 'delayed old packets stay filtered before new stream starts');
+
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [['start_audio_stream', { stream_id: 65534 }]]);
+  assert.equal(decoders[0].closed, true);
+  assert.ok(flushed.includes(null));
+  assert.deepEqual(players[0].srcObject?.tracks, [track], 'WebRTC audio player survives hide/show relay reset');
+  assert.equal(trackFailed, 0);
+
+  // Delayed old packet after new stream adoption is filtered; first packet seq 1 of new stream decodes at once.
+  s.audio(65535, 2003);
+  assert.equal(decoded.length, 1);
+  s.audio(65534, 1);
+  assert.equal(decoded.length, 2);
+  s.audio(65535, 2004);
+  assert.equal(decoded.length, 2);
+  s.audio(65534, 2);
+  assert.equal(decoded.length, 3);
+});
+
 test('recovery via listening resets relay audio and ignores the old stream', async (t) => {
-  const { sound, decoded } = await relaySound(t);
+  const { sound, decoded, players } = await relaySound(t);
+  const track = { kind: 'audio', id: 'webrtc-audio-3' };
+  sound.track(track, () => {});
   const s = start(t, { sound });
   s.say('video_stream_status', { stream_id: 0, state: 'running' });
   s.audio(65535, 2000);
@@ -659,6 +796,7 @@ test('recovery via listening resets relay audio and ignores the old stream', asy
   s.desktop.listening = false;
   s.desktop.listening = true;
   assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [['start_audio_stream', { stream_id: 65534 }]]);
+  assert.deepEqual(players[0].srcObject?.tracks, [track]);
   s.audio(65534, 1);
   assert.equal(decoded.length, 2);
   s.audio(65535, 2001);

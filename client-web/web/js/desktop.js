@@ -25,7 +25,6 @@ export class Desktop {
   #awaitingRecoveryKey = false;
   #recoveryAsked = false;
   #recoveredAt = 0;
-  #audioRequested = false;
   #audioRestartPending = false;
   #shown = null;
   #acked = null;
@@ -38,7 +37,8 @@ export class Desktop {
   #stopsPending = 0;
   #streaming = null;
   #listening;
-  #audioStream = AUDIO_STREAM + 1;
+  #audioStream = AUDIO_STREAM;
+  #requestedAudioStream = null;
   #ended = false;
   #lan = null;
   fallback = null;
@@ -82,7 +82,7 @@ export class Desktop {
       video: (frame) => this.#frame(frame),
       gap: (epoch) => this.#streaming && this.#picture.lost(epoch, 'frame_lost'),
       // Packets of a stream that was stopped can still be on their way.
-      audio: (stream, seq, data) => stream === this.#audioStream && this.#sound?.accept(seq, data),
+      audio: (stream, seq, data) => stream === this.#requestedAudioStream && this.#sound?.accept(seq, data),
       closed: (reason) => {
         if (reason === 'revoked') this.#error = { code: 'unauthorized', message: 'deskpane:revoked' };
         if (reason === 'taken_over') this.#error = { code: 'session_busy', message: 'taken_over' };
@@ -116,7 +116,8 @@ export class Desktop {
 
   #relay(reason) {
     if (!this.#lan || this.#ended) return;
-    this.#audioRequested = false;
+    this.#requestedAudioStream = null;
+    this.video = null;
     this.#lan.close();
     // Clear the local key state without sending a second release over iroh.
     this.#input.allow(null, 'signal_lost');
@@ -261,7 +262,7 @@ export class Desktop {
       // foreground return can race both the last health and the last key.
       this.#health = null;
       this.#stopsPending++;
-      this.#audioRequested = false;
+      this.#requestedAudioStream = null;
       this.video = null;
       this.#send('stop_stream', { stream_id: 0 });
       this.#streaming = null;
@@ -427,6 +428,9 @@ export class Desktop {
         if (payload.state === 'stopped' && this.#streaming !== null) return;
         this.video = payload;
         if (payload.state === 'running') this.#startSound();
+        if (['secure_desktop_protected', 'error', 'unsupported'].includes(payload.state)) {
+          this.#audioRestartPending = true;
+        }
         if (['secure_desktop_protected', 'error'].includes(payload.state)) {
           this.#invalidate(payload.state);
         } else {
@@ -434,8 +438,14 @@ export class Desktop {
         }
         return;
       case 'audio_stream_status':
-        if (payload.stream_id !== this.#audioStream) return;
+        if (payload.stream_id !== this.#requestedAudioStream) return;
         this.audio = payload;
+        // A terminal state ends this request: a later mute must not stop
+        // a stream that already failed or stopped, and the next running
+        // video may request a fresh one. Stale IDs never reach here.
+        if (['error', 'unsupported', 'stopped'].includes(payload.state)) {
+          this.#requestedAudioStream = null;
+        }
         return this.#on.change();
       case 'control_state':
         if (payload.reason === 'display_changed' && !payload.active) {
@@ -457,8 +467,9 @@ export class Desktop {
         if (this.#lan) return this.#relay('display');
         // Replacing the capture ends its audio; restart it once the new
         // stream reports running, if sound is still wanted.
-        this.#audioRequested = false;
+        this.#requestedAudioStream = null;
         this.#audioRestartPending = true;
+        this.video = null;
         if (this.target) this.#watch();
         else this.#streaming = null;
         this.#gate('display_changed');
@@ -516,25 +527,34 @@ export class Desktop {
   }
 
   #startSound() {
-    if (!this.#audible || !this.#listening || this.#audioRequested || !this.#visible) return;
+    if (!this.#audible || !this.#listening || this.#requestedAudioStream !== null || !this.#visible) return;
     if (this.#audioRestartPending && this.video?.state !== 'running') return;
     this.#audioRestartPending = false;
-    this.#audioRequested = true;
+    const stream_id = this.#audioStream;
+    this.#audioStream = stream_id > 1 ? stream_id - 1 : AUDIO_STREAM;
+    this.#requestedAudioStream = stream_id;
+    this.audio = null;
     // The new stream restarts its sequence; the callback above already
     // filters packets from the previous stream ID.
     this.#sound?.resetStream?.();
-    this.#send('start_audio_stream', { stream_id: --this.#audioStream });
+    this.#send('start_audio_stream', { stream_id });
   }
 
   /** The Host captures and sends its sound only while someone wants to hear it. */
+  get listening() {
+    return this.#listening;
+  }
+
   set listening(listening) {
     if (listening === this.#listening) return;
     this.#listening = listening;
     if (this.#lan && !this.#lan.active) return;
     if (listening) this.#startSound();
-    else if (this.#audible) {
-      this.#audioRequested = false;
-      this.#send('stop_audio_stream', { stream_id: this.#audioStream });
+    else if (this.#requestedAudioStream !== null) {
+      // Only an outstanding request has a valid u16 ID to stop.
+      const stream_id = this.#requestedAudioStream;
+      this.#requestedAudioStream = null;
+      this.#send('stop_audio_stream', { stream_id });
     }
   }
 
