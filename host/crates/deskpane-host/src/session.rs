@@ -467,6 +467,37 @@ fn late_ack_after_grace_expires_key_and_button_and_failed_release_retries() {
     assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
 }
 
+/// After a media interruption that independent input survives, the
+/// held key and button still release normally through the held
+/// tracker, and a rejected first release of one device retries
+/// without dropping the other hold.
+#[test]
+fn recovered_independent_holds_release_normally_and_retry_failed_release() {
+    use crate::desktop::mock::MockDesktopBackend;
+    use deskpane_protocol::{KeyCode, MouseButton};
+
+    let desktop = MockDesktopBackend::default();
+    let displays = desktop.list_displays().unwrap();
+    let mut held = InputStateTracker::default();
+    held.apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false }, displays.first(), &displays, &desktop).unwrap();
+    held.apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true }, displays.first(), &displays, &desktop).unwrap();
+    // Normal releases of both devices succeed immediately.
+    held.apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false }, displays.first(), &displays, &desktop).unwrap();
+    held.apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: false }, displays.first(), &displays, &desktop).unwrap();
+    assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+    // A rejected first button release leaves only the button held;
+    // the retry releases it.
+    held.apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false }, displays.first(), &displays, &desktop).unwrap();
+    held.apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true }, displays.first(), &displays, &desktop).unwrap();
+    desktop.reject_next_button_up();
+    assert_eq!(held.release_all(&desktop), 1);
+    assert_eq!(held.pressed_keys(), &[] as &[KeyCode]);
+    assert_eq!(held.pressed_buttons(), &[MouseButton::Left]);
+    assert_eq!(held.release_all(&desktop), 1);
+    assert!(!held.release_pending());
+    assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+}
+
 /// The production rejected-release branch, key case: the first
 /// W up is rejected and the branch retries through cleanup,
 /// succeeding without any new input and releasing only W.
@@ -4218,15 +4249,17 @@ async fn handle_control_session<S>(
                                     ev.video_epoch.is_none()
                                 };
                                 if !accepted {
-                                    if let Some(video) = slot_guard.active_video.as_ref() {
-                                        if video.grace_lapsed() {
-                                            // A presentation arrived after the
-                                            // grace deadline: release the expired
-                                            // holds before any new input is
-                                            // admitted, and keep the latch if
-                                            // a release still fails.
-                                            slot_guard.release_input();
-                                            clear_grace_when_held_released(video, &slot_guard.held);
+                                    if !independent {
+                                        if let Some(video) = slot_guard.active_video.as_ref() {
+                                            if video.grace_lapsed() {
+                                                // A presentation arrived after the
+                                                // grace deadline: release the expired
+                                                // holds before any new input is
+                                                // admitted, and keep the latch if
+                                                // a release still fails.
+                                                slot_guard.release_input();
+                                                clear_grace_when_held_released(video, &slot_guard.held);
+                                            }
                                         }
                                     }
                                     if !independent {
@@ -5305,12 +5338,12 @@ async fn handle_control_session<S>(
                         held.release_all(desktop.as_ref());
                     }
                 }
-                let mut expired = false;
                 if let Some(video) = &slot_guard.active_video {
                     let health = video.health(independent);
-                    if independent {
-                        let token = slot_guard.input_epoch.or(health.input_epoch);
-                        expired = !video.permits(token, independent);
+                    let (current_desktop, has_presented, permits, restart_started, grace_lapsed) =
+                        video.tick_state(independent, slot_guard.input_epoch);
+                    let expired = if independent {
+                        !permits
                     } else {
                         // A same-desktop media restart changes the gate
                         // epoch and can stale the lease; continuity is
@@ -5320,9 +5353,7 @@ async fn handle_control_session<S>(
                         // ordinary expiry and held input is cleaned up.
                         // An unconfirmed restart keeps held input only
                         // for a bounded grace period, never indefinitely.
-                        let (current_desktop, has_presented, permits, restart_started, grace_lapsed) =
-                            video.tick_state(Some(health.epoch), independent);
-                        expired = non_independent_tick_expired(
+                        non_independent_tick_expired(
                             slot_guard.held_desktop,
                             current_desktop,
                             has_presented,
@@ -5330,8 +5361,8 @@ async fn handle_control_session<S>(
                             restart_started,
                             grace_lapsed,
                             Instant::now(),
-                        );
-                    }
+                        )
+                    };
                     if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health)))); }
                     if independent && supports_hevc_recovery {
                         if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}

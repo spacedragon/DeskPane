@@ -1218,12 +1218,12 @@ impl Gate {
     fn invalidate(&mut self) {
         self.pause_preview();
         self.resume();
-        // Presented frames are retired here on every invalidation,
-        // including delivery expiry and peer stop. Anchor the
-        // bounded grace period at this transition so held input is
-        // never kept indefinitely without a restart notice; a valid
-        // presentation acknowledgement clears it.
-        self.restart_started.get_or_insert_with(Instant::now);
+        // Presented frames are retired here, but no restart grace is
+        // anchored: ordinary invalidations (delivery expiry, peer
+        // stop, broken chains) keep the normal lease expiry. Only an
+        // explicit same-desktop restart anchors `restart_started` at
+        // its call site, and only a valid presentation acknowledgement
+        // clears it.
         self.key = None;
         self.written = None;
         self.lost = None;
@@ -1289,10 +1289,14 @@ impl Gate {
 
     fn accepts_input(&self, epoch: Option<u32>, independent: bool) -> bool {
         // A presentation acknowledged after the grace deadline must not
-        // reopen input until the session has released the holds that
-        // deadline expired. The latch is set and cleared only under
-        // this lock, so a fresh `presented` alone never re-admits input.
-        if self.grace_lapsed {
+        // reopen non-independent input until the session has released
+        // the holds that deadline expired. The latch is set and cleared
+        // only under this lock, so a fresh `presented` alone never
+        // re-admits input. Independent input is bound to the desktop
+        // token, not the media generation, so a media interruption
+        // alone does not expire it; a desktop switch or token loss
+        // still does.
+        if !independent && self.grace_lapsed {
             return false;
         }
         if independent {
@@ -3125,12 +3129,22 @@ impl ActiveVideoStream {
 
     /// One consistent snapshot for the session's periodic held-input
     /// decision: (current desktop, presented since last invalidation,
-    /// input permitted for this epoch, restart anchor, grace lapsed).
-    /// A late acknowledgement arriving after this snapshot cannot
-    /// change the decision.
-    pub(crate) fn tick_state(&self, epoch: Option<u32>, independent: bool) -> (Option<u64>, bool, bool, Option<Instant>, bool) {
+    /// input permitted, restart anchor, grace lapsed). The media
+    /// generation used for the permission check is read inside this
+    /// lock, never taken from an earlier health snapshot, so a
+    /// concurrent restart cannot pair a stale generation with fresh
+    /// presentation state. For independent sessions the caller passes
+    /// its own recorded input token; the gate compares it with the
+    /// token bound at this instant, which is what makes a desktop
+    /// switch expire held input.
+    pub(crate) fn tick_state(&self, independent: bool, session_token: Option<u32>) -> (Option<u64>, bool, bool, Option<Instant>, bool) {
         let g = lock_gate(&self.gate, "tick_state");
-        (g.desktop_id, g.presented.is_some(), g.accepts_input(epoch, independent), g.restart_started, g.grace_lapsed)
+        let permits = if independent {
+            g.accepts_input(session_token, true)
+        } else {
+            g.accepts_input(Some(g.epoch), false)
+        };
+        (g.desktop_id, g.presented.is_some(), permits, g.restart_started, g.grace_lapsed)
     }
 
     /// Whether a grace deadline has lapsed and the pending release of
@@ -3530,35 +3544,40 @@ mod tests {
     }
 
     #[test]
-    fn delivery_expiry_anchors_a_bounded_grace_decided_from_gate_state() {
+    fn ordinary_delivery_fault_expires_immediately_without_restart_grace() {
         use crate::session::non_independent_tick_expired;
-        let mut g = Gate::new(60);
-        g.recovery = None;
-        g.desktop_id = Some(7);
-        g.presented = Some((1, Instant::now()));
-        g.sent.push_back(0x8001);
-        let epoch = g.epoch;
-        let t0 = Instant::now();
-        // Async delivery expiry, no restart notice, heartbeat alive.
-        // The invalidation anchors the grace, but the decision below
-        // is derived from the gate itself, never supplied by hand.
-        g.delivery(DeliveryEvent::Expired {
-            epoch, seq: 0x8001, bytes: 144_708, is_idr: true, elapsed_ms: 650,
-        });
-        assert!(g.restart_started.is_some(), "anchored at invalidation");
-        assert!(!g.grace_lapsed);
-        let expired = |now: Instant| {
-            non_independent_tick_expired(
+        for fault in ["expired", "peer_stopped"] {
+            let mut g = Gate::new(60);
+            g.recovery = None;
+            g.desktop_id = Some(7);
+            g.presented = Some((1, Instant::now()));
+            g.sent.push_back(0x8001);
+            let epoch = g.epoch;
+            let t0 = Instant::now();
+            // Ordinary delivery faults carry no restart notice, so
+            // they must not earn the restart grace: presentation is
+            // retired and the normal lease expires held input at
+            // once. The decision is derived from the gate itself.
+            match fault {
+                "expired" => g.delivery(DeliveryEvent::Expired {
+                    epoch, seq: 0x8001, bytes: 144_708, is_idr: true, elapsed_ms: 650,
+                }),
+                _ => g.delivery(DeliveryEvent::PeerStopped {
+                    epoch, seq: 0x8001, bytes: 144_708, is_idr: true, code: 0, elapsed_ms: 650,
+                }),
+            }
+            assert!(g.presented.is_none(), "{fault}");
+            assert_eq!(g.restart_started, None, "{fault}");
+            assert!(!g.grace_lapsed, "{fault}");
+            assert!(non_independent_tick_expired(
                 Some(7), g.desktop_id, g.presented.is_some(),
-                g.permits(Some(epoch)), g.restart_started, g.grace_lapsed, now,
-            )
-        };
-        assert!(!expired(t0 + Duration::from_millis(1000)));
-        assert!(expired(t0 + Duration::from_millis(2100)));
+                g.permits(Some(epoch)), g.restart_started, g.grace_lapsed, t0,
+            ), "{fault}");
+        }
     }
 
     #[test]
-    fn stalled_presentation_expires_held_input_and_a_late_ack_cannot_resurrect_it() {
+    fn explicit_restart_grace_expires_held_input_and_a_late_ack_cannot_resurrect_it() {
         use crate::session::non_independent_tick_expired;
         let mut g = Gate::new(60);
         g.recovery = None;
@@ -3567,12 +3586,12 @@ mod tests {
         g.sent.push_back(0x8001);
         let epoch = g.epoch;
         let t0 = Instant::now();
-        g.delivery(DeliveryEvent::Expired {
-            epoch, seq: 0x8001, bytes: 144_708, is_idr: true, elapsed_ms: 650,
-        });
-        let anchor = g.restart_started.expect("anchored at invalidation");
-        assert!(!non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.permits(Some(epoch)), Some(anchor), g.grace_lapsed, t0 + Duration::from_millis(1000)));
-        assert!(non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.permits(Some(epoch)), Some(anchor), g.grace_lapsed, t0 + Duration::from_millis(2100)));
+        // An explicit same-desktop restart anchors the grace, as the
+        // MediaRestart handler does.
+        g.presented = None;
+        g.restart_started = Some(t0);
+        assert!(!non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.permits(Some(epoch)), g.restart_started, g.grace_lapsed, t0 + Duration::from_millis(1000)));
+        assert!(non_independent_tick_expired(Some(7), Some(7), g.presented.is_some(), g.permits(Some(epoch)), g.restart_started, g.grace_lapsed, t0 + Duration::from_millis(2100)));
         // A valid acknowledgement arriving after the deadline latches
         // the lapse under the gate lock: presentation is fresh and
         // the raw lease would permit input, but the latch still
@@ -3608,6 +3627,45 @@ mod tests {
         assert_eq!(fresh.restart_started, None);
         assert!(!fresh.grace_lapsed);
         assert!(fresh.accepts_input(Some(fresh_epoch), false));
+    }
+
+    #[test]
+    fn independent_input_survives_a_late_ack_after_media_grace() {
+        let mut g = Gate::new(60);
+        g.bind(Some(7));
+        let first = g.input_epoch;
+        g.sent.push_back(1);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 1 });
+        assert!(g.accepts_input(first, true));
+        // A media restart whose acknowledgement arrives after the
+        // grace deadline latches the lapse for non-independent
+        // input, but the desktop token is unchanged, so independent
+        // input keeps its holds and is still admitted.
+        let late_anchor = Instant::now().checked_sub(Duration::from_millis(2100)).unwrap_or_else(Instant::now);
+        g.restart_started = Some(late_anchor);
+        g.sent.push_back(2);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 2 });
+        assert!(g.grace_lapsed);
+        assert!(g.accepts_input(first, true));
+        assert!(!g.accepts_input(Some(g.epoch), false));
+        // A concurrent restart keeps the first deadline and the
+        // independent admission.
+        g.invalidate();
+        assert!(g.grace_lapsed);
+        assert_eq!(g.restart_started, Some(late_anchor));
+        assert!(g.accepts_input(first, true));
+        // A desktop switch retires the token and blocks the old one.
+        g.bind(Some(8));
+        assert!(!g.accepts_input(first, true));
+        assert!(!g.accepts_input(g.input_epoch, true));
+        g.sent.push_back(3);
+        g.ack(VideoPresented { epoch: g.epoch, seq: 3 });
+        let second = g.input_epoch;
+        assert!(g.accepts_input(second, true));
+        // Revoking input needs a new token and a new presentation.
+        g.retire_input();
+        assert!(!g.accepts_input(second, true));
+        assert!(!g.accepts_input(g.input_epoch, true));
     }
 
     #[test]
