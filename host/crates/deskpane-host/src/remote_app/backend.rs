@@ -95,6 +95,9 @@ pub trait RemoteAppBackend: Send + Sync {
     fn apply_pending_size_correction(&self, _window_id: &str) -> Option<RemoteWindowInfo> {
         None
     }
+    /// Invalidates any pending background geometry work for `window_id`
+    /// (e.g. when control changes hands).
+    fn cancel_pending_geometry(&self, _window_id: &str) {}
     fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<RemoteWindowInfo, String>;
     /// Requests graceful close (`WM_CLOSE` on Windows) so unsaved-work prompts remain intact.
     fn request_quit_window(&self, window_id: &str) -> Result<bool, String>;

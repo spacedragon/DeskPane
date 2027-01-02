@@ -6249,6 +6249,7 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
         desired_vis: (800, 600),
         issued_outer: (grow_plan.width, grow_plan.height),
         issued_insets: grow_plan.used_insets,
+        deferred_apply: false,
         retries_left: 2,
     };
     // Only move (seq 1) completed while visible size is already 800x600: cannot retire!
@@ -6274,6 +6275,7 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
         desired_vis: (800, 600),
         issued_outer: (shrink_plan.width, shrink_plan.height),
         issued_insets: shrink_plan.used_insets,
+        deferred_apply: false,
         retries_left: 2,
     };
     // Only move (seq 3) completed while visible size is already 800x600: cannot retire!
@@ -6428,4 +6430,60 @@ async fn production_move_tracker_reconciles_inset_mismatch_round_trip_and_guards
         .unwrap();
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(guarded.correction_calls.load(Ordering::Acquire), 0);
+
+    // 5. Per-window isolation, coalescing, epoch invalidation, and deferred probe recovery.
+    use deskpane_host::remote_app::geometry::PerWindowGeometryRunner;
+    let runner = PerWindowGeometryRunner::new();
+    let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel::<()>();
+    let (a_release_tx, a_release_rx) = std::sync::mpsc::channel::<()>();
+    let ran_stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_stale_flag = ran_stale.clone();
+    let ran_latest_coalesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_latest_flag = ran_latest_coalesced.clone();
+
+    // Stall window A inside its worker thread.
+    assert!(!runner.submit_resize("win:A", Duration::from_millis(40), move |_, _| {
+        let _ = a_entered_tx.send(());
+        let _ = a_release_rx.recv_timeout(Duration::from_secs(2));
+    }));
+    assert!(a_entered_rx.recv_timeout(Duration::from_millis(500)).is_ok());
+
+    // Window B MUST run immediately even though window A is stalled.
+    assert!(runner.submit_resize("win:B", Duration::from_millis(500), |_, _| {}));
+
+    // Coalesce two queued resizes on stalled window A: stale one is overwritten by latest.
+    assert!(!runner.submit_resize("win:A", Duration::from_millis(10), move |_, _| {
+        ran_stale_flag.store(true, Ordering::Release);
+    }));
+    assert!(!runner.submit_resize("win:A", Duration::from_millis(10), move |_, _| {
+        ran_latest_flag.store(true, Ordering::Release);
+    }));
+
+    // Control handoff cancels pending work from the previous controller before release.
+    runner.cancel_window("win:A");
+    a_release_tx.send(()).unwrap();
+    let mut b_recovered = false;
+    for _ in 0..50 {
+        if runner.submit_resize("win:A", Duration::from_millis(40), |_, _| {}) {
+            b_recovered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(b_recovered);
+    assert!(!ran_stale.load(Ordering::Acquire));
+    assert!(!ran_latest_coalesced.load(Ordering::Acquire));
+
+    // Failed responsiveness probe preserves the latest target as deferred_apply so recovery
+    // triggers without another user resize, and cannot retire early while deferred.
+    let deferred = PendingSizeCorrection {
+        request_seq: 9,
+        desired_vis: (960, 640),
+        issued_outer: (980, 650),
+        issued_insets: (10, 0, 20, 10),
+        deferred_apply: true,
+        retries_left: 3,
+    };
+    assert!(!deferred.can_retire(9, (980, 650), (960, 640)));
+    assert!(deferred.needs_correction(9, 8, (10, 0, 20, 10), (960, 640)));
 }

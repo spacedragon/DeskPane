@@ -784,7 +784,7 @@ pub async fn handle_remote_app_session<S>(
     let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
     let mut consecutive_inspection_misses: u32 = 0;
     let mut publish_geometry = false;
-    let mut last_resize_control_gen: u64 = 0;
+    let mut last_geometry_control_gen: u64 = 0;
 
     let size_changed = |prev: &RemoteWindowInfo, next: &RemoteWindowInfo| {
         (prev.width, prev.height, prev.dpi_scale) != (next.width, next.height, next.dpi_scale)
@@ -1076,11 +1076,11 @@ pub async fn handle_remote_app_session<S>(
                 if !read_only
                     && client_control_active
                     && next_lifecycle == RemoteAppLifecycleState::Active
-                    && last_resize_control_gen != 0
+                    && last_geometry_control_gen != 0
                 {
                     match runtime.remote_apps.with_app_control(
                         &hello.client_id,
-                        last_resize_control_gen,
+                        last_geometry_control_gen,
                         || runtime.remote_app_backend.apply_pending_size_correction(&window_id),
                     ) {
                         ControlDispatch::Executed(Some(corrected)) => {
@@ -1088,7 +1088,7 @@ pub async fn handle_remote_app_session<S>(
                         }
                         ControlDispatch::Executed(None) => {}
                         ControlDispatch::NotController | ControlDispatch::StaleGeneration => {
-                            last_resize_control_gen = 0;
+                            last_geometry_control_gen = 0;
                         }
                     }
                 }
@@ -1170,6 +1170,10 @@ pub async fn handle_remote_app_session<S>(
                             }
                             MessageBody::RemoteAppTakeover => {
                                 reply_grant = runtime.remote_apps.takeover(&hello.client_id).is_some();
+                                if reply_grant {
+                                    last_geometry_control_gen = 0;
+                                    runtime.remote_app_backend.cancel_pending_geometry(&window_id);
+                                }
                             }
                             MessageBody::RemoteAppFocus(focus) if focus.stream_id == stream_id => {
                                 if !read_only
@@ -1214,7 +1218,7 @@ pub async fn handle_remote_app_session<S>(
                                         &hello.client_id, frame_gen,
                                         || runtime.remote_app_backend.resize_window(&window_id, resize.width, resize.height),
                                     ) {
-                                        last_resize_control_gen = frame_gen;
+                                        last_geometry_control_gen = frame_gen;
                                         if let Some(generation) = geometry_changed(&current_window, &updated, &resources) {
                                             video_input_allowed = false;
                                             min_video_gen = generation;
@@ -1244,6 +1248,7 @@ pub async fn handle_remote_app_session<S>(
                                         &hello.client_id, frame_gen,
                                         || runtime.remote_app_backend.move_window(&window_id, mv.x, mv.y),
                                     ) {
+                                        last_geometry_control_gen = frame_gen;
                                         if let Some(generation) = geometry_changed(&current_window, &updated, &resources) {
                                             video_input_allowed = false;
                                             min_video_gen = generation;

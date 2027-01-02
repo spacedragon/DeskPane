@@ -3,12 +3,21 @@
 //! - Completion-evidenced FIFO pending-move queue keyed by monotonic `seq`
 //!   (no heuristic origin guessing, so finished `A -> B -> A` round trips never
 //!   outlive a later local move to `C`)
+//! - Per-window isolated, bounded, coalescing, epoch-cancellable geometry runner
+//!   (a stalled window never blocks other windows or `handoff_mu`, and control
+//!   handoff retires pending work from the previous controller before execution)
 //! - Mixed-DPI DWM shadow-border inset scaling (both directions)
 //! - Bounded post-settle size correction that cannot retire while the resize
 //!   write (`seq` + `issued_outer`) is still pending, validated against the
 //!   **scaled** insets actually used to issue the resize.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+type MoveQueue = VecDeque<(u64, (i32, i32))>;
+type GeometryJob = Box<dyn FnOnce(u64, &AtomicU64) + Send>;
 
 /// Simple signed rectangle mirroring Win32 `RECT` without requiring `windows-sys`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,16 +28,171 @@ pub struct BoundsRect {
     pub bottom: i32,
 }
 
+#[derive(Default)]
+struct SlotQueue {
+    /// Latest coalesced move and resize jobs (at most one of each waiting).
+    pending_move: Option<(u64, GeometryJob)>,
+    pending_resize: Option<(u64, GeometryJob)>,
+}
+
+struct WindowGeometrySlot {
+    busy: AtomicBool,
+    owner_epoch: AtomicU64,
+    queue: Mutex<SlotQueue>,
+}
+
+impl WindowGeometrySlot {
+    fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            owner_epoch: AtomicU64::new(0),
+            queue: Mutex::new(SlotQueue::default()),
+        }
+    }
+
+    fn take_next(&self) -> Option<(u64, GeometryJob)> {
+        let mut q = self.queue.lock().unwrap();
+        q.pending_move.take().or_else(|| q.pending_resize.take())
+    }
+}
+
+/// Dispatches geometry operations on per-window bounded workers.
+///
+/// - **Isolated per window:** a stalled window never blocks another window.
+/// - **Bounded & coalesced:** at most one worker thread per window and at most
+///   one waiting move + one waiting resize per window (newer requests overwrite
+///   older unstarted ones instead of accumulating unboundedly).
+/// - **Epoch-cancellable:** `cancel_window` bumps `owner_epoch` and clears any
+///   queued work so a previous controller's stale operations never run after
+///   control handoff.
+#[derive(Default)]
+pub struct PerWindowGeometryRunner {
+    slots: Mutex<HashMap<String, Arc<WindowGeometrySlot>>>,
+}
+
+impl PerWindowGeometryRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn slot_for(&self, window_id: &str) -> Arc<WindowGeometrySlot> {
+        self.slots
+            .lock()
+            .unwrap()
+            .entry(window_id.to_string())
+            .or_insert_with(|| Arc::new(WindowGeometrySlot::new()))
+            .clone()
+    }
+
+    /// Current controller epoch for `window_id`.
+    pub fn current_epoch(&self, window_id: &str) -> u64 {
+        self.slot_for(window_id).owner_epoch.load(Ordering::Acquire)
+    }
+
+    /// Invalidates any queued work for `window_id` and bumps its owner epoch.
+    pub fn cancel_window(&self, window_id: &str) {
+        if let Some(slot) = self.slots.lock().unwrap().get(window_id).cloned() {
+            slot.owner_epoch.fetch_add(1, Ordering::AcqRel);
+            let mut q = slot.queue.lock().unwrap();
+            q.pending_move = None;
+            q.pending_resize = None;
+        }
+    }
+
+    /// Removes the slot record for a closed window (after cancelling queued work).
+    pub fn remove_window(&self, window_id: &str) {
+        if let Some(slot) = self.slots.lock().unwrap().remove(window_id) {
+            slot.owner_epoch.fetch_add(1, Ordering::AcqRel);
+            let mut q = slot.queue.lock().unwrap();
+            q.pending_move = None;
+            q.pending_resize = None;
+        }
+    }
+
+    /// Coalesces `job` as the latest pending move for `window_id` and ensures a
+    /// worker thread is draining that window's slot, waiting up to `timeout`.
+    pub fn submit_move(
+        &self,
+        window_id: &str,
+        timeout: Duration,
+        job: impl FnOnce(u64, &AtomicU64) + Send + 'static,
+    ) -> bool {
+        self.submit(window_id, true, timeout, job)
+    }
+
+    /// Coalesces `job` as the latest pending resize/correction for `window_id`
+    /// and ensures a worker thread is draining that window's slot, waiting up
+    /// to `timeout`.
+    pub fn submit_resize(
+        &self,
+        window_id: &str,
+        timeout: Duration,
+        job: impl FnOnce(u64, &AtomicU64) + Send + 'static,
+    ) -> bool {
+        self.submit(window_id, false, timeout, job)
+    }
+
+    fn submit(
+        &self,
+        window_id: &str,
+        is_move: bool,
+        timeout: Duration,
+        job: impl FnOnce(u64, &AtomicU64) + Send + 'static,
+    ) -> bool {
+        let slot = self.slot_for(window_id);
+        let epoch = slot.owner_epoch.load(Ordering::Acquire);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let wrapped: GeometryJob = Box::new(move |job_epoch, cur_epoch| {
+            if cur_epoch.load(Ordering::Acquire) == job_epoch {
+                job(job_epoch, cur_epoch);
+            }
+            let _ = done_tx.send(());
+        });
+
+        {
+            let mut q = slot.queue.lock().unwrap();
+            if is_move {
+                q.pending_move = Some((epoch, wrapped));
+            } else {
+                q.pending_resize = Some((epoch, wrapped));
+            }
+        }
+
+        if slot
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let worker_slot = slot.clone();
+            let name = format!("deskpane-geom-{}", &window_id[..window_id.len().min(12)]);
+            let spawned = std::thread::Builder::new().name(name).spawn(move || loop {
+                while let Some((job_epoch, task)) = worker_slot.take_next() {
+                    if worker_slot.owner_epoch.load(Ordering::Acquire) == job_epoch {
+                        task(job_epoch, &worker_slot.owner_epoch);
+                    }
+                }
+                // Release `busy` and re-check once so an enqueue racing with exit cannot strand.
+                let q = worker_slot.queue.lock().unwrap();
+                if q.pending_move.is_none() && q.pending_resize.is_none() {
+                    worker_slot.busy.store(false, Ordering::Release);
+                    break;
+                }
+            });
+            if spawned.is_err() {
+                slot.busy.store(false, Ordering::Release);
+                return false;
+            }
+        }
+
+        done_rx.recv_timeout(timeout).is_ok()
+    }
+}
+
 /// Tracks queued move/reposition targets per window strictly by monotonic
 /// sequence number and completion evidence (`complete_up_to`).
-///
-/// Because entries are only removed once the serialized geometry worker confirms
-/// the native `SetWindowPos` returned, neither an unstarted `A -> B -> A` round
-/// trip nor a completed round trip followed by a local drag to `C` can ever be
-/// misclassified.
 #[derive(Default)]
 pub struct PendingMoveTracker {
-    entries: HashMap<String, VecDeque<(u64, (i32, i32))>>,
+    entries: HashMap<String, MoveQueue>,
 }
 
 impl PendingMoveTracker {
@@ -97,6 +261,9 @@ pub struct PendingSizeCorrection {
     pub desired_vis: (u32, u32),
     pub issued_outer: (i32, i32),
     pub issued_insets: (i32, i32, i32, i32),
+    /// True when a responsiveness probe failed and this target still needs its
+    /// first real write once the window recovers.
+    pub deferred_apply: bool,
     pub retries_left: u8,
 }
 
@@ -110,7 +277,8 @@ impl PendingSizeCorrection {
         observed_outer: (i32, i32),
         observed_vis: (u32, u32),
     ) -> bool {
-        completed_seq >= self.request_seq
+        !self.deferred_apply
+            && completed_seq >= self.request_seq
             && observed_outer.0.abs_diff(self.issued_outer.0) < 2
             && observed_outer.1.abs_diff(self.issued_outer.1) < 2
             && self.is_satisfied(observed_vis)
@@ -124,11 +292,12 @@ impl PendingSizeCorrection {
         observed_vis: (u32, u32),
     ) -> bool {
         self.request_seq == current_seq
-            && completed_seq >= self.request_seq
             && self.retries_left > 0
-            && observed_insets != self.issued_insets
-            && (observed_vis.0.abs_diff(self.desired_vis.0) >= 2
-                || observed_vis.1.abs_diff(self.desired_vis.1) >= 2)
+            && (self.deferred_apply
+                || (completed_seq >= self.request_seq
+                    && observed_insets != self.issued_insets
+                    && (observed_vis.0.abs_diff(self.desired_vis.0) >= 2
+                        || observed_vis.1.abs_diff(self.desired_vis.1) >= 2)))
     }
 
     pub fn is_satisfied(&self, observed_vis: (u32, u32)) -> bool {
@@ -171,12 +340,6 @@ pub struct ResizePlan {
 /// moving across mixed-DPI monitors, clamps the size to the destination monitor
 /// work area, and pulls the origin back inside that work area when growing would
 /// push an edge off-screen.
-///
-/// Never skips an equal-size request so queued serialized resizes (e.g.
-/// `A -> B -> A`) always converge to the last requested size in FIFO order.
-/// When `pending_raw_origin` is `Some`, anchors clamping to that raw destination
-/// translated by the scaled destination insets so cross-monitor moves are never
-/// overwritten and stay in one coordinate system.
 pub fn compute_compensated_resize_rect(ctx: ResizeContext) -> ResizePlan {
     let raw_w = (ctx.raw.right - ctx.raw.left).max(0);
     let raw_h = (ctx.raw.bottom - ctx.raw.top).max(0);
