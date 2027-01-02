@@ -5789,7 +5789,6 @@ async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states(
 
     struct DelayedResizeBackend {
         inner: MockRemoteAppBackend,
-        pending: Mutex<Option<(u32, u32)>>,
         queued: Mutex<VecDeque<(u32, u32)>>,
     }
 
@@ -5797,7 +5796,6 @@ async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states(
         fn new() -> Self {
             Self {
                 inner: MockRemoteAppBackend::with_sample_apps(),
-                pending: Mutex::new(None),
                 queued: Mutex::new(VecDeque::new()),
             }
         }
@@ -5805,10 +5803,6 @@ async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states(
         fn apply_next_queued(&self, window_id: &str) -> Option<(u32, u32)> {
             let next = self.queued.lock().unwrap().pop_front()?;
             let _ = self.inner.resize_window(window_id, next.0, next.1);
-            let mut pend = self.pending.lock().unwrap();
-            if *pend == Some(next) {
-                *pend = None;
-            }
             Some(next)
         }
     }
@@ -5849,14 +5843,9 @@ async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states(
                 .inspect_window(window_id)
                 .ok_or_else(|| "deskpane:app_window_closed".to_string())?
                 .info;
-            let mut pend = self.pending.lock().unwrap();
-            let same_vis = cur.width == width && cur.height == height;
-            let same_pend = pend.is_none_or(|p| p == (width, height));
-            if !(same_vis && same_pend) {
-                *pend = Some((width, height));
-                self.queued.lock().unwrap().push_back((width, height));
-            }
-            // Return the observed (not yet updated) geometry, mirroring SWP_ASYNCWINDOWPOS.
+            // Always enqueue in FIFO order (never skip equal-size requests) and return the
+            // observed pre-resize geometry, mirroring SWP_ASYNCWINDOWPOS.
+            self.queued.lock().unwrap().push_back((width, height));
             Ok(cur)
         }
         fn move_window(
@@ -5917,7 +5906,7 @@ async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states(
     let size_a = (960u32, 640u32);
     let size_b = (820u32, 560u32);
 
-    // Send A -> B then back to A before B takes effect.
+    // Send A -> B -> A -> B before B takes effect (even after observing A immediately).
     write_message(&mut s, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
         stream_id: sid, width: size_b.0, height: size_b.1,
     }))).await.unwrap();
@@ -5933,11 +5922,23 @@ async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states(
         panic!("expected RemoteAppState after A");
     };
     assert_eq!((st2.window.as_ref().unwrap().width, st2.window.as_ref().unwrap().height), size_a);
-    assert_eq!(delayed.queued.lock().unwrap().iter().copied().collect::<Vec<_>>(), vec![size_b, size_a]);
 
-    // Target processes B first, then poll publishes B.
+    // Request B again while observed size is still A: must stay FIFO-queued.
+    write_message(&mut s, &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+        stream_id: sid, width: size_b.0, height: size_b.1,
+    }))).await.unwrap();
+    let MessageBody::RemoteAppState(st3) = recv(&mut s).await else {
+        panic!("expected RemoteAppState after final B");
+    };
+    assert_eq!((st3.window.as_ref().unwrap().width, st3.window.as_ref().unwrap().height), size_a);
+    assert_eq!(
+        delayed.queued.lock().unwrap().iter().copied().collect::<Vec<_>>(),
+        vec![size_b, size_a, size_b]
+    );
+
+    // Drain queued FIFO updates: B, then A, then final B.
     assert_eq!(delayed.apply_next_queued("win:00001000:4100:1"), Some(size_b));
-    let seen_b = loop {
+    let seen_b1 = loop {
         if let MessageBody::RemoteAppState(u) = recv(&mut s).await {
             let win = u.window.unwrap();
             if (win.width, win.height) == size_b {
@@ -5945,9 +5946,8 @@ async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states(
             }
         }
     };
-    assert_eq!(seen_b, size_b);
+    assert_eq!(seen_b1, size_b);
 
-    // Target then processes final A, and poll settles back at A.
     assert_eq!(delayed.apply_next_queued("win:00001000:4100:1"), Some(size_a));
     let seen_a = loop {
         if let MessageBody::RemoteAppState(u) = recv(&mut s).await {
@@ -5958,5 +5958,16 @@ async fn delayed_async_resize_a_b_a_preserves_final_target_and_publishes_states(
         }
     };
     assert_eq!(seen_a, size_a);
-    assert_eq!(*delayed.pending.lock().unwrap(), None);
+
+    assert_eq!(delayed.apply_next_queued("win:00001000:4100:1"), Some(size_b));
+    let seen_b2 = loop {
+        if let MessageBody::RemoteAppState(u) = recv(&mut s).await {
+            let win = u.window.unwrap();
+            if (win.width, win.height) == size_b {
+                break (win.width, win.height);
+            }
+        }
+    };
+    assert_eq!(seen_b2, size_b);
+    assert!(delayed.queued.lock().unwrap().is_empty());
 }
