@@ -181,7 +181,7 @@ fn enable_shutdown_privilege() -> Result<(), ()> {
         if LookupPrivilegeValueW(std::ptr::null(), SE_SHUTDOWN_NAME, &mut luid) == 0 {
             return Err(());
         }
-        let mut privileges = TOKEN_PRIVILEGES {
+        let privileges = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
             Privileges: [LUID_AND_ATTRIBUTES {
                 Luid: luid,
@@ -193,7 +193,7 @@ fn enable_shutdown_privilege() -> Result<(), ()> {
         let ok = AdjustTokenPrivileges(
             token,
             0,
-            &mut privileges,
+            &privileges,
             previous_len,
             &mut previous,
             &mut previous_len,
@@ -472,17 +472,13 @@ mod tests {
 
     #[test]
     fn keeps_wired_and_wireless_physical_interfaces() {
+        // Names that can never be real interfaces, so the Linux
+        // `/sys/class/net` evidence check cannot accidentally pass.
         let interfaces = vec![
-            iface("eth0", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:01")),
-            iface("wlan0", InterfaceType::Wireless80211, Some("aa:bb:cc:dd:ee:02")),
-            iface("lo", InterfaceType::Loopback, Some("00:00:00:00:00:00")),
+            iface("zzeth0", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:01")),
+            iface("zzwlan0", InterfaceType::Wireless80211, Some("aa:bb:cc:dd:ee:02")),
+            iface("zzlo", InterfaceType::Loopback, Some("00:00:00:00:00:00")),
         ];
-        // Synthetic names have no /sys evidence on Linux, so the safe
-        // direction there is to drop them all.
-        if cfg!(target_os = "linux") {
-            assert!(select_physical(&interfaces).is_empty());
-            return;
-        }
         let selected = select_physical(&interfaces);
         assert_eq!(selected.len(), 2);
         assert_eq!(selected[0].kind, PhysicalInterfaceKind::Ethernet);
@@ -515,13 +511,9 @@ mod tests {
     #[test]
     fn deduplicates_by_mac_address() {
         let interfaces = vec![
-            iface("eth0", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:20")),
-            iface("eth1", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:20")),
+            iface("zzeth0", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:20")),
+            iface("zzeth1", InterfaceType::Ethernet, Some("aa:bb:cc:dd:ee:20")),
         ];
-        if cfg!(target_os = "linux") {
-            assert!(select_physical(&interfaces).is_empty());
-            return;
-        }
         assert_eq!(select_physical(&interfaces).len(), 1);
     }
 
