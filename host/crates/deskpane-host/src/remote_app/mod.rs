@@ -2,6 +2,7 @@
 //! and per-window remote sessions (P3).
 
 pub mod backend;
+pub mod geometry;
 pub mod ownership;
 pub mod registry;
 pub mod session;

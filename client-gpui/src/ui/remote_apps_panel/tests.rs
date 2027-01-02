@@ -779,6 +779,15 @@ fn running_window_subtitle_keeps_process_name_with_restricted_reason() {
     attachable.attachable = true;
     attachable.unavailable_reason = None;
     assert_eq!(running_window_subtitle(&attachable), "magpie · 3179×1800");
+
+    let mut minimized = attachable;
+    minimized.minimized = true;
+    minimized.width = 142;
+    minimized.height = 28;
+    let min_subtitle = running_window_subtitle(&minimized);
+    assert!(min_subtitle.starts_with("magpie · "), "{min_subtitle}");
+    assert!(!min_subtitle.contains("142×28"), "{min_subtitle}");
+    assert_eq!(min_subtitle, format!("magpie · {}", tr::app_window_minimized()));
 }
 
 #[cfg(target_os = "macos")]

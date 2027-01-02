@@ -173,6 +173,8 @@ fn launch_button(
 pub(crate) fn running_window_subtitle(win: &deskpane_protocol::RemoteWindowInfo) -> String {
     if let Some(reason) = &win.unavailable_reason {
         format!("{} · {}", win.app_name, tr::peer_message(reason))
+    } else if win.minimized {
+        format!("{} · {}", win.app_name, tr::app_window_minimized())
     } else {
         format!("{} · {}×{}", win.app_name, win.width, win.height)
     }

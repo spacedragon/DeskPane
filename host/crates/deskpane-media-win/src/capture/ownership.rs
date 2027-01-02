@@ -51,6 +51,7 @@ const IGNORED_SHELL_CLASSES: &[&str] = &[
     "ForegroundStaging",
     "ApplicationManager_DesktopShellWindow",
     "MultitaskingViewFrame",
+    "Ghost",
 ];
 
 /// Returns true if `node` is an explicit Win32 popup menu or combo dropdown
@@ -470,5 +471,15 @@ mod tests {
         assert!(is_structural_main_window(&magpie, 424968));
         assert!(is_independent_main_window(&magpie, 424968));
         assert_eq!(independent_main_windows(&[magpie], 424968).len(), 1);
+    }
+
+    #[test]
+    fn dwm_ghost_window_is_excluded_from_main_windows() {
+        let mut ghost = wails_window();
+        ghost.class_name = "Ghost".into();
+        ghost.app_name = "Ghost".into();
+        assert!(!is_valid_main_window_identity(&ghost, 424968));
+        assert!(!is_independent_main_window(&ghost, 424968));
+        assert!(independent_main_windows(&[ghost], 424968).is_empty());
     }
 }

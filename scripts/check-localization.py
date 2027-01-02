@@ -5,11 +5,22 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "host/crates/deskpane-i18n/src/messages.rs"
-# Raw Unicode data used by the terminal emulator, clipboard and paste tests.
+# Raw Unicode data used by the terminal emulator, clipboard, paste tests,
+# and localized Windows Start Menu shortcut filtering.
 FIXTURES = {
     "client-gpui/src/model/terminal.rs": {"你好", "你", "中文"},
     "client-gpui/src/ui/main_window/pairing/paste.rs": {"短号", "码"},
     "host/crates/deskpane-host/src/service_clipboard.rs": {"本地"},
+    "host/crates/deskpane-host/src/remote_app/windows.rs": {
+        "卸载",
+        "反安装",
+        "解除安装",
+        "修复",
+        "帮助",
+        "自述",
+        "卸载某某软件",
+        "修复工具",
+    },
 }
 
 # Names of components that mean nothing to the user. The command line and

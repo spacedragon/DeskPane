@@ -89,6 +89,38 @@ pub trait RemoteAppBackend: Send + Sync {
     fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String>;
     fn resize_window(&self, window_id: &str, width: u32, height: u32)
         -> Result<RemoteWindowInfo, String>;
+    /// Fast non-blocking check for whether `window_id` has pending deferred
+    /// geometry or size-correction work so idle polling never probes or locks.
+    fn has_pending_geometry(&self, _window_id: &str) -> bool {
+        false
+    }
+    /// Probes responsiveness and advances the bounded probe budget **outside**
+    /// `handoff_mu`. Returns `true` when ready to call `apply_pending_size_correction`
+    /// under `with_app_control`.
+    fn prepare_pending_geometry(&self, window_id: &str) -> bool {
+        self.has_pending_geometry(window_id)
+    }
+    /// Submitter-scoped variant so only the stream that owns the latest pending
+    /// move/resize spends the probe budget or triggers expiry.
+    fn prepare_pending_geometry_for(&self, window_id: &str, _submitter: &str) -> bool {
+        self.prepare_pending_geometry(window_id)
+    }
+    /// Applies a bounded post-settle corrective resize if a mixed-DPI move changed
+    /// actual frame insets from the estimate used to issue the resize. Callers must
+    /// hold app control (`with_app_control`) before invoking.
+    fn apply_pending_size_correction(&self, _window_id: &str) -> Option<RemoteWindowInfo> {
+        None
+    }
+    /// Records which session is submitting the next move/resize on `window_id`
+    /// so closing one stream never cancels another stream's pending work.
+    fn set_geometry_submitter(&self, _window_id: &str, _submitter: &str) {}
+    /// Invalidates any pending background geometry work for `window_id`
+    /// (e.g. when control changes hands).
+    fn cancel_pending_geometry(&self, _window_id: &str) {}
+    /// Invalidates only pending geometry work submitted by `submitter`.
+    fn cancel_pending_geometry_for(&self, window_id: &str, _submitter: &str) {
+        self.cancel_pending_geometry(window_id);
+    }
     fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<RemoteWindowInfo, String>;
     /// Requests graceful close (`WM_CLOSE` on Windows) so unsaved-work prompts remain intact.
     fn request_quit_window(&self, window_id: &str) -> Result<bool, String>;
