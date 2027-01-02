@@ -192,6 +192,12 @@ fn continuity_broken(held_desktop: Option<u64>, current_desktop: Option<u64>) ->
 /// input until the first presented frame or the fixed grace
 /// deadline, whichever comes first; an ordinary stall on a
 /// presented stream expires on the lease.
+/// A confirmed frame (input accepted under a valid permit) ends
+/// any restart grace from the previous generation.
+fn confirm_presentation(grace_since: &mut Option<Instant>) {
+    *grace_since = None;
+}
+
 /// What the rejected-input path does with a release event for a
 /// non-independent session. The release is forwarded only for
 /// input this session holds on the confirmed desktop; a held
@@ -386,7 +392,7 @@ fn restart_grace_keeps_then_expires_and_failed_release_retries() {
     // first deadline but inside the second still keeps input.
     let mut grace = Some(t0);
     assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, t0 + Duration::from_millis(1500)));
-    grace = None; // accepted input on the confirmed frame
+    confirm_presentation(&mut grace); // accepted input on the confirmed frame
     let second_start = t0 + Duration::from_millis(1600);
     assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, second_start));
     assert!(!non_independent_tick_expired(Some(7), Some(7), false, false, &mut grace, second_start + Duration::from_millis(1000)));
@@ -439,6 +445,51 @@ fn rejected_button_release_failure_retries_without_new_input() {
     assert!(held.lock().unwrap().pressed_buttons().is_empty());
     let ups = desktop.recorded_inputs().iter().filter(|i| matches!(i, RecordedInput::MouseButton { button: MouseButton::Left, pressed: false })).count();
     assert_eq!(ups, 1, "exactly one successful left up after the retry");
+}
+
+/// Continuous release failure keeps the input pending for the
+/// timed retry path; once the desktop accepts, one retry clears
+/// it and further retries inject nothing. Key and button alike.
+#[test]
+fn continuous_release_failure_stays_pending_until_a_retry_succeeds() {
+    use crate::desktop::mock::{MockDesktopBackend, RecordedInput};
+    use deskpane_protocol::{KeyCode, MouseButton};
+    use std::sync::{Arc, Mutex};
+
+    for kind in ["key", "button"] {
+        let desktop = MockDesktopBackend::default();
+        let displays = desktop.list_displays().unwrap();
+        let held = Arc::new(Mutex::new(InputStateTracker::default()));
+        match kind {
+            "key" => {
+                held.lock().unwrap().apply_event(&deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: true, repeat: false }, displays.first(), &displays, &desktop).unwrap();
+                desktop.reject_key_up(true);
+            }
+            _ => {
+                held.lock().unwrap().apply_event(&deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: true }, displays.first(), &displays, &desktop).unwrap();
+                desktop.reject_button_up(true);
+            }
+        }
+        let up = match kind {
+            "key" => deskpane_protocol::InputEvent::Key { key: KeyCode::KeyW, pressed: false, repeat: false },
+            _ => deskpane_protocol::InputEvent::MouseButton { button: MouseButton::Left, pressed: false },
+        };
+        // Two consecutive failed forwards: still held, still pending.
+        for _ in 0..2 {
+            assert!(!rejected_release(&held, &desktop, &up, Some(7), Some(7)));
+            assert!(!held.lock().unwrap().pressed_keys().is_empty() || !held.lock().unwrap().pressed_buttons().is_empty());
+        }
+        // Desktop accepts again: the timed retry clears it once.
+        if kind == "key" { desktop.reject_key_up(false); } else { desktop.reject_button_up(false); }
+        let mut held = held.lock().unwrap();
+        if held.release_pending() { assert_eq!(held.release_all(&desktop), 1); }
+        assert!(held.pressed_keys().is_empty() && held.pressed_buttons().is_empty());
+        let before = desktop.recorded_inputs().len();
+        assert_eq!(held.release_all(&desktop), 0);
+        assert_eq!(desktop.recorded_inputs().len(), before);
+        let ups = desktop.recorded_inputs().iter().filter(|i| matches!(i, RecordedInput::Key { key: KeyCode::KeyW, pressed: false, .. } | RecordedInput::MouseButton { button: MouseButton::Left, pressed: false })).count();
+        assert_eq!(ups, 1);
+    }
 }
 
 /// Production-path replay over a real held tracker: releases of
@@ -2764,7 +2815,7 @@ async fn handle_control_session<S>(
             // so a frame has been presented: any restart grace from
             // the previous generation ends here, and the next restart
             // starts its own fixed deadline.
-            self.restart_grace_since = None;
+            confirm_presentation(&mut self.restart_grace_since);
         }
 
         /// Releases everything this session holds down, on every device.
