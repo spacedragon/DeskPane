@@ -76,6 +76,44 @@ fn popup_cursor_origin(
     ))
 }
 
+#[cfg(any(windows, test))]
+const CURSOR_REFRESH_FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Classifies a WinRT `TryGetNextFrame` `HRESULT`.
+///
+/// An empty frame pool returns `S_OK` (`0`) with a null interface pointer,
+/// which `windows-core` surfaces as `Err(Error::empty())` (`code == 0`).
+/// Any failing `HRESULT` (`< 0`, such as `RO_E_CLOSED` or
+/// `DXGI_ERROR_DEVICE_REMOVED`) is a real capture error, not an idle tick.
+#[cfg(any(windows, test))]
+fn try_get_next_frame_is_empty(hresult: i32) -> bool {
+    hresult >= 0
+}
+
+/// Bounds how long a replacement WGC pool started for a cursor-mode switch
+/// may remain empty before capture is rebuilt from scratch. Cleared on the
+/// first frame so normal static windows can stay idle indefinitely.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct CursorRefreshWatch {
+    deadline: Option<std::time::Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl CursorRefreshWatch {
+    fn arm(&mut self, now: std::time::Instant) {
+        self.deadline = Some(now + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT);
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    fn timed_out(&self, now: std::time::Instant) -> bool {
+        self.deadline.is_some_and(|limit| now >= limit)
+    }
+}
+
 pub fn align_even_dim(dim: u32) -> u32 {
     let clamped = dim.clamp(MIN_WINDOW_CAPTURE_DIM, MAX_WINDOW_CAPTURE_DIM);
     if clamped.is_multiple_of(2) {
@@ -270,6 +308,7 @@ mod win_impl {
         // Keep one of the two pool slots for repainting independent popups.
         parent: Option<Direct3D11CaptureFrame>,
         had_popups: bool,
+        cursor_refresh: super::CursorRefreshWatch,
         closed_flag: Arc<AtomicBool>,
         pool_size: SizeInt32,
         canvas_texture: Option<ID3D11Texture2D>,
@@ -370,6 +409,7 @@ mod win_impl {
                 cursor_mode,
                 parent: None,
                 had_popups: false,
+                cursor_refresh: super::CursorRefreshWatch::default(),
                 closed_flag,
                 pool_size: initial_size,
                 canvas_texture: None,
@@ -444,6 +484,7 @@ mod win_impl {
             self.frame_pool = pool;
             self.session = session;
             self.cursor_mode = mode;
+            self.cursor_refresh.arm(Instant::now());
             Some(mode)
         }
 
@@ -581,17 +622,32 @@ mod win_impl {
                 }
                 match self.frame_pool.TryGetNextFrame() {
                     Ok(frame) => {
+                        self.cursor_refresh.clear();
                         self.release_parent();
                         break Some(frame);
                     }
-                    Err(_) => {
+                    Err(err) if super::try_get_next_frame_is_empty(err.code().0) => {
                         if Instant::now() >= deadline {
                             break None;
                         }
                         std::thread::sleep(Duration::from_millis(2));
                     }
+                    Err(err) => {
+                        if self.closed_flag.load(Ordering::Acquire) {
+                            return Err(CaptureError::WindowClosed(
+                                "WGC item closed while waiting for frame".into(),
+                            ));
+                        }
+                        validate_bound_window(self.hwnd, self.pid)?;
+                        return Err(CaptureError::Backend(format!("WGC TryGetNextFrame: {err}")));
+                    }
                 }
             };
+            if frame.is_none() && self.cursor_refresh.timed_out(Instant::now()) {
+                return Err(CaptureError::Backend(
+                    "WGC cursor mode refresh timed out waiting for first frame".into(),
+                ));
+            }
 
             let popups = if self.include_popups {
                 enumerate_owned_popups(self.hwnd, self.pid)
@@ -1320,5 +1376,38 @@ mod tests {
             select_wgc_owned_popups(win_a.hwnd, &single_with_ambiguous, 9999, Some(win_a.hwnd))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn try_get_next_frame_distinguishes_empty_pool_from_real_hresult_errors() {
+        assert!(try_get_next_frame_is_empty(0)); // S_OK (Error::empty())
+        assert!(!try_get_next_frame_is_empty(0x8000_0013_u32 as i32)); // RO_E_CLOSED
+        assert!(!try_get_next_frame_is_empty(0x887A_0005_u32 as i32)); // DXGI_ERROR_DEVICE_REMOVED
+        assert!(!try_get_next_frame_is_empty(0x887A_0007_u32 as i32)); // DXGI_ERROR_DEVICE_RESET
+        assert!(!try_get_next_frame_is_empty(0x8000_4005_u32 as i32)); // E_FAIL
+    }
+
+    #[test]
+    fn cursor_refresh_watch_bounds_stalled_pool_without_disrupting_static_idle() {
+        use std::time::{Duration, Instant};
+        let mut watch = CursorRefreshWatch::default();
+        let t0 = Instant::now();
+        // Normal static windows never time out before a pool swap.
+        assert!(!watch.timed_out(t0 + Duration::from_secs(60)));
+
+        // Swapping pools for a cursor change bounds how long the pool can stay empty.
+        watch.arm(t0);
+        assert!(!watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT - Duration::from_millis(1)));
+        assert!(watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
+
+        // A rapid mode reversal resets the deadline for the new replacement pool.
+        let t1 = t0 + Duration::from_secs(1);
+        watch.arm(t1);
+        assert!(!watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
+        assert!(watch.timed_out(t1 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
+
+        // Once the replacement pool delivers its first frame, static idle resumes safely.
+        watch.clear();
+        assert!(!watch.timed_out(t1 + Duration::from_secs(60)));
     }
 }
