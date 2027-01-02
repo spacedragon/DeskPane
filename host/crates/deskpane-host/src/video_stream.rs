@@ -2989,6 +2989,14 @@ impl ActiveVideoStream {
         lock_gate(&self.gate, "current_desktop").desktop_id
     }
 
+    /// Whether a format has been established, i.e. the stream has
+    /// presented at least once since the last invalidation. A media
+    /// restart clears it, so a same-desktop restart gap is told
+    /// apart from an ordinary lease expiry on a running stream.
+    pub(crate) fn was_running(&self) -> bool {
+        lock_gate(&self.gate, "was_running").format.is_some()
+    }
+
     pub(crate) fn permit(&self, epoch: Option<u32>, independent: bool) -> Permit {
         Permit {
             gate: self.gate.clone(),

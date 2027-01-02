@@ -317,6 +317,11 @@ fn rejected_releases_are_forwarded_while_presses_stay_gated() {
     assert!(continuity_broken(Some(7), Some(8)));
     assert_eq!(held.release_all(&desktop), 1);
     assert!(held.pressed_keys().is_empty());
+    // Releasing an empty tracker injects nothing: a duplicate up
+    // after cleanup reaches the desktop zero times.
+    let before = desktop.recorded_inputs().len();
+    assert_eq!(held.release_all(&desktop), 0);
+    assert_eq!(desktop.recorded_inputs().len(), before);
 }
 
 #[cfg(test)]
@@ -3918,8 +3923,21 @@ async fn handle_control_session<S>(
                                         // through the held tracker.
                                         // Presses and moves stay gated.
                                         if matches!(ev.event, deskpane_protocol::InputEvent::Key { pressed: false, .. } | deskpane_protocol::InputEvent::MouseButton { pressed: false, .. }) {
-                                            let displays = desktop.list_displays().unwrap_or_default();
-                                            let _ = slot_guard.held.lock().unwrap().apply_event(&ev.event, displays.first(), &displays, desktop.as_ref());
+                                            // Only release what is actually
+                                            // held, so a stale or duplicate
+                                            // up cannot reach the desktop
+                                            // after a re-press.
+                                            let held = slot_guard.held.lock().unwrap();
+                                            let is_held = match &ev.event {
+                                                deskpane_protocol::InputEvent::Key { key, .. } => held.pressed_keys().contains(key),
+                                                deskpane_protocol::InputEvent::MouseButton { button, .. } => held.pressed_buttons().contains(button),
+                                                _ => false,
+                                            };
+                                            drop(held);
+                                            if is_held {
+                                                let displays = desktop.list_displays().unwrap_or_default();
+                                                let _ = slot_guard.held.lock().unwrap().apply_event(&ev.event, displays.first(), &displays, desktop.as_ref());
+                                            }
                                         } else if slot_guard.active_video.as_ref().is_some_and(|video|
                                             continuity_broken(slot_guard.held_desktop, video.current_desktop()))
                                         {
@@ -4968,8 +4986,12 @@ async fn handle_control_session<S>(
                     } else {
                         // A same-desktop media restart changes the gate
                         // epoch and can stale the lease; continuity is
-                        // the desktop binding, not the lease.
-                        expired = continuity_broken(slot_guard.held_desktop, video.current_desktop());
+                        // the desktop binding, not the lease, while the
+                        // restart is still unconfirmed. Once a format
+                        // is established again, an expired lease is an
+                        // ordinary expiry and held input is cleaned up.
+                        expired = continuity_broken(slot_guard.held_desktop, video.current_desktop())
+                            || (video.was_running() && !video.permits(Some(health.epoch), independent));
                     }
                     if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health)))); }
                     if independent && supports_hevc_recovery {
