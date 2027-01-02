@@ -31,6 +31,17 @@ pub trait AudioStreamProvider: Send + Sync {
         config: AudioCaptureConfig,
         event_tx: mpsc::Sender<AudioPipelineEvent>,
     ) -> Result<Box<dyn AudioStreamProducerHandle>, String>;
+
+    /// Maximum time `ActiveAudioStream` should wait for `AudioPipelineEvent::Started`
+    /// before treating a silent registration as stalled.
+    ///
+    /// Providers that intentionally wait for a hot-plugged first output device
+    /// (such as Windows WASAPI endpoint discovery) return `None` so a late device
+    /// can restore audio in place while explicit cancellation still stops the
+    /// discovery thread cleanly.
+    fn startup_timeout(&self) -> Option<Duration> {
+        Some(AUDIO_STARTUP_TIMEOUT)
+    }
 }
 
 #[cfg(windows)]
@@ -76,6 +87,12 @@ impl AudioStreamProvider for WindowsAudioStreamProvider {
         Ok(Box::new(WindowsAudioProducerHandle {
             inner: std::sync::Mutex::new(Some(handle)),
         }))
+    }
+
+    fn startup_timeout(&self) -> Option<Duration> {
+        // Windows WASAPI loopback polls until a usable render endpoint appears
+        // and recovers automatically when the first device connects later.
+        None
     }
 }
 
@@ -210,7 +227,7 @@ impl ActiveAudioStream {
             approved,
             route,
             sequence,
-            AUDIO_STARTUP_TIMEOUT,
+            provider.startup_timeout(),
         )
     }
 
@@ -223,7 +240,7 @@ impl ActiveAudioStream {
         approved: Option<SocketAddr>,
         route: tokio::sync::watch::Receiver<Option<SocketAddr>>,
         sequence: Arc<AtomicU16>,
-        startup_timeout: Duration,
+        startup_timeout: Option<Duration>,
     ) -> Result<Self, String> {
         match req.capture_mode {
             AudioCaptureMode::SystemAll => {}
@@ -292,9 +309,10 @@ impl ActiveAudioStream {
             let mut window_bytes = 0u64;
             let mut window_peak = 0.0f32;
             let mut reserved_seq = None;
-            // Fixed per-registration startup deadline. Non-Started events
-            // (such as early frames) never renew or extend this deadline.
-            let startup_deadline = tokio::time::Instant::now() + startup_timeout;
+            // Fixed per-registration startup deadline when the provider bounds
+            // its startup handshake. Non-Started events (such as early frames)
+            // never renew or extend this deadline.
+            let startup_deadline = startup_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
             let mut started = false;
 
             'stream: loop {
@@ -324,7 +342,12 @@ impl ActiveAudioStream {
                                 break 'stream;
                             }
                         },
-                        _ = tokio::time::sleep_until(startup_deadline) => {
+                        _ = async {
+                            match startup_deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
                             if !task_stopped.swap(true, Ordering::AcqRel) {
                                 tracing::warn!(stream_id, generation = instance, "audio stream startup timed out");
                                 task_producer.stop();
@@ -791,7 +814,7 @@ mod tests {
             None,
             monitored,
             Arc::default(),
-            Duration::from_millis(60),
+            Duration::from_millis(60).into(),
         )
         .unwrap();
         let gen = stream.generation;
@@ -869,7 +892,7 @@ mod tests {
             None,
             monitored,
             Arc::default(),
-            Duration::from_secs(5),
+            Duration::from_secs(5).into(),
         )
         .unwrap();
         let status = timeout(Duration::from_millis(300), status_rx.recv())
@@ -917,7 +940,7 @@ mod tests {
             None,
             monitored.clone(),
             Arc::default(),
-            Duration::from_millis(50),
+            Duration::from_millis(50).into(),
         )
         .unwrap();
         let gen1 = first.generation;
@@ -938,7 +961,7 @@ mod tests {
             None,
             monitored,
             Arc::default(),
-            Duration::from_millis(80),
+            Duration::from_millis(80).into(),
         )
         .unwrap();
         let gen2 = second.generation;
@@ -1019,7 +1042,7 @@ mod tests {
             None,
             monitored,
             Arc::default(),
-            Duration::from_millis(50),
+            Duration::from_millis(50).into(),
         )
         .unwrap();
         stream.stop();
@@ -1028,6 +1051,192 @@ mod tests {
             timeout(Duration::from_millis(100), status_rx.recv()).await.is_err(),
             "stopped stream must not emit a timeout error"
         );
+        a.close().await;
+        b.close().await;
+    }
+
+    struct DiscoveryAudioProvider {
+        device_ready: Arc<AtomicBool>,
+        stops: Arc<std::sync::atomic::AtomicUsize>,
+        exited: Arc<AtomicBool>,
+    }
+
+    struct DiscoveryHandle {
+        stop_flag: Arc<AtomicBool>,
+        stops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AudioStreamProducerHandle for DiscoveryHandle {
+        fn stop(&self) {
+            self.stop_flag.store(true, Ordering::Release);
+            self.stops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl AudioStreamProvider for DiscoveryAudioProvider {
+        fn start_stream(
+            &self,
+            config: AudioCaptureConfig,
+            event_tx: mpsc::Sender<AudioPipelineEvent>,
+        ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let worker_stop = stop_flag.clone();
+            let device_ready = self.device_ready.clone();
+            let exited = self.exited.clone();
+            tokio::spawn(async move {
+                while !worker_stop.load(Ordering::Acquire) {
+                    if device_ready.load(Ordering::Acquire) {
+                        if event_tx
+                            .send(AudioPipelineEvent::Started {
+                                stream_id: config.stream_id,
+                                codec: config.codec,
+                                sample_rate: config.sample_rate,
+                                channels: config.channels,
+                                frame_duration_ms: config.frame_duration_ms,
+                                bitrate_bps: config.bitrate_bps,
+                                device_name: "Late First Device".into(),
+                                generation: 0,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let frame = EncodedAudioFrame {
+                            stream_id: config.stream_id,
+                            codec: config.codec,
+                            capture_ts_us: 5000,
+                            sample_rate: config.sample_rate,
+                            channels: config.channels,
+                            frame_samples_per_channel: 240,
+                            payload: vec![7; 64],
+                            input_peak_linear: 0.25,
+                        };
+                        while !worker_stop.load(Ordering::Acquire) {
+                            if event_tx.send(AudioPipelineEvent::Frame(frame.clone())).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                exited.store(true, Ordering::Release);
+            });
+            Ok(Box::new(DiscoveryHandle {
+                stop_flag,
+                stops: self.stops.clone(),
+            }))
+        }
+
+        fn startup_timeout(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn device_discovery_provider_recovers_late_first_device_and_cancels_cleanly() {
+        #[cfg(windows)]
+        {
+            let win = WindowsAudioStreamProvider(|| Ok(Box::new(|| None)));
+            assert_eq!(win.startup_timeout(), None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(crate::macos::audio_provider().startup_timeout(), Some(AUDIO_STARTUP_TIMEOUT));
+        }
+
+        let (a, b, conn, peer) = loopback_conn().await;
+        let (_route, monitored) = tokio::sync::watch::channel(None);
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+        let _keep_tx = status_tx.clone();
+        let req = StartAudioStream {
+            stream_id: 12,
+            ..StartAudioStream::default_low_latency()
+        };
+
+        // 1. Late first device arrives after waiting with no output device; sender + provider recover in place.
+        let ready1 = Arc::new(AtomicBool::new(false));
+        let stops1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exited1 = Arc::new(AtomicBool::new(false));
+        let provider1 = DiscoveryAudioProvider {
+            device_ready: ready1.clone(),
+            stops: stops1.clone(),
+            exited: exited1.clone(),
+        };
+        let stream1 = ActiveAudioStream::start(
+            &provider1,
+            &req,
+            conn.clone(),
+            status_tx.clone(),
+            None,
+            monitored.clone(),
+        )
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(120), status_rx.recv()).await.is_err(),
+            "device discovery stays alive while waiting for first device"
+        );
+        assert_eq!(stops1.load(Ordering::Acquire), 0);
+
+        ready1.store(true, Ordering::Release);
+        let running = timeout(Duration::from_millis(400), status_rx.recv())
+            .await
+            .expect("late first device transitions stream to Running")
+            .unwrap();
+        assert_eq!((running.stream_id, running.generation, running.state), (12, stream1.generation, AudioStreamState::Running));
+
+        let (header, payload) = timeout(Duration::from_secs(2), read_media_datagram(&peer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(header.valid_audio(payload.len()));
+        assert_eq!(header.stream_id, 12);
+
+        stream1.stop();
+        assert_eq!(stops1.load(Ordering::Acquire), 1);
+        timeout(Duration::from_millis(300), async {
+            while !exited1.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("discovery worker stopped cleanly");
+
+        // 2. Cancelling while still waiting for the first device stops discovery with no error status.
+        let ready2 = Arc::new(AtomicBool::new(false));
+        let stops2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exited2 = Arc::new(AtomicBool::new(false));
+        let provider2 = DiscoveryAudioProvider {
+            device_ready: ready2,
+            stops: stops2.clone(),
+            exited: exited2.clone(),
+        };
+        let stream2 = ActiveAudioStream::start(
+            &provider2,
+            &req,
+            conn,
+            status_tx,
+            None,
+            monitored,
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stream2.stop();
+        assert_eq!(stops2.load(Ordering::Acquire), 1);
+        timeout(Duration::from_millis(300), async {
+            while !exited2.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled discovery worker exited cleanly");
+        assert!(
+            timeout(Duration::from_millis(80), status_rx.recv()).await.is_err(),
+            "cancellation while waiting for first device emits no error"
+        );
+
         a.close().await;
         b.close().await;
     }

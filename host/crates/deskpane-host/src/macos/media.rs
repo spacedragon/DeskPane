@@ -983,7 +983,7 @@ mod tests {
             None,
             monitored.clone(),
             Arc::default(),
-            Duration::from_millis(50),
+            Duration::from_millis(50).into(),
         )
         .unwrap();
         let first_native_gen = session.lock().unwrap().audio.as_ref().unwrap().generation;
@@ -1008,7 +1008,7 @@ mod tests {
             None,
             monitored,
             Arc::default(),
-            Duration::from_millis(200),
+            Duration::from_millis(200).into(),
         )
         .unwrap();
         drop(first);
