@@ -1771,7 +1771,7 @@ fn run_window_pipeline_loop<O, F>(
         }
         let mut start_prepared = false;
         let mut recovering = recovery.arm_first_frame_on_open();
-        let mut key_deadline = None;
+        let mut output_deadline = None;
         let mut last_rect = None;
         let mut next_due = ops.now();
         let mut capture_clock = MonotonicCaptureClock::default();
@@ -1785,25 +1785,23 @@ fn run_window_pipeline_loop<O, F>(
             }
             next_due = now + frame_interval;
 
-            // WGC clears its pool timeout on capture. A buffered, missing
-            // or unidentifiable key still needs a bound, even on static input.
-            // Neither a delta nor an encoder resize may extend that bound.
-            if recovering && start_prepared {
-                if window_cursor.deferred_start.is_none() {
-                    recovering = false;
-                } else if key_deadline.is_some_and(|deadline| now >= deadline) {
-                    ops.log_error("recovery_key", &"timed out waiting for a matched WGC keyframe");
-                    if !recovery.on_failure(
-                        stream_id,
-                        "deskpane:app_capture_failed",
-                        stop,
-                        |delay, stop| ops.sleep_retry(delay, stop),
-                        on_event,
-                    ) {
-                        closed = true;
-                    }
-                    break;
+            // WGC's pool timeout ends on capture. Both a live cursor switch
+            // and a recovery reopen still need output from the new pool.
+            if !recovery.needs_first_frame_deadline {
+                recovering = false;
+                output_deadline = None;
+            } else if output_deadline.is_some_and(|deadline| now >= deadline) {
+                ops.log_error("refresh_output", &"timed out waiting for fresh WGC output");
+                if !recovery.on_failure(
+                    stream_id,
+                    "deskpane:app_capture_failed",
+                    stop,
+                    |delay, stop| ops.sleep_retry(delay, stop),
+                    on_event,
+                ) {
+                    closed = true;
                 }
+                break;
             }
 
             let desired = requested_cursor(draw_cursor);
@@ -1938,6 +1936,14 @@ fn run_window_pipeline_loop<O, F>(
                 }
             }
 
+            // Start once per pending refresh. Further submissions and encoder
+            // resizes cannot extend the wait for a usable sample.
+            if recovery.needs_first_frame_deadline {
+                output_deadline.get_or_insert_with(|| {
+                    ops.now() + crate::capture::wgc::CURSOR_REFRESH_FIRST_FRAME_TIMEOUT
+                });
+            }
+
             // Prepare the actual canvas once the first frame is known.
             // A resize can retire this run, even for identical coded dimensions.
             if !start_prepared {
@@ -1956,9 +1962,6 @@ fn run_window_pipeline_loop<O, F>(
                 // encoder output (including an idle drain) before announcing
                 // a retry. Live resizes still fence the old canvas immediately.
                 if recovering {
-                    key_deadline.get_or_insert_with(|| {
-                        ops.now() + crate::capture::wgc::CURSOR_REFRESH_FIRST_FRAME_TIMEOUT
-                    });
                     window_cursor.deferred_start = Some(start);
                 } else if !on_event(start) {
                     closed = true;
@@ -2857,6 +2860,8 @@ mod window_pipeline_loop_tests {
     enum DelayedIdr {
         Encode,
         Drain,
+        EncodeThenFresh,
+        Empty,
     }
 
     // MFT can return a valid keyframe with no usable sample time.
@@ -2929,10 +2934,19 @@ mod window_pipeline_loop_tests {
                     return Ok(Vec::new());
                 }
                 if !self.buffered.is_empty() {
-                    // Accept the new input but return only the earlier idle IDR.
+                    // Accept the replacement input after buffering the old idle IDR.
                     return match delivery {
                         DelayedIdr::Encode => self.drain_ready(),
                         DelayedIdr::Drain => Ok(Vec::new()),
+                        DelayedIdr::EncodeThenFresh => {
+                            let old = self.drain_ready()?;
+                            self.buffered.push(frame);
+                            Ok(old)
+                        }
+                        DelayedIdr::Empty => {
+                            self.buffered.clear();
+                            Ok(Vec::new())
+                        }
                     };
                 }
             }
@@ -3226,15 +3240,32 @@ mod window_pipeline_loop_tests {
 
     #[test]
     fn delayed_old_idr_from_encode_keeps_the_reopen_deadline() {
-        check_delayed_old_idr(DelayedIdr::Encode);
+        check_pool_refresh(Some(DelayedIdr::Encode), true);
     }
 
     #[test]
     fn delayed_old_idr_from_drain_keeps_the_reopen_deadline() {
-        check_delayed_old_idr(DelayedIdr::Drain);
+        check_pool_refresh(Some(DelayedIdr::Drain), true);
     }
 
-    fn check_delayed_old_idr(delivery: DelayedIdr) {
+    #[test]
+    fn live_refresh_retries_when_only_the_old_idr_arrives() {
+        check_pool_refresh(Some(DelayedIdr::Encode), false);
+        check_pool_refresh(Some(DelayedIdr::Drain), false);
+    }
+
+    #[test]
+    fn live_refresh_retries_when_encode_and_drain_stay_empty() {
+        check_pool_refresh(Some(DelayedIdr::Empty), false);
+    }
+
+    #[test]
+    fn live_refresh_stays_static_after_immediate_or_drained_fresh_output() {
+        check_pool_refresh(None, false);
+        check_pool_refresh(Some(DelayedIdr::EncodeThenFresh), false);
+    }
+
+    fn check_pool_refresh(delivery: Option<DelayedIdr>, resize: bool) {
         use StreamCursorMode::{LocalSynced, RemoteOnly};
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -3243,25 +3274,31 @@ mod window_pipeline_loop_tests {
         let force_idr = AtomicBool::new(false);
         let frame = |id| FakeAcquire::Frame { width: 640, height: 480, id };
         let mut first = VecDeque::from([frame(1), FakeAcquire::Empty, frame(2)]);
-        if delivery == DelayedIdr::Drain {
+        if delivery == Some(DelayedIdr::Drain) {
             first.push_back(FakeAcquire::Empty);
         }
-        first.push_back(FakeAcquire::Frame { width: 800, height: 600, id: 3 });
+        if resize {
+            first.push_back(FakeAcquire::Frame { width: 800, height: 600, id: 3 });
+        }
         let limit = || Some((4_000, stop.clone()));
+        let mut opens = VecDeque::from([Ok((first, limit()))]);
+        if resize {
+            opens.push_back(Ok((VecDeque::new(), limit())));
+        }
+        let stalls = !matches!(delivery, None | Some(DelayedIdr::EncodeThenFresh));
+        if stalls {
+            opens.push_back(Ok((VecDeque::from([frame(4)]), limit())));
+        }
         let mut ops = FakeOps {
             clock: SimClock::new(),
-            opens: VecDeque::from([
-                Ok((first, limit())),
-                Ok((VecDeque::new(), limit())),
-                Ok((VecDeque::from([frame(4)]), limit())),
-            ]),
+            opens,
             open_modes: Vec::new(),
             armed_on_open: Rc::new(RefCell::new(Vec::new())),
             retry_delays: Vec::new(),
             fail_convert_id: None,
             fail_resize_open_encode_on_open: None,
             fail_encode_id: None,
-            delayed_idr: Some(delivery),
+            delayed_idr: delivery,
             buffer_first_encode_on_open: None,
             next_open_idx: 0,
             encode_call_in_open: 0,
@@ -3292,12 +3329,20 @@ mod window_pipeline_loop_tests {
                 true
             },
         );
-        assert_eq!(*ops.armed_on_open.borrow(), [false, true, true]);
-        assert_eq!(ops.retry_delays, [WINDOW_RETRY_BASE]);
-        assert_eq!(
-            outputs,
-            [(false, Some(LocalSynced)), (true, Some(LocalSynced)), (true, Some(RemoteOnly))]
-        );
+        if resize {
+            assert_eq!(*ops.armed_on_open.borrow(), [false, true, true]);
+        } else if stalls {
+            assert_eq!(*ops.armed_on_open.borrow(), [false, true]);
+        } else {
+            assert_eq!(*ops.armed_on_open.borrow(), [false]);
+        }
+        assert_eq!(ops.retry_delays, if stalls { vec![WINDOW_RETRY_BASE] } else { vec![] });
+        let mut expected = vec![(false, Some(LocalSynced))];
+        if delivery != Some(DelayedIdr::Empty) {
+            expected.push((true, Some(LocalSynced)));
+        }
+        expected.push((stalls, Some(RemoteOnly)));
+        assert_eq!(outputs, expected);
     }
 
     #[test]
