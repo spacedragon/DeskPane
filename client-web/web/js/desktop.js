@@ -382,11 +382,13 @@ export class Desktop {
         if (this.#stopsPending) return;
         this.#health = payload;
         // The Host may be back when a health report after the clear
-        // carries an input token (or the page only watches, so no token
-        // is expected). Remember it: only a key frame matching it may
-        // redraw the cleared picture, and the epoch may be one the old
-        // picture already used.
-        if (this.#invalidated && (!this.#wanted || payload.input_epoch != null)) {
+        // carries an input token, when the page only watches, or when
+        // the Host never negotiated desktop input at all (for example
+        // Screen Recording without Accessibility): such a Host never
+        // issues a token, and waiting for one would black the picture
+        // forever. Recovery is read-only in that case; no input is
+        // granted without a token either way.
+        if (this.#invalidated && (!this.#wanted || payload.input_epoch != null || !this.capabilities.desktop_input)) {
           // Only the first recovery health starts the wait clock. The
           // Host's regular health heartbeat must not postpone the
           // repair request forever.

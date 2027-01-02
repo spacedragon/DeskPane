@@ -202,6 +202,66 @@ test('a read-only page recovers from a held key without a token', (t) => {
   assert.ok(s.desktop.picturing);
 });
 
+test('a screen-only Host recovers read-only without ever issuing a token', (t) => {
+  const accepted = [];
+  const s = start(t, {
+    welcome: { capabilities: { video_stream: true, control_enabled: true, desktop_input: false, macos_keyboard: false } },
+    picture: { stop() {}, accept: (frame) => accepted.push(frame), lost() {} },
+  });
+  s.say('video_health', health(1, null));
+  s.desktop.shown({ epoch: 1, seq: 0, key: true });
+  s.say('video_health', health(3, null, null));
+  s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
+  // Health first, then the legitimate first frame of the reused epoch.
+  s.say('video_health', health(3, null, 2));
+  s.video({ epoch: 3, seq: 1, key: true });
+  assert.equal(accepted.length, 0);
+  s.video({ epoch: 3, seq: 2, key: true });
+  s.desktop.shown({ epoch: 3, seq: 2, key: true });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, null);
+  s.input.key('key_a', true);
+  assert.ok(!s.log().some(([type]) => type === 'input_event'));
+});
+
+test('a screen-only Host recovers when the key frame precedes its health', (t) => {
+  const accepted = [];
+  const s = start(t, {
+    welcome: { capabilities: { video_stream: true, control_enabled: true, desktop_input: false } },
+    picture: { stop() {}, accept: (frame) => accepted.push(frame), lost() {} },
+  });
+  s.say('video_health', health(1, null));
+  s.desktop.shown({ epoch: 1, seq: 0, key: true });
+  s.say('video_stream_status', { stream_id: 0, state: 'error', reason: 'boom' });
+  s.video({ epoch: 1, seq: 1, key: true });
+  assert.equal(accepted.length, 0);
+  s.say('video_health', health(1, null, 1));
+  assert.equal(accepted.length, 1);
+  s.desktop.shown({ epoch: 1, seq: 1, key: true });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, null);
+});
+
+test('a negotiated Host without a token yet still waits for one', (t) => {
+  const accepted = [];
+  const s = start(t, {
+    welcome: { capabilities: { video_stream: true, desktop_input: true, macos_keyboard: true } },
+    picture: { stop() {}, accept: (frame) => accepted.push(frame), lost() {} },
+  });
+  s.say('video_health', health(1, 81));
+  s.desktop.shown({ epoch: 1, seq: 0, key: true });
+  s.say('video_stream_status', { stream_id: 0, state: 'secure_desktop_protected', reason: 'protected' });
+  // Tokenless health must not recover a Host that can grant input.
+  s.say('video_health', health(1, null, 1));
+  s.video({ epoch: 1, seq: 1, key: true });
+  assert.equal(accepted.length, 0);
+  s.say('video_health', health(1, 82, 1));
+  assert.equal(accepted.length, 1);
+  s.desktop.shown({ epoch: 1, seq: 1, key: true });
+  assert.ok(s.desktop.picturing);
+  assert.equal(s.input.epoch, 82);
+});
+
 test('returning to the page restarts audio the Host ended with the video', (t) => {
   const s = start(t, { sound: { format: {}, accept() {}, reset() {} } });
   // Audio waits for the capture to report running.
