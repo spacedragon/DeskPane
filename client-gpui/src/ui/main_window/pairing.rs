@@ -171,6 +171,8 @@ impl MainWindowView {
             return;
         }
         self.popover = OpenPopover::None;
+        self.app_launcher_open = false;
+        self.tile_context_menu = None;
         self.pairing.open = true;
         self.pairing.nearby = None;
         self.controller.update(cx, |ctrl, cx| ctrl.refresh_unfinished(cx));

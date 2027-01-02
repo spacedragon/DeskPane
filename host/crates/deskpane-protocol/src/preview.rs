@@ -8,6 +8,107 @@ const W: usize = 16;
 const H: usize = 10;
 const SIZE: usize = W * H * 3 / 2;
 
+/// Lightly-frosted static PNG preview bounds. Every single preview fits well
+/// inside `MAX_FRAME_BYTES` (128 KiB) even after base64 expansion.
+pub const PREVIEW_IMAGE_MIN_WIDTH: u32 = 32;
+pub const PREVIEW_IMAGE_MIN_HEIGHT: u32 = 32;
+pub const PREVIEW_IMAGE_MAX_WIDTH: u32 = 480;
+pub const PREVIEW_IMAGE_MAX_HEIGHT: u32 = 300;
+pub const PREVIEW_IMAGE_MAX_PNG_BYTES: usize = 64 * 1024;
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// A lightly-frosted static preview image (PNG bytes in base64) produced on the
+/// Host for desktop previews and remote application window tiles.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewImage {
+    pub width: u32,
+    pub height: u32,
+    pub png_base64: String,
+}
+
+impl std::fmt::Debug for PreviewImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PreviewImage({}x{}, {} b64 bytes)",
+            self.width,
+            self.height,
+            self.png_base64.len()
+        )
+    }
+}
+
+impl PreviewImage {
+    pub fn from_png_bytes(width: u32, height: u32, png_bytes: &[u8]) -> Result<Self, String> {
+        let image = Self {
+            width,
+            height,
+            png_base64: STANDARD.encode(png_bytes),
+        };
+        image.validate_with_limits(
+            PREVIEW_IMAGE_MAX_WIDTH,
+            PREVIEW_IMAGE_MAX_HEIGHT,
+            PREVIEW_IMAGE_MAX_PNG_BYTES,
+        )?;
+        Ok(image)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_limits(
+            PREVIEW_IMAGE_MAX_WIDTH,
+            PREVIEW_IMAGE_MAX_HEIGHT,
+            PREVIEW_IMAGE_MAX_PNG_BYTES,
+        )
+    }
+
+    pub fn validate_with_limits(
+        &self,
+        max_width: u32,
+        max_height: u32,
+        max_png_bytes: usize,
+    ) -> Result<(), String> {
+        if !(PREVIEW_IMAGE_MIN_WIDTH..=max_width).contains(&self.width)
+            || !(PREVIEW_IMAGE_MIN_HEIGHT..=max_height).contains(&self.height)
+        {
+            return Err(format!(
+                "preview image dimensions {}x{} outside {}..={} by {}..={}",
+                self.width,
+                self.height,
+                PREVIEW_IMAGE_MIN_WIDTH,
+                max_width,
+                PREVIEW_IMAGE_MIN_HEIGHT,
+                max_height
+            ));
+        }
+        let max_b64 = max_png_bytes.div_ceil(3) * 4;
+        if self.png_base64.is_empty() || self.png_base64.len() > max_b64 {
+            return Err(format!(
+                "preview image payload exceeds {max_png_bytes} bytes"
+            ));
+        }
+        let bytes = STANDARD
+            .decode(self.png_base64.as_bytes())
+            .map_err(|_| "preview image is not valid base64".to_string())?;
+        if bytes.len() > max_png_bytes || bytes.len() < PNG_SIGNATURE.len() {
+            return Err(format!(
+                "preview image PNG size {} outside valid range",
+                bytes.len()
+            ));
+        }
+        if &bytes[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+            return Err("preview image is not a PNG payload".into());
+        }
+        Ok(())
+    }
+
+    pub fn decode_png_bytes(&self) -> Result<Vec<u8>, String> {
+        self.validate()?;
+        STANDARD
+            .decode(self.png_base64.as_bytes())
+            .map_err(|_| "preview image is not valid base64".to_string())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FrostedPreview([u8; SIZE]);
 

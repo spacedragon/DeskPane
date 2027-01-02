@@ -227,6 +227,150 @@ async fn catalog_lists_authorized_apps_and_rejects_browser_clients() {
 }
 
 #[tokio::test]
+async fn remote_app_snapshots_skip_minimized_protected_elevated_and_enforce_concurrency() {
+    use deskpane_host::remote_app::WindowNode;
+    use deskpane_protocol::{RemoteAppSnapshotRequest, RemoteWindowRect};
+
+    let (rt, mock_apps, _) = make_runtime();
+    let base_node = |hwnd: u64, pid: u32, title: &str| WindowNode {
+        hwnd,
+        pid,
+        thread_id: 1,
+        owner_hwnd: 0,
+        root_owner_hwnd: 0,
+        class_name: "TestWin".into(),
+        is_popup: false,
+        is_tool_window: false,
+        is_app_window: true,
+        is_visible: true,
+        is_minimized: false,
+        is_cloaked: false,
+        is_elevated: false,
+        is_protected: false,
+        rect: RemoteWindowRect {
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 500,
+        },
+        title: title.into(),
+        app_name: title.into(),
+        dpi_scale: 1.0,
+    };
+
+    let min_id = mock_apps.add_window(
+        WindowNode {
+            is_minimized: true,
+            ..base_node(0x1100, 4101, "MinimizedApp")
+        },
+        Some("app:calculator".into()),
+    );
+    let prot_id = mock_apps.add_window(
+        WindowNode {
+            is_protected: true,
+            ..base_node(0x1200, 4102, "ProtectedApp")
+        },
+        None,
+    );
+    let elev_id = mock_apps.add_window(
+        WindowNode {
+            is_elevated: true,
+            ..base_node(0x1300, 4103, "ElevatedApp")
+        },
+        None,
+    );
+
+    let mut client = spawn_session(rt.clone());
+    write_message(
+        &mut client,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(welcome) = recv(&mut client).await else {
+        panic!("expected Welcome");
+    };
+    assert!(welcome.capabilities.remote_app_snapshots);
+
+    // Request normal, duplicate, minimized, protected, and elevated windows.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec![
+                    "win:00001000:4100:1".into(),
+                    "win:00001000:4100:1".into(), // deduplicated
+                    min_id.clone(),
+                    prot_id.clone(),
+                    elev_id.clone(),
+                ],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+
+    let mut got = std::collections::HashMap::new();
+    loop {
+        match recv(&mut client).await {
+            MessageBody::RemoteAppSnapshot(snap) => {
+                assert!(
+                    got.insert(snap.window_id.clone(), snap.image).is_none(),
+                    "duplicate window_id must be deduplicated"
+                );
+            }
+            MessageBody::RemoteAppSnapshotsDone => break,
+            other => panic!("unexpected snapshot reply: {other:?}"),
+        }
+    }
+    assert_eq!(got.len(), 4);
+    assert!(got["win:00001000:4100:1"].is_some(), "normal window should have snapshot");
+    assert!(got[&min_id].is_none(), "minimized window must have no snapshot");
+    assert!(got[&prot_id].is_none(), "protected window must have no snapshot");
+    assert!(got[&elev_id].is_none(), "elevated window must have no snapshot");
+
+    // Holding the single snapshot concurrency permit causes a second request to
+    // return a non-fatal SnapshotUnavailable error rather than piling up captures.
+    let held_permit = rt.remote_apps.snapshot_semaphore().acquire_owned().await.unwrap();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::CaptureRemoteAppSnapshots(
+            RemoteAppSnapshotRequest {
+                window_ids: vec!["win:00001000:4100:1".into()],
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    match recv(&mut client).await {
+        MessageBody::Error(err) => {
+            assert_eq!(err.code, ErrorCode::SnapshotUnavailable);
+            assert!(!err.fatal);
+        }
+        other => panic!("expected non-fatal SnapshotUnavailable when busy, got {other:?}"),
+    }
+    drop(held_permit);
+
+    // Revoking the paired client immediately ends the open catalog session and
+    // blocks any new catalog/snapshot connection.
+    rt.revoke_client("mac-a").await.unwrap();
+    let mut after_revoke = spawn_session(rt.clone());
+    write_message(
+        &mut after_revoke,
+        &app_hello("mac-a", "tok-a", SessionRequest::AppCatalog),
+    )
+    .await
+    .unwrap();
+    match recv(&mut after_revoke).await {
+        MessageBody::Error(err) => {
+            assert_eq!(err.code, ErrorCode::Unauthorized);
+            assert!(err.fatal);
+        }
+        other => panic!("expected fatal Unauthorized after revoke, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn catalog_512_long_entries_fit_within_max_frame_bytes_without_eof() {
     let (rt, mock_apps, _) = make_runtime();
     {

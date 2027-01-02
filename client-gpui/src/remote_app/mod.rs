@@ -16,9 +16,10 @@ pub(crate) const PANEL_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(
 
 use deskpane_protocol::{
     KeyCode, MouseButton, RemoteAppAudioIsolation, RemoteAppEntry, RemoteAppLifecycleState,
-    RemoteAppQuitResult, RemoteAppTarget, RemoteWindowInfo, REMOTE_APP_MAX_STREAM_ID,
-    REMOTE_APP_MIN_STREAM_ID,
+    RemoteAppQuitResult, RemoteAppTarget, RemoteWindowInfo, REMOTE_APP_MAX_SNAPSHOT_WINDOWS,
+    REMOTE_APP_MAX_STREAM_ID, REMOTE_APP_MIN_STREAM_ID,
 };
+use gpui_kit::RenderImage;
 use parking_lot::Mutex;
 use thiserror::Error;
 use uuid::Uuid;
@@ -36,8 +37,8 @@ pub(crate) fn remote_app_display_title(window: &RemoteWindowInfo) -> String {
     }
 }
 
-pub use catalog::fetch_remote_app_inventory;
-pub use favorites::RemoteAppFavoritesStore;
+pub use catalog::{fetch_remote_app_inventory, fetch_remote_app_snapshots};
+pub use favorites::{FavoriteApp, RemoteAppFavoritesStore};
 pub use session::{AppModifiers, RemoteAppEvents, RemoteAppSessionEvent, RemoteAppSessionHandle};
 
 use crate::bridge::NativeBridge;
@@ -136,7 +137,169 @@ pub struct RemoteAppInventory {
     pub apps: Vec<RemoteAppEntry>,
     pub windows: Vec<RemoteWindowInfo>,
     pub supports_process_audio: bool,
+    pub supports_app_snapshots: bool,
     pub refreshed_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FavoriteLaunchState {
+    Idle,
+    Launching,
+    Failed(String),
+}
+
+/// One tile in the device home hero preview's bottom application strip.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PreviewTile {
+    RunningWindow {
+        window: RemoteWindowInfo,
+        /// Matching catalog entry `app_id`, if this window corresponds to an entry
+        /// in the Host's application catalog. `None` hides favorite controls.
+        catalog_app_id: Option<String>,
+        catalog_app_name: Option<String>,
+        is_favorite: bool,
+        open_session_id: Option<String>,
+    },
+    FavoriteStopped {
+        app_id: String,
+        name: String,
+        /// True when the catalog loaded cleanly and this `app_id` is absent or not launchable.
+        unavailable: bool,
+        launch_state: FavoriteLaunchState,
+    },
+}
+
+/// Builds the ordered list of tiles for the hero preview's bottom strip:
+/// 1. Favorited apps in insertion order:
+///    - If the favorited app has one or more running windows, those windows occupy
+///      its slot consecutively (no duplicate launch tile).
+///    - Otherwise, a stopped favorite launch tile occupies its slot (marked
+///      unavailable if the catalog loaded and no longer lists it as launchable).
+/// 2. Remaining running windows in Host-reported order.
+pub(crate) fn build_preview_tiles(
+    host_id: &str,
+    favorites: &[FavoriteApp],
+    inventory: Option<&RemoteAppInventory>,
+    open_sessions: &[RemoteAppSessionSummary],
+    launch_states: &HashMap<String, FavoriteLaunchState>,
+) -> Vec<PreviewTile> {
+    let mut tiles = Vec::new();
+    let catalog_by_id: HashMap<&str, &RemoteAppEntry> = inventory
+        .map(|inv| inv.apps.iter().map(|a| (a.app_id.as_str(), a)).collect())
+        .unwrap_or_default();
+    let windows: &[RemoteWindowInfo] = inventory.map(|inv| inv.windows.as_slice()).unwrap_or(&[]);
+
+    let find_open_session = |window_id: &str| -> Option<String> {
+        open_sessions.iter().find_map(|s| {
+            (s.host_id == host_id && s.window.window_id == window_id).then(|| s.session_id.clone())
+        })
+    };
+
+    let mut emitted_windows: HashSet<&str> = HashSet::new();
+
+    // 1. Favorites first, in fixed insertion order.
+    for fav in favorites {
+        let matching_windows: Vec<&RemoteWindowInfo> = windows
+            .iter()
+            .filter(|w| w.app_id.as_deref() == Some(fav.app_id.as_str()))
+            .collect();
+        if !matching_windows.is_empty() {
+            let cat_entry = catalog_by_id.get(fav.app_id.as_str()).copied();
+            let resolved_name = cat_entry
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| fav.display_name().to_string());
+            for win in matching_windows {
+                emitted_windows.insert(win.window_id.as_str());
+                tiles.push(PreviewTile::RunningWindow {
+                    window: win.clone(),
+                    catalog_app_id: Some(fav.app_id.clone()),
+                    catalog_app_name: Some(resolved_name.clone()),
+                    is_favorite: true,
+                    open_session_id: find_open_session(&win.window_id),
+                });
+            }
+        } else {
+            let cat_entry = catalog_by_id.get(fav.app_id.as_str()).copied();
+            let name = cat_entry
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| fav.display_name().to_string());
+            let unavailable = inventory.is_some()
+                && cat_entry.is_none_or(|entry| !entry.launchable);
+            let launch_state = if unavailable {
+                FavoriteLaunchState::Idle
+            } else {
+                launch_states
+                    .get(&fav.app_id)
+                    .cloned()
+                    .unwrap_or(FavoriteLaunchState::Idle)
+            };
+            tiles.push(PreviewTile::FavoriteStopped {
+                app_id: fav.app_id.clone(),
+                name,
+                unavailable,
+                launch_state,
+            });
+        }
+    }
+
+    // 2. All other running windows in Host order.
+    for win in windows {
+        if emitted_windows.contains(win.window_id.as_str()) {
+            continue;
+        }
+        let cat_entry = win
+            .app_id
+            .as_deref()
+            .and_then(|id| catalog_by_id.get(id).copied());
+        tiles.push(PreviewTile::RunningWindow {
+            window: win.clone(),
+            catalog_app_id: cat_entry.map(|a| a.app_id.clone()),
+            catalog_app_name: cat_entry.map(|a| a.name.clone()),
+            is_favorite: false,
+            open_session_id: find_open_session(&win.window_id),
+        });
+    }
+
+    tiles
+}
+
+/// Orders catalog apps for the `+` launcher modal: favorited apps first (in
+/// favorite insertion order), followed by remaining apps, filtered by optional
+/// case-insensitive name query.
+pub(crate) fn sorted_launcher_apps<'a>(
+    apps: &'a [RemoteAppEntry],
+    favorites: &[FavoriteApp],
+    query: &str,
+) -> Vec<(&'a RemoteAppEntry, bool)> {
+    let q = query.trim().to_lowercase();
+    let matches = |app: &RemoteAppEntry| q.is_empty() || app.name.to_lowercase().contains(&q);
+    let fav_order: HashMap<&str, usize> = favorites
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (f.app_id.as_str(), idx))
+        .collect();
+
+    let mut favs: Vec<(usize, &'a RemoteAppEntry)> = Vec::new();
+    let mut others: Vec<&'a RemoteAppEntry> = Vec::new();
+    for app in apps {
+        if !matches(app) {
+            continue;
+        }
+        if let Some(&pos) = fav_order.get(app.app_id.as_str()) {
+            favs.push((pos, app));
+        } else {
+            others.push(app);
+        }
+    }
+    favs.sort_by_key(|(pos, _)| *pos);
+    let mut out = Vec::with_capacity(favs.len() + others.len());
+    for (_, app) in favs {
+        out.push((app, true));
+    }
+    for app in others {
+        out.push((app, false));
+    }
+    out
 }
 
 /// Live summary of one open single-application session.
@@ -231,6 +394,16 @@ struct ManagerState {
     last_panel_launch: Option<(String, String)>,
     catalog_failures: HashMap<String, u32>,
     catalog_retry_after: HashMap<String, Instant>,
+    /// In-memory per-host window snapshots (`None` means Host reported uncapturable).
+    window_snapshots: HashMap<String, HashMap<String, Option<Arc<RenderImage>>>>,
+    /// Host IDs currently running a background snapshot fetch (at most 1 per host).
+    snapshot_in_flight: HashSet<String>,
+    /// Monotonic generation per host so stale snapshot replies after refresh/offline are ignored.
+    snapshot_gen: HashMap<String, u64>,
+    /// Retired GPUI `RenderImage`s waiting to be dropped from the window image atlas.
+    retired_images: Vec<Arc<RenderImage>>,
+    /// Per-host, per-app quick-launch status for stopped favorite tiles.
+    favorite_launches: HashMap<String, HashMap<String, FavoriteLaunchState>>,
 }
 
 /// Thread-safe client coordinator for all concurrent remote single-application sessions.
@@ -257,6 +430,11 @@ impl RemoteAppManager {
                 last_panel_launch: None,
                 catalog_failures: HashMap::new(),
                 catalog_retry_after: HashMap::new(),
+                window_snapshots: HashMap::new(),
+                snapshot_in_flight: HashSet::new(),
+                snapshot_gen: HashMap::new(),
+                retired_images: Vec::new(),
+                favorite_launches: HashMap::new(),
             }),
         }
     }
@@ -307,10 +485,200 @@ impl RemoteAppManager {
     }
 
     pub(crate) fn reconcile_catalogs(&self, hosts: &[PairedHostRecord], own: &str) {
-        self.state.lock().inventories.retain(|id, entry| {
-            hosts.iter().any(|host| host.host_id == *id
-                && host.effective_pairing(own).same_pairing(&entry.request))
+        let mut st = self.state.lock();
+        let valid_ids: HashSet<String> = hosts.iter().map(|h| h.host_id.clone()).collect();
+        st.inventories.retain(|id, entry| {
+            hosts.iter().any(|host| {
+                host.host_id == *id && host.effective_pairing(own).same_pairing(&entry.request)
+            })
         });
+        let removed_hosts: Vec<String> = st
+            .window_snapshots
+            .keys()
+            .filter(|id| !valid_ids.contains(*id))
+            .cloned()
+            .collect();
+        for host_id in removed_hosts {
+            if let Some(snaps) = st.window_snapshots.remove(&host_id) {
+                st.retired_images
+                    .extend(snaps.into_values().flatten());
+            }
+            st.snapshot_in_flight.remove(&host_id);
+            st.favorite_launches.remove(&host_id);
+        }
+    }
+
+    pub(crate) fn window_snapshot(&self, host_id: &str, window_id: &str) -> Option<Arc<RenderImage>> {
+        self.state
+            .lock()
+            .window_snapshots
+            .get(host_id)?
+            .get(window_id)?
+            .clone()
+    }
+
+    pub(crate) fn clear_host_snapshots(&self, host_id: &str) -> u64 {
+        let mut st = self.state.lock();
+        let generation = st.snapshot_gen.entry(host_id.to_string()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        let next = *generation;
+        st.snapshot_in_flight.remove(host_id);
+        if let Some(snaps) = st.window_snapshots.remove(host_id) {
+            st.retired_images.extend(snaps.into_values().flatten());
+        }
+        next
+    }
+
+    pub(crate) fn prune_closed_window_snapshots(&self, host_id: &str, windows: &[RemoteWindowInfo]) {
+        let live: HashSet<&str> = windows.iter().map(|w| w.window_id.as_str()).collect();
+        let mut st = self.state.lock();
+        let mut retired = Vec::new();
+        if let Some(snaps) = st.window_snapshots.get_mut(host_id) {
+            snaps.retain(|wid, img| {
+                if live.contains(wid.as_str()) {
+                    true
+                } else {
+                    if let Some(image) = img.take() {
+                        retired.push(image);
+                    }
+                    false
+                }
+            });
+        }
+        st.retired_images.extend(retired);
+    }
+
+    /// Returns up to `REMOTE_APP_MAX_SNAPSHOT_WINDOWS` attachable, non-minimized
+    /// windows that do not yet have a cached snapshot entry, reserving the single
+    /// per-host in-flight fetch slot if any work is needed.
+    pub(crate) fn begin_snapshot_fetch(
+        &self,
+        host_id: &str,
+        windows: &[RemoteWindowInfo],
+    ) -> Option<(u64, Vec<String>)> {
+        let mut st = self.state.lock();
+        if st.snapshot_in_flight.contains(host_id) {
+            return None;
+        }
+        let cached = st.window_snapshots.get(host_id);
+        let mut needed = Vec::new();
+        for win in windows {
+            if needed.len() >= REMOTE_APP_MAX_SNAPSHOT_WINDOWS {
+                break;
+            }
+            if !win.attachable || win.minimized || win.protected || win.elevated {
+                continue;
+            }
+            if cached.is_some_and(|m| m.contains_key(&win.window_id)) {
+                continue;
+            }
+            needed.push(win.window_id.clone());
+        }
+        if needed.is_empty() {
+            return None;
+        }
+        st.snapshot_in_flight.insert(host_id.to_string());
+        let generation = *st.snapshot_gen.entry(host_id.to_string()).or_insert(0);
+        Some((generation, needed))
+    }
+
+    pub(crate) fn finish_snapshot_fetch(
+        &self,
+        host_id: &str,
+        generation: u64,
+        snapshots: HashMap<String, Option<Arc<RenderImage>>>,
+    ) -> bool {
+        let mut st = self.state.lock();
+        st.snapshot_in_flight.remove(host_id);
+        let current_gen = st.snapshot_gen.get(host_id).copied().unwrap_or(0);
+        if current_gen != generation {
+            st.retired_images.extend(snapshots.into_values().flatten());
+            return false;
+        }
+        let mut retired = Vec::new();
+        let entry = st.window_snapshots.entry(host_id.to_string()).or_default();
+        for (wid, img) in snapshots {
+            if let Some(Some(old)) = entry.insert(wid, img) {
+                retired.push(old);
+            }
+        }
+        st.retired_images.extend(retired);
+        true
+    }
+
+    #[must_use]
+    pub(crate) fn drop_retired_images(&self, cx: &mut gpui_kit::App) -> bool {
+        let retired: Vec<Arc<RenderImage>> = {
+            let mut st = self.state.lock();
+            st.retired_images.drain(..).collect()
+        };
+        let any = !retired.is_empty();
+        for image in retired {
+            cx.drop_image(image, None);
+        }
+        any
+    }
+
+    pub(crate) fn favorite_launch_states(&self, host_id: &str) -> HashMap<String, FavoriteLaunchState> {
+        self.state
+            .lock()
+            .favorite_launches
+            .get(host_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Transitions `(host_id, app_id)` to `Launching` unless it is already launching.
+    pub(crate) fn begin_favorite_launch(
+        &self,
+        host_id: &str,
+        app_id: &str,
+        click_count: usize,
+    ) -> bool {
+        if !self.accept_panel_launch(host_id, app_id, click_count) {
+            return false;
+        }
+        let mut st = self.state.lock();
+        let host_map = st.favorite_launches.entry(host_id.to_string()).or_default();
+        if matches!(host_map.get(app_id), Some(FavoriteLaunchState::Launching)) {
+            return false;
+        }
+        host_map.insert(app_id.to_string(), FavoriteLaunchState::Launching);
+        true
+    }
+
+    pub(crate) fn finish_favorite_launch(
+        &self,
+        host_id: &str,
+        app_id: &str,
+        error: Option<String>,
+    ) {
+        let mut st = self.state.lock();
+        let host_map = st.favorite_launches.entry(host_id.to_string()).or_default();
+        match error {
+            Some(reason) => {
+                host_map.insert(app_id.to_string(), FavoriteLaunchState::Failed(reason));
+            }
+            None => {
+                host_map.remove(app_id);
+            }
+        }
+    }
+
+    pub(crate) fn clear_favorite_launches_for_running(
+        &self,
+        host_id: &str,
+        windows: &[RemoteWindowInfo],
+    ) {
+        let mut st = self.state.lock();
+        let Some(host_map) = st.favorite_launches.get_mut(host_id) else {
+            return;
+        };
+        for win in windows {
+            if let Some(app_id) = &win.app_id {
+                host_map.remove(app_id);
+            }
+        }
     }
 
     pub(crate) fn begin_catalog(&self, host: &PairedHostRecord, own: &str) -> Arc<PairedHostRecord> {
@@ -576,6 +944,13 @@ impl RemoteAppManager {
         let matches: Vec<_> = {
             let mut st = self.state.lock();
             st.inventories.remove(host_id);
+            st.favorite_launches.remove(host_id);
+            let generation = st.snapshot_gen.entry(host_id.to_string()).or_insert(0);
+            *generation = generation.wrapping_add(1);
+            st.snapshot_in_flight.remove(host_id);
+            if let Some(snaps) = st.window_snapshots.remove(host_id) {
+                st.retired_images.extend(snaps.into_values().flatten());
+            }
             let ids: Vec<String> = st
                 .sessions
                 .iter()
@@ -744,6 +1119,7 @@ mod tests {
             apps: Vec::new(),
             windows: Vec::new(),
             supports_process_audio: false,
+            supports_app_snapshots: true,
             refreshed_at: Instant::now(),
         }
     }
@@ -839,5 +1215,133 @@ mod tests {
             manager.catalog_state(&host, "mac"),
             RemoteAppCatalogState::Error(_)
         ));
+    }
+
+    #[test]
+    fn preview_tiles_order_favorites_deduplicate_running_and_group_multi_window() {
+        let make_app = |id: &str, name: &str, launchable: bool| RemoteAppEntry {
+            app_id: id.into(),
+            name: name.into(),
+            publisher: None,
+            category: None,
+            launchable,
+        };
+        let make_win = |wid: &str, app_id: Option<&str>, name: &str| RemoteWindowInfo {
+            window_id: wid.into(),
+            app_id: app_id.map(str::to_string),
+            app_name: name.into(),
+            title: format!("{name} - {wid}"),
+            ..window(name, name)
+        };
+
+        let inv = RemoteAppInventory {
+            host_id: "h1".into(),
+            apps: vec![
+                make_app("app:notes", "Notes", true),
+                make_app("app:code", "VS Code", true),
+                make_app("app:calc", "Calculator", true),
+                make_app("app:browser", "Browser", true),
+            ],
+            windows: vec![
+                make_win("win:other", Some("app:browser"), "Browser"),
+                make_win("win:code1", Some("app:code"), "VS Code"),
+                make_win("win:unmatched", None, "SystemUtility"),
+                make_win("win:code2", Some("app:code"), "VS Code"),
+            ],
+            supports_process_audio: true,
+            supports_app_snapshots: true,
+            refreshed_at: Instant::now(),
+        };
+
+        let favorites = vec![
+            FavoriteApp { app_id: "app:notes".into(), name: "Notes".into() },
+            FavoriteApp { app_id: "app:code".into(), name: "VS Code".into() },
+            FavoriteApp { app_id: "app:gone".into(), name: "Removed App".into() },
+        ];
+        let mut launch_states = HashMap::new();
+        launch_states.insert(
+            "app:notes".into(),
+            FavoriteLaunchState::Failed("launch timed out".into()),
+        );
+
+        let tiles = build_preview_tiles("h1", &favorites, Some(&inv), &[], &launch_states);
+        assert_eq!(tiles.len(), 6);
+
+        // 1. Stopped favorite `app:notes` with failure state.
+        assert!(matches!(
+            &tiles[0],
+            PreviewTile::FavoriteStopped {
+                app_id,
+                unavailable: false,
+                launch_state: FavoriteLaunchState::Failed(_),
+                ..
+            } if app_id == "app:notes"
+        ));
+        // 2 & 3. Running favorite `app:code` replaces launch tile with BOTH windows consecutively.
+        assert!(matches!(
+            &tiles[1],
+            PreviewTile::RunningWindow { window, is_favorite: true, catalog_app_id: Some(id), .. }
+                if window.window_id == "win:code1" && id == "app:code"
+        ));
+        assert!(matches!(
+            &tiles[2],
+            PreviewTile::RunningWindow { window, is_favorite: true, catalog_app_id: Some(id), .. }
+                if window.window_id == "win:code2" && id == "app:code"
+        ));
+        // 4. Uninstalled favorite `app:gone` shows unavailable, still removable.
+        assert!(matches!(
+            &tiles[3],
+            PreviewTile::FavoriteStopped { app_id, name, unavailable: true, .. }
+                if app_id == "app:gone" && name == "Removed App"
+        ));
+        // 5. Other running window with matching catalog entry gets catalog_app_id.
+        assert!(matches!(
+            &tiles[4],
+            PreviewTile::RunningWindow { window, is_favorite: false, catalog_app_id: Some(id), .. }
+                if window.window_id == "win:other" && id == "app:browser"
+        ));
+        // 6. Running window without catalog match gets `catalog_app_id: None` (no star).
+        assert!(matches!(
+            &tiles[5],
+            PreviewTile::RunningWindow { window, is_favorite: false, catalog_app_id: None, .. }
+                if window.window_id == "win:unmatched"
+        ));
+
+        // When catalog failed to load (`inventory: None`), favorites are preserved and not marked uninstalled.
+        let offline_tiles = build_preview_tiles("h1", &favorites, None, &[], &HashMap::new());
+        assert_eq!(offline_tiles.len(), 3);
+        assert!(offline_tiles.iter().all(|t| matches!(
+            t,
+            PreviewTile::FavoriteStopped { unavailable: false, .. }
+        )));
+
+        // Launcher sorts favorites first in favorite order and filters by name.
+        let sorted = sorted_launcher_apps(&inv.apps, &favorites, "");
+        let ids: Vec<&str> = sorted.iter().map(|(a, _)| a.app_id.as_str()).collect();
+        assert_eq!(ids, vec!["app:notes", "app:code", "app:calc", "app:browser"]);
+        let filtered = sorted_launcher_apps(&inv.apps, &favorites, "code");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0.app_id, "app:code");
+        assert!(filtered[0].1);
+    }
+
+    #[test]
+    fn favorite_launch_state_coalesces_and_recovers_on_retry() {
+        let manager = test_manager();
+        assert!(manager.begin_favorite_launch("h1", "app:notes", 1));
+        assert!(!manager.begin_favorite_launch("h1", "app:notes", 1), "blocked while launching");
+        assert_eq!(
+            manager.favorite_launch_states("h1").get("app:notes"),
+            Some(&FavoriteLaunchState::Launching)
+        );
+        manager.finish_favorite_launch("h1", "app:notes", Some("timeout".into()));
+        assert_eq!(
+            manager.favorite_launch_states("h1").get("app:notes"),
+            Some(&FavoriteLaunchState::Failed("timeout".into()))
+        );
+        // Retry succeeds cleanly.
+        assert!(manager.begin_favorite_launch("h1", "app:notes", 1));
+        manager.finish_favorite_launch("h1", "app:notes", None);
+        assert!(!manager.favorite_launch_states("h1").contains_key("app:notes"));
     }
 }

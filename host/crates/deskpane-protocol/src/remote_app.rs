@@ -7,6 +7,10 @@ pub const REMOTE_APP_MIN_STREAM_ID: u16 = 1;
 pub const REMOTE_APP_MAX_STREAM_ID: u16 = u16::MAX - 1;
 pub const REMOTE_APP_MAX_CATALOG_ENTRIES: usize = 512;
 pub const REMOTE_APP_MAX_WINDOWS: usize = 256;
+pub const REMOTE_APP_MAX_SNAPSHOT_WINDOWS: usize = 16;
+pub const REMOTE_APP_SNAPSHOT_MAX_WIDTH: u32 = 280;
+pub const REMOTE_APP_SNAPSHOT_MAX_HEIGHT: u32 = 180;
+pub const REMOTE_APP_SNAPSHOT_MAX_PNG_BYTES: usize = 32 * 1024;
 pub const REMOTE_APP_MAX_ID_BYTES: usize = 128;
 pub const REMOTE_APP_MAX_TEXT_BYTES: usize = 512;
 pub const REMOTE_APP_MIN_WIDTH: u32 = 160;
@@ -232,6 +236,23 @@ pub struct RemoteAppsList {
     pub apps: Vec<RemoteAppEntry>,
     #[serde(default)]
     pub windows: Vec<RemoteWindowInfo>,
+}
+
+/// Request static lightly-frosted snapshots for a bounded set of running remote
+/// application windows over an authenticated `AppCatalog` session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAppSnapshotRequest {
+    #[serde(default)]
+    pub window_ids: Vec<String>,
+}
+
+/// One static lightly-frosted window snapshot (or `None` when the window is
+/// minimized, protected, elevated, or otherwise not capturable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAppSnapshot {
+    pub window_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::PreviewImage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

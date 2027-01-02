@@ -224,6 +224,7 @@ impl Language {
             "deskpane:app_capture_failed" => self.app_capture_failed(),
             "deskpane:app_launch_failed" => self.app_launch_failed(),
             "deskpane:app_launch_timeout" => self.app_launch_timeout(),
+            "deskpane:app_snapshot_busy" => self.app_snapshot_busy(),
             "deskpane:app_not_found" => self.app_not_found(),
             "deskpane:app_quit_unconfirmed" => self.app_quit_unconfirmed(),
             "deskpane:app_service_user_required" => self.app_service_user_required(),

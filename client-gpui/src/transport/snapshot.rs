@@ -3,8 +3,8 @@
 use std::{sync::Arc, time::Duration};
 
 use deskpane_protocol::{
-    Capabilities, ErrorCode, ErrorMessage, FrostedPreview, Hello, MessageBody, SessionRequest,
-    WireMessage, read_message, write_message,
+    Capabilities, DesktopSnapshot, ErrorCode, ErrorMessage, FrostedPreview, Hello, MessageBody,
+    SessionRequest, WireMessage, read_message, write_message,
 };
 
 use super::{HostTransport, TransportTarget};
@@ -46,6 +46,7 @@ pub async fn fetch(
 ) -> Result<FrostedPreview, SnapshotError> {
     request(transport, record, client_id, client_name, false)
         .await?
+        .map(|snap| snap.preview)
         .ok_or(SnapshotError::Unsupported)
 }
 
@@ -55,7 +56,7 @@ pub(crate) async fn request(
     client_id: String,
     client_name: String,
     check: bool,
-) -> Result<Option<FrostedPreview>, SnapshotError> {
+) -> Result<Option<DesktopSnapshot>, SnapshotError> {
     tokio::time::timeout(TIMEOUT, ask(&*transport, &record, client_id, client_name, check))
         .await
         .unwrap_or(Err(SnapshotError::NotNow))
@@ -67,7 +68,7 @@ async fn ask(
     client_id: String,
     client_name: String,
     check: bool,
-) -> Result<Option<FrostedPreview>, SnapshotError> {
+) -> Result<Option<DesktopSnapshot>, SnapshotError> {
     if record.cert_fingerprint.trim().is_empty() || crate::model::store::is_visit(&record.host_id) {
         return Err(SnapshotError::Unsupported);
     }
@@ -106,6 +107,7 @@ async fn ask(
             mouse_absolute: false,
             clipboard_text: false,
             diagnostic_ids: true,
+            desktop_preview_image: true,
             ..Default::default()
         },
         session: Some(if check { SessionRequest::CheckSnapshot } else { SessionRequest::Snapshot }),
@@ -124,9 +126,9 @@ async fn ask(
     }
 }
 
-fn preview(answer: MessageBody) -> Result<FrostedPreview, SnapshotError> {
+fn preview(answer: MessageBody) -> Result<DesktopSnapshot, SnapshotError> {
     match answer {
-        MessageBody::DesktopSnapshot(snapshot) => Ok(snapshot.preview),
+        MessageBody::DesktopSnapshot(snapshot) => Ok(snapshot),
         MessageBody::Error(error) if unpaired(&error) => Err(SnapshotError::Revoked),
         MessageBody::Error(error) => Err(match error.code {
             ErrorCode::SnapshotUnavailable | ErrorCode::SessionBusy => SnapshotError::NotNow,

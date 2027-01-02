@@ -25,14 +25,8 @@ pub(crate) mod macos;
 pub mod local;
 mod logging;
 pub mod pairing;
+pub mod preview;
 pub mod remote_app;
-pub mod preview {
-    use deskpane_protocol::FrostedPreview;
-
-    pub fn frost_bgra(width: u32, height: u32, stride: usize, pixels: &[u8]) -> Option<FrostedPreview> {
-        FrostedPreview::from_bgra(width, height, stride, pixels)
-    }
-}
 pub mod role;
 mod policy;
 #[cfg(test)]

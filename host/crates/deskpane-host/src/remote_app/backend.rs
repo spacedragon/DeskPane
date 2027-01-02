@@ -124,6 +124,12 @@ pub trait RemoteAppBackend: Send + Sync {
     fn move_window(&self, window_id: &str, x: i32, y: i32) -> Result<RemoteWindowInfo, String>;
     /// Requests graceful close (`WM_CLOSE` on Windows) so unsaved-work prompts remain intact.
     fn request_quit_window(&self, window_id: &str) -> Result<bool, String>;
+    /// Captures one static lightly-frosted preview image of a running window.
+    /// Returns `None` when the window is minimized, protected, elevated,
+    /// unattachable, or capture is unavailable. Never bypasses OS protection.
+    fn capture_window_snapshot(&self, _window_id: &str) -> Option<deskpane_protocol::PreviewImage> {
+        None
+    }
 }
 
 /// Default backend for unsupported / headless hosts (e.g. macOS/Linux Host for now).
@@ -285,6 +291,13 @@ pub struct MockRemoteAppState {
     pub next_focus_rect: Option<RemoteWindowRect>,
     pub resize_requests: Vec<(String, u32, u32)>,
     pub move_requests: Vec<(String, i32, i32)>,
+    /// Optional explicit snapshots returned by `capture_window_snapshot` (keyed by window_id).
+    pub window_snapshots: HashMap<String, deskpane_protocol::PreviewImage>,
+    /// When true (default in `with_sample_apps`), synthesizes a lightly-frosted
+    /// preview for eligible windows that have no explicit override.
+    pub synthesize_snapshots: bool,
+    /// Optional delay inside `capture_window_snapshot` for concurrency/timeout tests.
+    pub snapshot_delay: Option<Duration>,
 }
 
 pub struct MockRemoteAppBackend {
@@ -362,6 +375,9 @@ impl MockRemoteAppBackend {
             next_focus_rect: None,
             resize_requests: Vec::new(),
             move_requests: Vec::new(),
+            window_snapshots: HashMap::new(),
+            synthesize_snapshots: true,
+            snapshot_delay: None,
         };
         st.window_ids
             .insert(0x1000, "win:00001000:4100:1".into());
@@ -627,6 +643,85 @@ impl RemoteAppBackend for MockRemoteAppBackend {
         st.window_app_ids.remove(&hwnd);
         Ok(true)
     }
+
+    fn capture_window_snapshot(&self, window_id: &str) -> Option<deskpane_protocol::PreviewImage> {
+        let (delay, explicit, synthetic) = {
+            let st = self.state.lock().unwrap();
+            let node = Self::find_by_window_id(&st, window_id)?;
+            if !node.is_visible
+                || node.is_minimized
+                || node.is_cloaked
+                || node.is_protected
+                || node.is_elevated
+                || node.rect.width < 32
+                || node.rect.height < 32
+            {
+                return None;
+            }
+            let explicit = st.window_snapshots.get(window_id).cloned();
+            let synthetic = if explicit.is_none() && st.synthesize_snapshots {
+                Some((node.app_name.clone(), node.rect.width, node.rect.height))
+            } else {
+                None
+            };
+            (st.snapshot_delay, explicit, synthetic)
+        };
+        if let Some(d) = delay {
+            std::thread::sleep(d);
+        }
+        if explicit.is_some() {
+            return explicit;
+        }
+        let (app_name, w, h) = synthetic?;
+        let (sw, sh) = crate::preview::fit_dimensions(w, h, 320, 200);
+        let bgra = synthesize_mock_window_bgra(&app_name, sw, sh);
+        crate::preview::remote_app_snapshot_from_bgra(sw, sh, sw as usize * 4, &bgra)
+    }
+}
+
+fn synthesize_mock_window_bgra(app_name: &str, w: u32, h: u32) -> Vec<u8> {
+    // Deterministic tasteful palette per application name so tests and mock
+    // previews show distinct, recognizable window layouts.
+    let hash = app_name.bytes().fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let accent = match hash % 5 {
+        0 => [37u8, 99, 235],
+        1 => [16, 185, 129],
+        2 => [245, 158, 11],
+        3 => [139, 92, 246],
+        _ => [236, 72, 153],
+    };
+    let dark_theme = hash % 2 == 0;
+    let (bg, bar, side, card) = if dark_theme {
+        ([26u8, 31, 44], [19, 23, 34], [22, 27, 39], [40, 48, 66])
+    } else {
+        ([244u8, 246, 250], [226, 232, 240], [235, 240, 247], [255, 255, 255])
+    };
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let bar_h = (h / 8).max(10);
+    let side_w = w / 4;
+    for y in 0..h {
+        for x in 0..w {
+            let rgb = if y < bar_h {
+                if x < w / 6 { accent } else { bar }
+            } else if x < side_w {
+                side
+            } else if y > bar_h + h / 10
+                && y < (h * 4) / 5
+                && x > side_w + w / 16
+                && x < (w * 15) / 16
+            {
+                if y < bar_h + h / 4 { accent } else { card }
+            } else {
+                bg
+            };
+            let i = ((y * w + x) * 4) as usize;
+            buf[i] = rgb[2];
+            buf[i + 1] = rgb[1];
+            buf[i + 2] = rgb[0];
+            buf[i + 3] = 255;
+        }
+    }
+    buf
 }
 
 #[cfg(test)]

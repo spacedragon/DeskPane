@@ -71,6 +71,12 @@ pub struct MainWindowView {
     // Unpair confirmation modal (spec §13 secondary confirmation)
     unpair: Option<UnpairDialog>,
 
+    // Remote app launcher modal (`+` tile) and right-click context menu
+    app_launcher_open: bool,
+    app_launcher_search: Entity<InputState>,
+    app_launcher_query: String,
+    tile_context_menu: Option<super::remote_apps_panel::AppTileContextMenu>,
+
     // Audio volume slider in Capture Card / Settings view
     audio_volume_slider: Entity<SliderState>,
 
@@ -268,7 +274,7 @@ fn frosted_preview_image_bounds(
 /// card bounds first and the cover bounds second, so it paints only the
 /// central sub-tile that fits; the card's `overflow_hidden` keeps the
 /// rounded top corners. `img` would grow past the card instead.
-fn still_picture(image: std::sync::Arc<RenderImage>) -> Canvas<()> {
+pub(super) fn still_picture(image: std::sync::Arc<RenderImage>) -> Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -356,6 +362,8 @@ impl MainWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::search_devices()));
+        let app_launcher_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr::remote_apps_launcher_search_placeholder()));
         let mcp_agent_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::mcp_agent_placeholder()));
         let pairing = pairing::Pairing::new(&controller, window, cx);
 
@@ -368,6 +376,16 @@ impl MainWindowView {
             |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.search_query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+        let launcher_search_sub = cx.subscribe_in(
+            &app_launcher_search,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.app_launcher_query = state.read(cx).value().to_string();
                     cx.notify();
                 }
             },
@@ -445,10 +463,61 @@ impl MainWindowView {
             lan_error: None,
             presence: presence::Presence::start(window, cx),
             unpair: None,
+            app_launcher_open: false,
+            app_launcher_search,
+            app_launcher_query: String::new(),
+            tile_context_menu: None,
             audio_volume_slider,
             _subscriptions: vec![
-                ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub, updates_obs,
+                ctrl_obs,
+                search_sub,
+                launcher_search_sub,
+                vol_sub,
+                focus_sub,
+                visibility_sub,
+                release_sub,
+                host_obs,
+                host_sub,
+                updates_obs,
             ],
+        }
+    }
+
+    fn open_app_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pairing.open || self.unpair.is_some() {
+            return;
+        }
+        self.popover = OpenPopover::None;
+        self.tile_context_menu = None;
+        self.app_launcher_open = true;
+        self.app_launcher_query.clear();
+        self.app_launcher_search.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_app_launcher(&mut self, cx: &mut Context<Self>) {
+        if self.app_launcher_open {
+            self.app_launcher_open = false;
+            cx.notify();
+        }
+    }
+
+    fn open_tile_context_menu(
+        &mut self,
+        menu: super::remote_apps_panel::AppTileContextMenu,
+        cx: &mut Context<Self>,
+    ) {
+        self.popover = OpenPopover::None;
+        self.tile_context_menu = Some(menu);
+        cx.notify();
+    }
+
+    fn close_tile_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.tile_context_menu.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -456,6 +525,8 @@ impl MainWindowView {
         if self.nav == SidebarNav::LocalHost && next != SidebarNav::LocalHost {
             self.local_host.update(cx, |panel, _| panel.leave_access());
         }
+        self.app_launcher_open = false;
+        self.tile_context_menu = None;
         self.nav = next;
     }
 
@@ -823,10 +894,17 @@ impl MainWindowView {
         } else {
             None
         };
-        let preview_tag = preview.as_ref().and_then(|(_, at)| *at)
-            .map(|at| tr::preview_at(format_relative_time(at)));
         let empty_hint = (network_selected && selected_host.is_some() && preview.is_none())
             .then(|| if ctrl.keeps_last_picture() { tr::no_preview_hint() } else { tr::standby_video_hint() });
+        let paired_remote_app_host = selected_host.clone().filter(|host| {
+            cfg!(target_os = "macos")
+                && !no_picture
+                && ctrl
+                    .store_data
+                    .hosts
+                    .iter()
+                    .any(|paired| paired.host_id == host.host_id)
+        });
         let recent_sessions: Vec<_> = ctrl
             .session_history
             .iter()
@@ -839,6 +917,21 @@ impl MainWindowView {
             .take(4)
             .cloned()
             .collect();
+        let awaiting_desktop = ctrl.awaiting_desktop;
+        let hero_app_strip = paired_remote_app_host.as_ref().and_then(|host| {
+            super::remote_apps_panel::render_hero_app_strip(
+                host,
+                &self.controller,
+                cx,
+                Self::open_app_launcher,
+                Self::open_tile_context_menu,
+            )
+        });
+        let hero_height = if hero_app_strip.is_some() {
+            (height - px(370.)).clamp(px(264.), px(352.))
+        } else {
+            (height - px(398.)).clamp(px(220.), px(336.))
+        };
 
         div()
             .flex_1()
@@ -889,7 +982,7 @@ impl MainWindowView {
                     .when(session_open, |row| row.child(
                         Button::new("btn-open-session-window")
                             .icon(Icon::new(LucideIcon::AppWindow).size(px(16.0)))
-                            .label(if ctrl.awaiting_desktop { tr::cancel_connection() } else { tr::return_session() })
+                            .label(if awaiting_desktop { tr::cancel_connection() } else { tr::return_session() })
                             .ghost()
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -938,7 +1031,7 @@ impl MainWindowView {
                             .child(
                                 div()
                                     .relative()
-                                    .h((height - px(398.)).clamp(px(220.), px(336.)))
+                                    .h(hero_height)
                                     .rounded_t(px(11.))
                                     .w_full()
                                     .bg(rgb(tokens::VIDEO_SURFACE))
@@ -951,7 +1044,7 @@ impl MainWindowView {
                                         )
                                     })
                                     .when_some(preview, |el, (image, _)| el.child(still_picture(image).size_full()))
-                                    // Scrim overlay rgba(9,11,16,0.55)
+                                    // Scrim overlay for CTA and caption contrast
                                     .child(
                                         div()
                                             .absolute()
@@ -959,13 +1052,7 @@ impl MainWindowView {
                                             .rounded_t(px(11.)).bg(tokens::hero_scrim())
                                             .when(empty_hint.is_some(), |el| el.bg(rgb(0x203453))),
                                     )
-                                    .when_some(preview_tag, |el, tag| el.child(
-                                        div().absolute().top(px(14.)).left(px(14.))
-                                            .rounded(px(6.)).px(px(10.)).py(px(5.))
-                                            .bg(tokens::hud_bg()).text_color(rgb(tokens::BG))
-                                            .text_size(px(13.)).child(tag),
-                                    ))
-                                    // Center CTA: enter the desktop + display/capture subtitle
+                                    // Center CTA (shifted upward when app tiles occupy the bottom) + bottom app tiles
                                     .child(if let Some(entries) = tcp_entries {
                                         div().absolute().inset_0().child(entries)
                                     } else {
@@ -974,74 +1061,82 @@ impl MainWindowView {
                                             .inset_0()
                                             .flex()
                                             .flex_col()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(12.0))
-                                            .when_some(empty_hint, |el, hint| el.child(
-                                                div().flex().items_center().gap(px(8.))
-                                                    .text_color(rgb(tokens::CONTROL_TAG_BG))
-                                                    .text_size(px(14.))
-                                                    .child(Icon::new(LucideIcon::Monitor).size(px(20.)))
-                                                    .child(div().min_w_0().child(hint)),
-                                            ))
                                             .child(
                                                 div()
-                                                    .id("btn-enter-desktop")
-                                                    .role(Role::Button)
-                                                    .aria_label(tr::open_desktop())
-                                                    .tab_index(0)
-                                                    .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
-                                                    .h(px(48.0))
-                                                    .px(px(24.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(rgb(0xFFFFFF))
-                                                    .text_color(rgb(tokens::FG))
-                                                    .text_size(px(16.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .flex_1()
+                                                    .min_h_0()
                                                     .flex()
+                                                    .flex_col()
                                                     .items_center()
+                                                    .justify_center()
                                                     .gap(px(10.0))
-                                                    .cursor_pointer()
-                                                    .shadow_md()
-                                                    .hover(|h| h.bg(rgb(0xF4F4F5)))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        let has_host = this
-                                                            .controller
-                                                            .read(cx)
-                                                            .selected_host()
-                                                            .is_some();
-                                                        if !has_host {
-                                                            this.controller.update(cx, |ctrl, cx| {
-                                                                ctrl.push_notice(
-                                                                    NoticeLevel::Info,
-                                                                    tr::preview_card()
-                                                                        .to_string(),
-                                                                );
-                                                                cx.notify();
-                                                            });
-                                                            this.open_pair_modal(window, cx);
-                                                            return;
-                                                        }
-                                                        this.controller.update(cx, |ctrl, cx| {
-                                                            ctrl.open_or_focus_session_window(
-                                                                ControlState::Controlling,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }))
-                                                    .child(tr::open_desktop())
+                                                    .when_some(empty_hint, |el, hint| el.child(
+                                                        div().flex().items_center().gap(px(8.))
+                                                            .text_color(rgb(tokens::CONTROL_TAG_BG))
+                                                            .text_size(px(14.))
+                                                            .child(Icon::new(LucideIcon::Monitor).size(px(20.)))
+                                                            .child(div().min_w_0().child(hint)),
+                                                    ))
                                                     .child(
-                                                        Icon::new(LucideIcon::ArrowRight)
-                                                            .size(px(18.0))
-                                                            .text_color(rgb(tokens::FG)),
+                                                        div()
+                                                            .id("btn-enter-desktop")
+                                                            .role(Role::Button)
+                                                            .aria_label(tr::open_desktop())
+                                                            .tab_index(0)
+                                                            .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+                                                            .h(px(48.0))
+                                                            .px(px(24.0))
+                                                            .rounded(px(8.0))
+                                                            .bg(rgb(0xFFFFFF))
+                                                            .text_color(rgb(tokens::FG))
+                                                            .text_size(px(16.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(10.0))
+                                                            .cursor_pointer()
+                                                            .shadow_md()
+                                                            .hover(|h| h.bg(rgb(0xF4F4F5)))
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                let has_host = this
+                                                                    .controller
+                                                                    .read(cx)
+                                                                    .selected_host()
+                                                                    .is_some();
+                                                                if !has_host {
+                                                                    this.controller.update(cx, |ctrl, cx| {
+                                                                        ctrl.push_notice(
+                                                                            NoticeLevel::Info,
+                                                                            tr::preview_card()
+                                                                                .to_string(),
+                                                                        );
+                                                                        cx.notify();
+                                                                    });
+                                                                    this.open_pair_modal(window, cx);
+                                                                    return;
+                                                                }
+                                                                this.controller.update(cx, |ctrl, cx| {
+                                                                    ctrl.open_or_focus_session_window(
+                                                                        ControlState::Controlling,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }))
+                                                            .child(tr::open_desktop())
+                                                            .child(
+                                                                Icon::new(LucideIcon::ArrowRight)
+                                                                    .size(px(18.0))
+                                                                    .text_color(rgb(tokens::FG)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .text_color(rgb(0xE4E4E7))
+                                                            .px(px(18.)).max_w_full().child(video_spec_line),
                                                     ),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .text_color(rgb(0xD4D4D8))
-                                                    .px(px(18.)).max_w_full().child(video_spec_line),
-                                            )
+                                            .children(hero_app_strip)
                                     }),
                             )
                             // Whole segments are clickable, including the padding.
@@ -1072,17 +1167,7 @@ impl MainWindowView {
                             ))
                             // Right Card: recent sessions
                             .child(self.render_recent_sessions_card(&recent_sessions)),
-                    )
-                    .when_some(selected_host.as_ref().filter(|host| {
-                        cfg!(target_os = "macos") && self.controller.read(cx)
-                            .store_data.hosts.iter().any(|paired| paired.host_id == host.host_id)
-                    }), |col, host| {
-                        col.child(super::remote_apps_panel::render_remote_apps_card(
-                            host,
-                            &self.controller,
-                            cx,
-                        ))
-                    }),
+                    ),
             )
     }
 
@@ -2302,6 +2387,8 @@ impl MainWindowView {
     fn select_device(&mut self, host_id: String, cx: &mut Context<Self>) {
         self.navigate(SidebarNav::DeviceDetail, cx);
         self.popover = OpenPopover::None;
+        self.app_launcher_open = false;
+        self.tile_context_menu = None;
         self.controller.update(cx, |ctrl, cx| {
             ctrl.select_host(host_id);
             cx.notify();
@@ -2314,8 +2401,36 @@ impl MainWindowView {
             return;
         }
         self.popover = OpenPopover::None;
+        self.app_launcher_open = false;
+        self.tile_context_menu = None;
         self.unpair = UnpairDialog::new(host_id, &self.controller.read(cx).store_data.hosts);
         cx.notify();
+    }
+
+    fn render_tile_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.tile_context_menu.as_ref()?;
+        Some(super::remote_apps_panel::render_tile_context_menu(
+            menu,
+            window,
+            &self.controller,
+            cx,
+            Self::close_tile_context_menu,
+        ))
+    }
+
+    fn render_app_launcher_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.app_launcher_open {
+            return None;
+        }
+        let host = self.controller.read(cx).selected_host().cloned()?;
+        Some(super::remote_apps_panel::render_app_launcher_modal(
+            &host,
+            &self.controller,
+            &self.app_launcher_search,
+            &self.app_launcher_query,
+            cx,
+            Self::close_app_launcher,
+        ))
     }
 
     fn render_unpair_confirm_modal(&self, cx: &Context<Self>) -> Option<Div> {
@@ -2414,6 +2529,8 @@ impl Render for MainWindowView {
             .child(self.render_sidebar(cx))
             .child(content)
             .children(self.render_popovers(cx))
+            .children(self.render_tile_context_menu(window, cx))
+            .children(self.render_app_launcher_modal(cx))
             .children(self.render_pair_modal(cx))
             .children(self.render_guest_question(cx))
             .children(self.render_unpair_confirm_modal(cx))

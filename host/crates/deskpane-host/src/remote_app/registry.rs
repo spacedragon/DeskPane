@@ -159,12 +159,24 @@ impl Default for Inner {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RemoteAppRegistry {
     // An OS pointer callback can synchronously initiate a takeover. Never
     // hold inner or the input tracker while repositioning the pointer.
     handoff_mu: Arc<parking_lot::ReentrantMutex<()>>,
     inner: Arc<Mutex<Inner>>,
+    /// Bounds concurrent remote-app static window snapshot batches to 1 at a time.
+    snapshot_slot: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for RemoteAppRegistry {
+    fn default() -> Self {
+        Self {
+            handoff_mu: Arc::new(parking_lot::ReentrantMutex::new(())),
+            inner: Arc::new(Mutex::new(Inner::default())),
+            snapshot_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
 }
 
 pub struct AppCatalogGuard {
@@ -202,6 +214,10 @@ impl RemoteAppRegistry {
 
     pub fn active_app_count(&self) -> usize {
         self.inner.lock().unwrap().apps.len()
+    }
+
+    pub fn snapshot_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        self.snapshot_slot.clone()
     }
 
     fn publish_grants(inner: &mut Inner) {

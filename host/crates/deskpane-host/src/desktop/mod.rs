@@ -7,7 +7,9 @@ pub mod windows;
 
 use std::path::PathBuf;
 
-use deskpane_protocol::{DisplayInfo, FrostedPreview, KeyCode, MouseButton, VirtualPoint};
+use deskpane_protocol::{
+    DesktopSnapshot, DisplayInfo, FrostedPreview, KeyCode, MouseButton, VirtualPoint,
+};
 use tokio::sync::broadcast;
 
 use crate::clipboard_image::{ClipboardImage, EncodedImage};
@@ -59,6 +61,11 @@ pub trait DesktopBackend: Send + Sync {
     /// binds its thread to the input desktop meanwhile.
     fn preview(&self, _display_id: &str) -> Result<FrostedPreview, String> {
         Err("no previews on this platform".into())
+    }
+    /// One lightly-frosted preview of a display, including both the legacy
+    /// color field and (when supported) a lightly-frosted static PNG image.
+    fn preview_snapshot(&self, display_id: &str) -> Result<DesktopSnapshot, String> {
+        self.preview(display_id).map(|preview| DesktopSnapshot { preview, image: None })
     }
     /// Turns on displays that only sleep, as any input of the visitor would.
     fn wake_displays(&self) {}

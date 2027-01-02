@@ -59,7 +59,7 @@ pub mod tokens {
     }
 
     pub fn hero_scrim() -> Rgba {
-        rgba(0x090B108C) // rgba(9, 11, 16, 0.55)
+        rgba(0x090B106B) // rgba(9, 11, 16, 0.42) — lets lightly-frosted preview read clearly
     }
 
     pub fn primary_hsla() -> Hsla {

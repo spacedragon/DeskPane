@@ -3813,6 +3813,19 @@ impl AppController {
     }
 
     pub fn refresh_remote_apps(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
+        self.refresh_remote_apps_with_options(host_id, false, cx);
+    }
+
+    pub fn refresh_remote_apps_force(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
+        self.refresh_remote_apps_with_options(host_id, true, cx);
+    }
+
+    fn refresh_remote_apps_with_options(
+        &mut self,
+        host_id: Option<String>,
+        clear_snapshots: bool,
+        cx: &mut Context<Self>,
+    ) {
         let host_id = host_id.or_else(|| self.selected_host_id.clone());
         let Some(host) = host_id
             .as_deref()
@@ -3821,6 +3834,9 @@ impl AppController {
         else {
             return;
         };
+        if clear_snapshots {
+            self.remote_app_manager.clear_host_snapshots(&host.host_id);
+        }
         let client_id = self.store_data.client_id.clone();
         // Reserve before spawning. A later pairing can replace this request
         // even if its network task starts first.
@@ -3836,11 +3852,23 @@ impl AppController {
         let transport = self.host_client.transport();
         cx.spawn(async move |weak, cx| {
             let result = crate::transport::client::shared_runtime()
-                .spawn(crate::remote_app::fetch_remote_app_inventory(host, client_id, client_name, transport))
+                .spawn(crate::remote_app::fetch_remote_app_inventory(host.clone(), client_id, client_name, transport))
                 .await
                 .unwrap_or_else(|e| Err(crate::remote_app::RemoteAppError::Transport(e.to_string())));
             let _ = weak.update(cx, |ctrl, cx| {
                 if ctrl.remote_app_manager.finish_catalog(&request, &result) {
+                    if let Ok(inv) = &result {
+                        ctrl.remote_app_manager
+                            .favorites()
+                            .sync_catalog_names(&inv.host_id, &inv.apps);
+                        ctrl.remote_app_manager
+                            .prune_closed_window_snapshots(&inv.host_id, &inv.windows);
+                        ctrl.remote_app_manager
+                            .clear_favorite_launches_for_running(&inv.host_id, &inv.windows);
+                        if inv.supports_app_snapshots && ctrl.keeps_last_picture() {
+                            ctrl.fetch_remote_app_snapshots_for(&host, &inv.windows, cx);
+                        }
+                    }
                     cx.notify();
                 }
             });
@@ -3849,16 +3877,179 @@ impl AppController {
         cx.notify();
     }
 
+    fn fetch_remote_app_snapshots_for(
+        &mut self,
+        host: &PairedHostRecord,
+        windows: &[deskpane_protocol::RemoteWindowInfo],
+        cx: &mut Context<Self>,
+    ) {
+        let Some((generation, window_ids)) = self
+            .remote_app_manager
+            .begin_snapshot_fetch(&host.host_id, windows)
+        else {
+            return;
+        };
+        let record = host.clone();
+        let host_id = host.host_id.clone();
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        cx.spawn(async move |weak, cx| {
+            let fetched = crate::transport::client::shared_runtime()
+                .spawn(crate::remote_app::fetch_remote_app_snapshots(
+                    record,
+                    client_id,
+                    client_name,
+                    window_ids,
+                    transport,
+                ))
+                .await
+                .unwrap_or_else(|e| Err(crate::remote_app::RemoteAppError::Transport(e.to_string())));
+            let rendered: std::collections::HashMap<String, Option<Arc<gpui_kit::RenderImage>>> =
+                match fetched {
+                    Ok(map) => map
+                        .into_iter()
+                        .map(|(wid, img)| {
+                            let decoded = img.as_ref().and_then(crate::model::last_picture::render_image);
+                            (wid, decoded)
+                        })
+                        .collect(),
+                    Err(_) => std::collections::HashMap::new(),
+                };
+            let _ = weak.update(cx, |ctrl, cx| {
+                if ctrl
+                    .remote_app_manager
+                    .finish_snapshot_fetch(&host_id, generation, rendered)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn toggle_remote_app_favorite(
         &mut self,
         host_id: String,
         app_id: String,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_remote_app_favorite_named(host_id, app_id, String::new(), cx);
+    }
+
+    pub fn toggle_remote_app_favorite_named(
+        &mut self,
+        host_id: String,
+        app_id: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
         self.remote_app_manager
             .favorites()
-            .toggle_favorite(&host_id, &app_id);
+            .toggle_favorite_named(&host_id, &app_id, &name);
         cx.notify();
+    }
+
+    /// Launches a stopped favorite app directly from its preview tile:
+    /// shows in-tile launching state, opens the remote window only once `Ready`,
+    /// or surfaces a retryable in-tile error without popping up an empty window.
+    pub fn launch_favorite_remote_app(
+        &mut self,
+        host_id: String,
+        app_id: String,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self
+            .store_data
+            .hosts
+            .iter()
+            .find(|h| h.host_id == host_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !self
+            .remote_app_manager
+            .begin_favorite_launch(&host.host_id, &app_id, click_count)
+        {
+            return;
+        }
+        cx.notify();
+
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        match self.remote_app_manager.launch_remote_app(
+            host.clone(),
+            client_id,
+            client_name,
+            app_id.clone(),
+            transport,
+        ) {
+            Ok((session, events)) => {
+                let host_id_done = host.host_id.clone();
+                let host_name = host.host_name.clone();
+                let app_id_done = app_id.clone();
+                cx.spawn(async move |weak, cx| {
+                    let mut ready_summary = None;
+                    let mut failure_reason = None;
+                    while let Ok(ev) = events.recv().await {
+                        match ev {
+                            crate::remote_app::RemoteAppSessionEvent::Connecting => {}
+                            crate::remote_app::RemoteAppSessionEvent::Ready(summary) => {
+                                ready_summary = Some(summary);
+                                break;
+                            }
+                            crate::remote_app::RemoteAppSessionEvent::Disconnected {
+                                reason,
+                                ..
+                            } => {
+                                failure_reason = Some(reason);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = weak.update(cx, |ctrl, cx| {
+                        if let Some(summary) = ready_summary {
+                            ctrl.remote_app_manager.finish_favorite_launch(
+                                &host_id_done,
+                                &app_id_done,
+                                None,
+                            );
+                            events.push_front(crate::remote_app::RemoteAppSessionEvent::Ready(
+                                summary,
+                            ));
+                            ctrl.open_remote_app_window(session, events, &host_name, cx);
+                            ctrl.refresh_remote_apps(Some(host_id_done), cx);
+                        } else {
+                            session.disconnect();
+                            let reason = failure_reason
+                                .unwrap_or_else(|| tr::app_launch_timeout().into());
+                            ctrl.remote_app_manager.finish_favorite_launch(
+                                &host_id_done,
+                                &app_id_done,
+                                Some(reason.clone()),
+                            );
+                            ctrl.push_notice(NoticeLevel::Warning, reason);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                self.remote_app_manager.finish_favorite_launch(
+                    &host.host_id,
+                    &app_id,
+                    Some(reason.clone()),
+                );
+                self.push_notice(NoticeLevel::Warning, reason);
+                cx.notify();
+            }
+        }
     }
 
     pub fn focus_remote_app_window(&mut self, session_id: &str, cx: &mut Context<Self>) -> bool {

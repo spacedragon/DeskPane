@@ -400,7 +400,13 @@ fn replacing_a_pairing_automatically_refreshes_the_visible_card() {
     impl Render for Card {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let host = self.0.read(cx).store_data.hosts[0].clone();
-            div().child(render_remote_apps_card(&host, &self.0, cx))
+            div().children(render_hero_app_strip(
+                &host,
+                &self.0,
+                cx,
+                |_, _, _| {},
+                |_, _, _| {},
+            ))
         }
     }
 
@@ -960,4 +966,375 @@ fn frame_polling_survives_delayed_welcome_and_stops_on_disconnect() {
         !view.update(cx, |v, _| v.frame_polling_alive()),
         "frame polling must stop on terminal disconnect"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn hero_strip_hides_on_unsupported_host_and_enforces_star_a11y_and_launcher_interaction() {
+    use deskpane_protocol::{RemoteAppEntry, RemoteWindowInfo};
+    use gpui_kit::AppContext as _;
+
+    if !isolated_child(
+        "hero_strip_hides_on_unsupported_host_and_enforces_star_a11y_and_launcher_interaction",
+    ) {
+        return;
+    }
+
+    struct StripHarness {
+        ctrl: Entity<AppController>,
+        host: PairedHostRecord,
+        launcher_open: bool,
+        search_input: Entity<InputState>,
+        search_query: String,
+        opened_menus: usize,
+    }
+
+    impl Render for StripHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let strip = render_hero_app_strip(
+                &self.host,
+                &self.ctrl,
+                cx,
+                |this, _, cx| {
+                    this.launcher_open = true;
+                    cx.notify();
+                },
+                |this, _, cx| {
+                    this.opened_menus += 1;
+                    cx.notify();
+                },
+            );
+            let modal = self.launcher_open.then(|| {
+                render_app_launcher_modal(
+                    &self.host,
+                    &self.ctrl,
+                    &self.search_input,
+                    &self.search_query,
+                    cx,
+                    |this, cx| {
+                        this.launcher_open = false;
+                        cx.notify();
+                    },
+                )
+            });
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .children(strip)
+                .children(modal)
+        }
+    }
+
+    let mut app = TestAppContext::single();
+    app.executor().allow_parking();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let pin = deskpane_iroh::SecretKey::generate().public().to_string();
+    let host = PairedHostRecord {
+        host_id: format!("iroh:{pin}"),
+        host_name: "WinHost".into(),
+        address: "127.0.0.1".into(),
+        port: 1,
+        cert_fingerprint: pin,
+        auth_token: "tok".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+    let manager = ctrl.update(&mut app, |c, _| {
+        c.pair_now(host.clone());
+        c.remote_app_manager.clone()
+    });
+
+    // 1. Unsupported Host renders neither tiles nor `+`.
+    let req = manager.begin_catalog(&host, "");
+    manager.finish_catalog(
+        &req,
+        &Err(crate::remote_app::RemoteAppError::UnsupportedHost(
+            "unsupported".into(),
+        )),
+    );
+    let (view, cx) = app.add_window_view(|window, cx| {
+        let search_input = cx.new(|cx| InputState::new(window, cx));
+        StripHarness {
+            ctrl: ctrl.clone(),
+            host: host.clone(),
+            launcher_open: false,
+            search_input,
+            search_query: String::new(),
+            opened_menus: 0,
+        }
+    });
+    cx.simulate_resize(size(px(640.), px(420.)));
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    assert!(
+        !tree.contains(tr::remote_apps_launcher_title()),
+        "unsupported host must not render `+` tile: {tree}"
+    );
+
+    // 2. Ready catalog with matched + unmatched windows: matched window gets star
+    //    accessibility label, unmatched window has no star, and `+` stays visible even on narrow window.
+    let make_win = |wid: &str, app_id: Option<&str>, name: &str| RemoteWindowInfo {
+        window_id: wid.into(),
+        hwnd: 1,
+        pid: 100,
+        app_id: app_id.map(str::to_string),
+        app_name: name.into(),
+        title: name.into(),
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        dpi_scale: 1.0,
+        minimized: false,
+        elevated: false,
+        protected: false,
+        attachable: true,
+        unavailable_reason: None,
+        composite_rect: None,
+    };
+    let req = manager.begin_catalog(&host, "");
+    manager.finish_catalog(
+        &req,
+        &Ok(crate::remote_app::RemoteAppInventory {
+            host_id: host.host_id.clone(),
+            apps: vec![
+                RemoteAppEntry {
+                    app_id: "app:notepad".into(),
+                    name: "Notepad".into(),
+                    publisher: None,
+                    category: None,
+                    launchable: true,
+                },
+                RemoteAppEntry {
+                    app_id: "app:calc".into(),
+                    name: "Calculator".into(),
+                    publisher: None,
+                    category: None,
+                    launchable: true,
+                },
+            ],
+            windows: vec![
+                make_win("win:1", Some("app:notepad"), "Notepad"),
+                make_win("win:2", None, "UnmatchedTool"),
+            ],
+            supports_process_audio: true,
+            supports_app_snapshots: true,
+            refreshed_at: std::time::Instant::now(),
+        }),
+    );
+    view.update(cx, |_, cx| cx.notify());
+    cx.simulate_resize(size(px(360.), px(420.)));
+    cx.run_until_parked();
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    assert!(tree.contains(tr::remote_apps_launcher_title()));
+    assert!(tree.contains(&tr::remote_app_open_tile("Notepad")));
+    assert!(tree.contains(&tr::remote_app_favorite_add_for("Notepad")));
+    assert!(tree.contains(&tr::remote_app_open_tile("UnmatchedTool")));
+    assert!(
+        !tree.contains(&tr::remote_app_favorite_add_for("UnmatchedTool")),
+        "unmatched window must not expose a star button"
+    );
+
+    // 3. Opening launcher modal shows star toggles for catalog apps and search works.
+    view.update(cx, |v, cx| {
+        v.launcher_open = true;
+        v.search_query = "calc".into();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    assert!(tree.contains(&tr::remote_app_favorite_add_for("Calculator")));
+    assert!(
+        !tree.contains(&tr::remote_app_favorite_add_for("Notepad"))
+            || tree.contains("app-launcher-dialog"),
+        "launcher modal must render filtered app star toggle"
+    );
+}
+
+#[tokio::test]
+async fn legacy_host_without_app_snapshots_capability_returns_empty_without_error() {
+    use crate::remote_app::fetch_remote_app_snapshots;
+    use deskpane_protocol::{
+        AppCatalogWelcome, Capabilities, MessageBody, Welcome, WireMessage, read_message,
+        write_message,
+    };
+
+    let (tx, peers) = async_channel::unbounded();
+    let record = PairedHostRecord {
+        host_id: "host".into(),
+        host_name: "LegacyHost".into(),
+        address: "127.0.0.1".into(),
+        port: 1,
+        cert_fingerprint: "test".into(),
+        auth_token: "tok".into(),
+        clipboard_enabled: false,
+        selected_display_id: None,
+        client_id: None,
+    };
+
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        let MessageBody::Hello(hello) = read_message(&mut peer).await.unwrap().unwrap().body else {
+            panic!("expected Hello");
+        };
+        assert!(hello.capabilities.remote_app_snapshots);
+        let welcome = Welcome {
+            session_id: "legacy".into(),
+            host_id: "host".into(),
+            host_name: "LegacyHost".into(),
+            route_ticket: None,
+            selected_display: None,
+            displays: vec![],
+            clipboard_enabled: false,
+            control_enabled: true,
+            heartbeat_interval_ms: 1000,
+            heartbeat_timeout_ms: 5000,
+            terminal: None,
+            file_transfer: None,
+            remote_app: None,
+            app_catalog: Some(Box::new(AppCatalogWelcome {
+                session_id: "legacy".into(),
+                apps: vec![],
+                windows: vec![],
+            })),
+            capabilities: Capabilities {
+                remote_apps: true,
+                remote_app_audio: false,
+                remote_app_snapshots: false,
+                ..Default::default()
+            },
+        };
+        write_message(&mut peer, &WireMessage::v1(MessageBody::Welcome(welcome)))
+            .await
+            .unwrap();
+    });
+
+    let snapshots = fetch_remote_app_snapshots(
+        record,
+        "mac".into(),
+        "Mac".into(),
+        vec!["win:00001000:4100:1".into()],
+        Arc::new(Pipe(tx)),
+    )
+    .await
+    .expect("legacy host without app snapshots must not error");
+    assert!(snapshots.is_empty());
+    server.await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launcher_star_toggles_favorite_without_launching_and_favorite_tile_retries_after_failure() {
+    use deskpane_protocol::RemoteAppEntry;
+    use gpui_kit::AppContext as _;
+
+    if !isolated_child(
+        "launcher_star_toggles_favorite_without_launching_and_favorite_tile_retries_after_failure",
+    ) {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (record, host, _apps) = sample_host(dir.path());
+    let (tx, peers) = async_channel::unbounded();
+    let (client, _events) = crate::transport::HostSessionClient::new(Arc::new(Pipe(tx)));
+
+    let mut app = TestAppContext::single();
+    app.executor().allow_parking();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let manager = ctrl.update(&mut app, |c, _| {
+        c.host_client = Arc::new(client);
+        c.pair_now(record.clone());
+        c.store_data.client_id = "mac".into();
+        c.remote_app_manager.clone()
+    });
+    let req = manager.begin_catalog(&record, "");
+    manager.finish_catalog(
+        &req,
+        &Ok(crate::remote_app::RemoteAppInventory {
+            host_id: record.host_id.clone(),
+            apps: vec![RemoteAppEntry {
+                app_id: "app:calculator".into(),
+                name: "Calculator".into(),
+                publisher: Some("Microsoft".into()),
+                category: None,
+                launchable: true,
+            }],
+            windows: vec![],
+            supports_process_audio: true,
+            supports_app_snapshots: true,
+            refreshed_at: std::time::Instant::now(),
+        }),
+    );
+
+    // 1. Toggle favorite via named API (same path as launcher star button) does not spawn a launch.
+    ctrl.update(&mut app, |c, cx| {
+        c.toggle_remote_app_favorite_named(
+            record.host_id.clone(),
+            "app:calculator".into(),
+            "Calculator".into(),
+            cx,
+        );
+    });
+    assert!(manager.favorites().is_favorite(&record.host_id, "app:calculator"));
+    assert!(peers.is_empty(), "starring an app must never trigger launch");
+
+    // 2. Clicking stopped favorite tile transitions to Launching, fails cleanly when peer drops,
+    //    records retryable Failed state, and succeeds on retry without opening duplicate sessions.
+    ctrl.update(&mut app, |c, cx| {
+        c.launch_favorite_remote_app(record.host_id.clone(), "app:calculator".into(), 1, cx);
+        // Rapid second click while launching is ignored.
+        c.launch_favorite_remote_app(record.host_id.clone(), "app:calculator".into(), 1, cx);
+    });
+    let first_peer = shared_runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), peers.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert!(peers.is_empty(), "duplicate rapid click must not spawn a second launch");
+    assert_eq!(
+        manager.favorite_launch_states(&record.host_id).get("app:calculator"),
+        Some(&crate::remote_app::FavoriteLaunchState::Launching)
+    );
+    // Drop peer to simulate launch failure.
+    drop(first_peer);
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while !matches!(
+        manager.favorite_launch_states(&record.host_id).get("app:calculator"),
+        Some(crate::remote_app::FavoriteLaunchState::Failed(_))
+    ) {
+        app.executor().advance_clock(Duration::from_millis(20));
+        app.run_until_parked();
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for Failed state");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Retry succeeds against the mock Host and clears Failed state.
+    ctrl.update(&mut app, |c, cx| {
+        c.launch_favorite_remote_app(record.host_id.clone(), "app:calculator".into(), 1, cx);
+    });
+    let retry_peer = shared_runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), peers.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    shared_runtime().spawn(handle_connection(retry_peer, host));
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while manager.favorite_launch_states(&record.host_id).contains_key("app:calculator") {
+        app.executor().advance_clock(Duration::from_millis(20));
+        app.run_until_parked();
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for retry Ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(manager.list_remote_app_sessions().len(), 1);
+    manager.disconnect_host_sessions(&record.host_id);
 }

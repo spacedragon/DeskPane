@@ -335,6 +335,7 @@ pub async fn handle_app_catalog_session<S>(
                 diagnostic_ids,
                 remote_apps: true,
                 remote_app_audio: process_audio_supported,
+                remote_app_snapshots: true,
                 ..Default::default()
             },
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -448,6 +449,101 @@ pub async fn handle_app_catalog_session<S>(
                                         )
                                         .await;
                                     }
+                                }
+                            }
+                            MessageBody::CaptureRemoteAppSnapshots(req) => {
+                                if let Err((code, msg)) = runtime.authorize_remote_app(&hello).await {
+                                    write_error(&mut writer, code, msg).await;
+                                    break;
+                                }
+                                let permit = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    runtime.remote_apps.snapshot_semaphore().acquire_owned(),
+                                )
+                                .await;
+                                let Ok(Ok(_permit)) = permit else {
+                                    let _ = write_message(
+                                        &mut writer,
+                                        &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                                            code: ErrorCode::SnapshotUnavailable,
+                                            message: diag("deskpane:app_snapshot_busy"),
+                                            fatal: false,
+                                        })),
+                                    )
+                                    .await;
+                                    continue;
+                                };
+
+                                let mut unique_ids = Vec::new();
+                                for wid in req.window_ids {
+                                    if unique_ids.len() >= deskpane_protocol::REMOTE_APP_MAX_SNAPSHOT_WINDOWS {
+                                        break;
+                                    }
+                                    if !unique_ids.contains(&wid) {
+                                        unique_ids.push(wid);
+                                    }
+                                }
+
+                                let batch_deadline = Instant::now() + Duration::from_secs(6);
+                                let mut revoked = false;
+                                for wid in unique_ids {
+                                    if cancel_rx.try_recv().is_ok() {
+                                        revoked = true;
+                                        break;
+                                    }
+                                    if let Err((code, msg)) = runtime.authorize_remote_app(&hello).await {
+                                        write_error(&mut writer, code, msg).await;
+                                        revoked = true;
+                                        break;
+                                    }
+                                    let remaining = batch_deadline
+                                        .saturating_duration_since(Instant::now())
+                                        .min(Duration::from_millis(1500));
+                                    if remaining.is_zero() {
+                                        break;
+                                    }
+                                    let backend = runtime.remote_app_backend.clone();
+                                    let wid_capture = wid.clone();
+                                    let image = tokio::time::timeout(
+                                        remaining,
+                                        tokio::task::spawn_blocking(move || {
+                                            backend.capture_window_snapshot(&wid_capture)
+                                        }),
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|res| res.ok())
+                                    .flatten();
+
+                                    // Re-check authorization right after capture so a revocation
+                                    // during capture never leaks a snapshot.
+                                    if let Err((code, msg)) = runtime.authorize_remote_app(&hello).await {
+                                        write_error(&mut writer, code, msg).await;
+                                        revoked = true;
+                                        break;
+                                    }
+                                    let msg = WireMessage::v1(MessageBody::RemoteAppSnapshot(
+                                        deskpane_protocol::RemoteAppSnapshot {
+                                            window_id: wid,
+                                            image,
+                                        },
+                                    ));
+                                    if write_message(&mut writer, &msg).await.is_err() {
+                                        revoked = true;
+                                        break;
+                                    }
+                                }
+                                if revoked {
+                                    break;
+                                }
+                                if write_message(
+                                    &mut writer,
+                                    &WireMessage::v1(MessageBody::RemoteAppSnapshotsDone),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
                                 }
                             }
                             _ => {}

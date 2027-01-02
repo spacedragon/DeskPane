@@ -1992,6 +1992,7 @@ dependencies = [
  "objc2-core-video",
  "openh264",
  "parking_lot",
+ "png",
  "raw-window-handle",
  "rcgen 0.13.2",
  "reqwest 0.13.5",

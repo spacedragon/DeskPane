@@ -27,6 +27,7 @@ base64 = "0.22"
 zeroize = "1"
 async-channel = "2.5"
 flate2 = "1"
+png = "0.18"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }

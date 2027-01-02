@@ -13,8 +13,8 @@ use std::{
 
 use deskpane_i18n::session_diagnostic;
 use deskpane_protocol::{
-    DesktopSnapshot, ErrorCode, ErrorMessage, FrostedPreview, Hello, MessageBody, SessionRequest,
-    WireMessage, write_message,
+    DesktopSnapshot, ErrorCode, ErrorMessage, Hello, MessageBody, SessionRequest, WireMessage,
+    write_message,
 };
 use tokio::io::AsyncWrite;
 
@@ -61,9 +61,12 @@ pub(crate) async fn serve<S: AsyncWrite + Unpin>(
     let result = if hello.session == Some(SessionRequest::CheckSnapshot) {
         permit(runtime, hello).await.map(|_| MessageBody::SnapshotAllowed)
     } else {
-        take(runtime, hello)
-            .await
-            .map(|preview| MessageBody::DesktopSnapshot(DesktopSnapshot { preview }))
+        take(runtime, hello).await.map(|mut snapshot| {
+            if !hello.capabilities.desktop_preview_image {
+                snapshot.image = None;
+            }
+            MessageBody::DesktopSnapshot(snapshot)
+        })
     };
     let body = match result {
         Ok(body) => body,
@@ -93,7 +96,7 @@ fn capture_then_notify<T>(
     notify(result);
 }
 
-async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<FrostedPreview, Refusal> {
+async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<DesktopSnapshot, Refusal> {
     let preferred = permit(runtime, hello).await?;
     if !runtime.desktop.preview_supported() {
         return Err((ErrorCode::Unsupported, "desktop previews are not supported"));
@@ -111,7 +114,7 @@ async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<FrostedPreview, Re
                     desktop.list_displays().and_then(|displays| {
                         let id = resolve_selected_display_id(&displays, display.as_deref())
                             .ok_or("there is no display")?;
-                        desktop.preview(&id)
+                        desktop.preview_snapshot(&id)
                     })
                 },
                 |result| {
@@ -175,7 +178,7 @@ mod tests {
         desktop::mock::{MockDesktopBackend, PreviewSource},
         session::handle_connection,
     };
-    use deskpane_protocol::{Capabilities, SessionRequest, read_message};
+    use deskpane_protocol::{Capabilities, FrostedPreview, SessionRequest, read_message};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     struct Host {
@@ -408,5 +411,51 @@ mod tests {
         drop(hangs);
         assert!(snapshots.admit("b", now + PAUSE * 9).is_some());
         assert!(snapshots.admit("b", now + PAUSE * 9).is_none());
+    }
+
+    #[tokio::test]
+    async fn desktop_preview_image_is_sent_only_when_client_requests_it() {
+        let host = Host::new(None);
+        *host.desktop.preview_snapshot.lock().unwrap() = Some(Box::new(|| {
+            let bgra = vec![120u8; 256 * 160 * 4];
+            Ok(crate::preview::desktop_snapshot_from_bgra(256, 160, 256 * 4, &bgra).unwrap())
+        }));
+
+        // Legacy client (desktop_preview_image = false) receives only the 16x10 field.
+        let legacy_reply = host.request("visitor", "token", SessionRequest::Snapshot).await;
+        match legacy_reply {
+            MessageBody::DesktopSnapshot(snap) => {
+                assert!(snap.image.is_none());
+            }
+            other => panic!("expected DesktopSnapshot, got {other:?}"),
+        }
+
+        // Current client (desktop_preview_image = true) receives both field and PNG image.
+        host.retry_now();
+        let (mut stream, server) = tokio::io::duplex(128 * 1024);
+        let task = tokio::spawn(handle_connection(server, host.runtime.clone()));
+        let hello = Hello {
+            client_id: "visitor".into(),
+            client_name: "Visitor".into(),
+            auth_token: "token".into(),
+            capabilities: Capabilities {
+                diagnostic_ids: true,
+                desktop_preview_image: true,
+                ..Default::default()
+            },
+            session: Some(SessionRequest::Snapshot),
+        };
+        write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello)))
+            .await
+            .unwrap();
+        let answer = read_message(&mut stream).await.unwrap().unwrap().body;
+        task.await.unwrap();
+        match answer {
+            MessageBody::DesktopSnapshot(snap) => {
+                let img = snap.image.expect("expected lightly-frosted PNG preview");
+                assert_eq!((img.width, img.height), (256, 160));
+            }
+            other => panic!("expected DesktopSnapshot, got {other:?}"),
+        }
     }
 }
