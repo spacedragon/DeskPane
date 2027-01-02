@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Desktop } from '../../web/js/desktop.js';
 import { Input } from '../../web/js/input.js';
+import { Sound } from '../../web/js/audio.js';
 
 const display = (id, is_primary = false) => ({ id, name: id, x: 0, y: 0, width: 1920, height: 1080, dpi_scale: 1, is_primary });
 
@@ -614,4 +615,54 @@ test('a fast foreground return waits for health from the restarted stream', (t) 
   draw(3);
   s.say('video_health', health(3, 83));
   assert.equal(s.input.epoch, 83);
+});
+
+async function relaySound(t) {
+  const decoded = [];
+  const flushed = [];
+  const saved = { AudioContext: globalThis.AudioContext, AudioWorkletNode: globalThis.AudioWorkletNode, AudioDecoder: globalThis.AudioDecoder, EncodedAudioChunk: globalThis.EncodedAudioChunk };
+  globalThis.AudioContext = class { state = 'running'; destination = {}; async resume() {} audioWorklet = { addModule: async () => {} }; };
+  globalThis.AudioWorkletNode = class { port = { onmessage: null, postMessage: (data) => flushed.push(data) }; connect() {} disconnect() {} };
+  globalThis.AudioDecoder = class { state = 'configured'; configure() {} decode(chunk) { decoded.push(chunk.data); } close() { this.state = 'closed'; } };
+  globalThis.EncodedAudioChunk = class { constructor({ data }) { this.data = data; } };
+  t.after(() => Object.assign(globalThis, saved));
+  const sound = new Sound({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+  await sound.unlock();
+  return { sound, decoded, flushed };
+}
+
+test('a display switch resets relay audio so a new stream sequence 1 decodes after old 2000', async (t) => {
+  const { sound, decoded } = await relaySound(t);
+  const s = start(t, { sound });
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [['start_audio_stream', { stream_id: 65535 }]]);
+  s.audio(65535, 2000);
+  assert.equal(decoded.length, 1);
+  s.say('display_state', { displays: [display('a', true), display('b')] });
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [['start_audio_stream', { stream_id: 65534 }]]);
+  s.audio(65534, 1);
+  assert.equal(decoded.length, 2);
+  s.audio(65535, 2001);
+  assert.equal(decoded.length, 2);
+  s.audio(65534, 2);
+  assert.equal(decoded.length, 3);
+});
+
+test('recovery via listening resets relay audio and ignores the old stream', async (t) => {
+  const { sound, decoded } = await relaySound(t);
+  const s = start(t, { sound });
+  s.say('video_stream_status', { stream_id: 0, state: 'running' });
+  s.audio(65535, 2000);
+  assert.equal(decoded.length, 1);
+  s.log();
+  s.desktop.listening = false;
+  s.desktop.listening = true;
+  assert.deepEqual(s.log().filter(([type]) => type === 'start_audio_stream'), [['start_audio_stream', { stream_id: 65534 }]]);
+  s.audio(65534, 1);
+  assert.equal(decoded.length, 2);
+  s.audio(65535, 2001);
+  assert.equal(decoded.length, 2);
+  s.audio(65534, 2);
+  assert.equal(decoded.length, 3);
 });

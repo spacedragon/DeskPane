@@ -520,6 +520,9 @@ export class Desktop {
     if (this.#audioRestartPending && this.video?.state !== 'running') return;
     this.#audioRestartPending = false;
     this.#audioRequested = true;
+    // The new stream restarts its sequence; the callback above already
+    // filters packets from the previous stream ID.
+    this.#sound?.resetStream?.();
     this.#send('start_audio_stream', { stream_id: --this.#audioStream });
   }
 
