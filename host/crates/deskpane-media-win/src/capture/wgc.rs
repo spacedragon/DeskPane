@@ -110,6 +110,7 @@ impl CursorRefreshWatch {
         self.deadline = None;
     }
 
+    #[cfg(test)]
     pub(crate) fn is_armed(&self) -> bool {
         self.deadline.is_some()
     }
@@ -495,10 +496,6 @@ mod win_impl {
 
         pub fn arm_first_frame_deadline(&mut self) {
             self.cursor_refresh.arm(Instant::now());
-        }
-
-        pub fn awaiting_first_frame(&self) -> bool {
-            self.cursor_refresh.is_armed()
         }
 
         fn release_parent(&mut self) {

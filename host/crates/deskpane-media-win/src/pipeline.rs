@@ -1491,10 +1491,10 @@ fn sleep_cancellable(delay: std::time::Duration, stop: &AtomicBool) -> bool {
     false
 }
 
-/// Tracks single-window capture recovery across reopens until a usable frame
-/// is produced: applies capped exponential backoff, suppresses duplicate
-/// `WindowUnavailable` notices, and keeps the first-frame timeout armed on
-/// subsequent reopens after an empty-pool or refresh failure.
+/// Tracks single-window capture recovery across reopens until a fresh usable
+/// encoded frame is produced: applies capped exponential backoff, suppresses
+/// duplicate `WindowUnavailable` notices, and keeps the first-frame timeout
+/// armed on every fault-driven or refresh-pending reopen until valid output.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct WindowRecovery {
@@ -1505,13 +1505,13 @@ struct WindowRecovery {
 
 #[cfg(any(windows, test))]
 impl WindowRecovery {
-    fn record_failure(
-        &mut self,
-        reason: &str,
-        require_first_frame: bool,
-    ) -> (Option<String>, std::time::Duration) {
+    fn note_refresh_pending(&mut self) {
+        self.needs_first_frame_deadline = true;
+    }
+
+    fn record_failure(&mut self, reason: &str) -> (Option<String>, std::time::Duration) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.needs_first_frame_deadline |= require_first_frame;
+        self.needs_first_frame_deadline = true;
         let shift = self.consecutive_failures.saturating_sub(1).min(4);
         let delay = WINDOW_RETRY_BASE
             .saturating_mul(1u32 << shift)
@@ -1529,20 +1529,20 @@ impl WindowRecovery {
         &mut self,
         stream_id: u16,
         reason: &str,
-        require_first_frame: bool,
         stop: &AtomicBool,
+        sleep: impl FnOnce(std::time::Duration, &AtomicBool) -> bool,
         on_event: &mut F,
     ) -> bool
     where
         F: FnMut(StreamPipelineEvent) -> bool,
     {
-        let (notify, delay) = self.record_failure(reason, require_first_frame);
+        let (notify, delay) = self.record_failure(reason);
         if let Some(reason) = notify {
             if !on_event(StreamPipelineEvent::WindowUnavailable { stream_id, reason }) {
                 return false;
             }
         }
-        sleep_cancellable(delay, stop)
+        sleep(delay, stop)
     }
 
     fn note_usable_frame(&mut self) {
@@ -1554,6 +1554,409 @@ impl WindowRecovery {
     fn arm_first_frame_on_open(&self) -> bool {
         self.needs_first_frame_deadline
     }
+}
+
+#[cfg(any(windows, test))]
+struct WindowPipelineFrame<T> {
+    texture: T,
+    width: u32,
+    height: u32,
+    capture_ts_us: u64,
+    force_idr: bool,
+}
+
+#[cfg(any(windows, test))]
+trait WindowBackendOps {
+    type Texture;
+
+    fn dimensions(&self) -> (u32, u32);
+    fn arm_first_frame_deadline(&mut self);
+    fn set_cursor_mode(&mut self, mode: StreamCursorMode) -> Option<StreamCursorMode>;
+    fn acquire_frame(
+        &mut self,
+        timeout_ms: u32,
+    ) -> Result<Option<WindowPipelineFrame<Self::Texture>>, crate::capture::CaptureError>;
+    fn composite_rect(&self) -> deskpane_protocol::RemoteWindowRect;
+    fn now_capture_ts_us(&self) -> u64;
+}
+
+#[cfg(any(windows, test))]
+trait WindowEncodeOps<T> {
+    type Surface;
+
+    fn codec(&self) -> VideoCodec;
+    fn tier(&self) -> EncoderTier;
+    fn last_surface(&self) -> Option<Self::Surface>;
+    fn convert(&mut self, texture: &T) -> Result<Self::Surface, String>;
+    fn encode(
+        &mut self,
+        surface: &Self::Surface,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedVideoFrame>, String>;
+    fn drain_ready(&mut self) -> Result<Vec<EncodedVideoFrame>, String>;
+}
+
+#[cfg(any(windows, test))]
+trait WindowPipelineOps {
+    type Backend: WindowBackendOps;
+    type Encode: WindowEncodeOps<<Self::Backend as WindowBackendOps>::Texture>;
+
+    fn open_backend(
+        &mut self,
+        mode: StreamCursorMode,
+    ) -> Result<Self::Backend, crate::capture::CaptureError>;
+    fn open_encode(
+        &mut self,
+        backend: &Self::Backend,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self::Encode, deskpane_protocol::VideoEncoderDiagnostics), String>;
+    fn log_error(&mut self, stage: &str, err: &dyn std::fmt::Display);
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+    fn sleep_retry(&mut self, delay: std::time::Duration, stop: &AtomicBool) -> bool {
+        sleep_cancellable(delay, stop)
+    }
+    fn sleep_pacing(&mut self, delay: std::time::Duration) {
+        std::thread::sleep(delay);
+    }
+}
+
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn run_window_pipeline_loop<O, F>(
+    ops: &mut O,
+    capture: &WindowCapture,
+    stream_id: u16,
+    fps: u32,
+    initial_cursor_mode: StreamCursorMode,
+    draw_cursor: &AtomicBool,
+    stop: &AtomicBool,
+    force_idr: &AtomicBool,
+    on_event: &mut F,
+) where
+    O: WindowPipelineOps,
+    F: FnMut(StreamPipelineEvent) -> bool,
+{
+    use crate::capture::CaptureError;
+    use std::time::Duration;
+
+    let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+    let mut recovery = WindowRecovery::default();
+    let mut requested = initial_cursor_mode;
+    let mut cursor_mode = requested;
+
+    while !stop.load(Ordering::Acquire) {
+        // Bind before creating the frame pool. On retirement drop the pool,
+        // converter, cached surface and codec together, including delayed output.
+        let Some(generation) = capture.snapshot() else {
+            ops.sleep_pacing(Duration::from_millis(16));
+            continue;
+        };
+        let desired = requested_cursor(draw_cursor);
+        if desired != requested {
+            requested = desired;
+            cursor_mode = requested;
+        }
+        let mut backend = match open_window_capture(&mut cursor_mode, |mode| ops.open_backend(mode)) {
+            Ok(mut b) => {
+                if recovery.arm_first_frame_on_open() {
+                    b.arm_first_frame_deadline();
+                }
+                b
+            }
+            Err(CaptureError::WindowClosed(_)) => {
+                let _ = on_event(StreamPipelineEvent::WindowClosed {
+                    stream_id,
+                    reason: "deskpane:app_window_closed".into(),
+                });
+                break;
+            }
+            Err(err) => {
+                ops.log_error("backend_create", &err);
+                let reason = window_unavailable_reason(&err);
+                if !recovery.on_failure(
+                    stream_id,
+                    reason,
+                    stop,
+                    |delay, stop| ops.sleep_retry(delay, stop),
+                    on_event,
+                ) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let (mut cur_w, mut cur_h) = backend.dimensions();
+        let (mut encode_pipe, diag) = match ops.open_encode(&backend, cur_w, cur_h) {
+            Ok(ok) => ok,
+            Err(err) => {
+                // `open_encode` already logged the precise stage and raw error.
+                let _ = &err;
+                if !recovery.on_failure(
+                    stream_id,
+                    "deskpane:app_capture_failed",
+                    stop,
+                    |delay, stop| ops.sleep_retry(delay, stop),
+                    on_event,
+                ) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        if !on_event(StreamPipelineEvent::EncoderDiagnostics {
+            stream_id,
+            diagnostics: diag,
+        }) {
+            break;
+        }
+        let mut started = false;
+        let mut captured_frame = false;
+        let mut last_rect = None;
+        let mut next_due = ops.now();
+        let mut capture_clock = MonotonicCaptureClock::default();
+        let mut window_cursor = WindowCursor::new(cursor_mode);
+        let mut closed = false;
+        while generation.current() && !stop.load(Ordering::Acquire) {
+            let now = ops.now();
+            if now < next_due {
+                ops.sleep_pacing((next_due - now).min(Duration::from_millis(4)));
+                continue;
+            }
+            next_due = now + frame_interval;
+
+            let desired = requested_cursor(draw_cursor);
+            if desired != requested {
+                requested = desired;
+                let Some(effective) = backend.set_cursor_mode(desired) else {
+                    // Retry the requested mode through open_window_capture,
+                    // which also handles unsupported cursor suppression.
+                    cursor_mode = desired;
+                    if !recovery.on_failure(
+                        stream_id,
+                        "deskpane:app_capture_failed",
+                        stop,
+                        |delay, stop| ops.sleep_retry(delay, stop),
+                        on_event,
+                    ) {
+                        closed = true;
+                    }
+                    break;
+                };
+                if effective != cursor_mode {
+                    captured_frame = false;
+                    recovery.note_refresh_pending();
+                }
+                cursor_mode = effective;
+            }
+            let frame = match backend.acquire_frame(16) {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    // Drain any delayed encoder output even on a static screen,
+                    // and fulfill an explicit IDR request from the last converted surface
+                    // using the same QPC capture time base as moving frames.
+                    let last_nv12 = encode_pipe.last_surface();
+                    let static_ts_us = backend.now_capture_ts_us();
+                    let pending = drain_window_idle_step(
+                        &mut encode_pipe,
+                        force_idr,
+                        last_nv12.as_ref(),
+                        |enc, surface| {
+                            let ts = capture_clock.next(static_ts_us);
+                            window_cursor.submit_surface(ts);
+                            enc.encode(surface, ts, true)
+                        },
+                        |enc| enc.drain_ready(),
+                    );
+                    match pending {
+                        Ok(frames) => {
+                            if captured_frame && !frames.is_empty() {
+                                recovery.note_usable_frame();
+                            }
+                            for encoded in frames {
+                                let mode = window_cursor.output(encoded.capture_ts_us);
+                                if !on_event(StreamPipelineEvent::CursorFrame(
+                                    encoded,
+                                    generation.clone(),
+                                    mode,
+                                )) {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if closed {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            ops.log_error("idle_drain", &err);
+                            if !recovery.on_failure(
+                                stream_id,
+                                "deskpane:app_capture_failed",
+                                stop,
+                                |delay, stop| ops.sleep_retry(delay, stop),
+                                on_event,
+                            ) {
+                                closed = true;
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Err(CaptureError::WindowClosed(_)) => {
+                    let _ = on_event(StreamPipelineEvent::WindowClosed {
+                        stream_id,
+                        reason: "deskpane:app_window_closed".into(),
+                    });
+                    closed = true;
+                    break;
+                }
+                Err(err) => {
+                    ops.log_error("acquire_frame", &err);
+                    let reason = window_unavailable_reason(&err);
+                    if !recovery.on_failure(
+                        stream_id,
+                        reason,
+                        stop,
+                        |delay, stop| ops.sleep_retry(delay, stop),
+                        on_event,
+                    ) {
+                        closed = true;
+                    }
+                    break;
+                }
+            };
+
+            if !generation.current() {
+                break;
+            }
+            let rect = backend.composite_rect();
+            if Some(rect) != last_rect {
+                last_rect = Some(rect);
+                if !on_event(StreamPipelineEvent::CompositeRect { stream_id, rect }) {
+                    closed = true;
+                    break;
+                }
+            }
+
+            if (frame.width, frame.height) != (cur_w, cur_h) {
+                cur_w = frame.width;
+                cur_h = frame.height;
+                match ops.open_encode(&backend, cur_w, cur_h) {
+                    Ok((next_pipe, next_diag)) => {
+                        encode_pipe = next_pipe;
+                        force_idr.store(true, Ordering::Release);
+                        let _ = on_event(StreamPipelineEvent::EncoderDiagnostics {
+                            stream_id,
+                            diagnostics: next_diag,
+                        });
+                        started = false;
+                    }
+                    Err(err) => {
+                        // `open_encode` already logged the precise stage and raw error.
+                        let _ = &err;
+                        if !recovery.on_failure(
+                            stream_id,
+                            "deskpane:app_capture_failed",
+                            stop,
+                            |delay, stop| ops.sleep_retry(delay, stop),
+                            on_event,
+                        ) {
+                            closed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Announce the actual canvas once the first frame is known.
+            // A resize can retire this run, even for identical coded dimensions.
+            if !started {
+                window_cursor = WindowCursor::new(cursor_mode);
+                if !on_event(StreamPipelineEvent::Started {
+                    stream_id,
+                    codec: encode_pipe.codec(),
+                    tier: encode_pipe.tier(),
+                    width: cur_w,
+                    height: cur_h,
+                    fps,
+                    cursor_mode,
+                }) {
+                    closed = true;
+                    break;
+                }
+                if !generation.current() {
+                    break;
+                }
+                started = true;
+            }
+            let nv12 = match encode_pipe.convert(&frame.texture) {
+                Ok(tex) => tex,
+                Err(err) => {
+                    ops.log_error("nv12_convert", &err);
+                    if !recovery.on_failure(
+                        stream_id,
+                        "deskpane:app_capture_failed",
+                        stop,
+                        |delay, stop| ops.sleep_retry(delay, stop),
+                        on_event,
+                    ) {
+                        closed = true;
+                    }
+                    break;
+                }
+            };
+            let need_idr = frame.force_idr || force_idr.swap(false, Ordering::AcqRel);
+            let frame_ts_us = capture_clock.next(frame.capture_ts_us);
+            window_cursor.captured(frame_ts_us, cursor_mode);
+            match encode_pipe.encode(&nv12, frame_ts_us, need_idr) {
+                Ok(frames) => {
+                    captured_frame = true;
+                    if !frames.is_empty() {
+                        recovery.note_usable_frame();
+                    }
+                    for encoded in frames {
+                        let mode = window_cursor.output(encoded.capture_ts_us);
+                        if !on_event(StreamPipelineEvent::CursorFrame(
+                            encoded,
+                            generation.clone(),
+                            mode,
+                        )) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    ops.log_error("encode", &err);
+                    if !recovery.on_failure(
+                        stream_id,
+                        "deskpane:app_capture_failed",
+                        stop,
+                        |delay, stop| ops.sleep_retry(delay, stop),
+                        on_event,
+                    ) {
+                        closed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if closed {
+            break;
+        }
+    }
+
+    let _ = on_event(StreamPipelineEvent::Stopped { stream_id });
 }
 
 /// Wire reason for a single-window capture failure. Only genuinely distinct,
@@ -1624,6 +2027,174 @@ fn log_window_pipeline_error(stream_id: u16, hwnd: u64, pid: u32, stage: &str, e
     }
 }
 
+#[cfg(windows)]
+impl WindowBackendOps for crate::capture::wgc::WgcCaptureBackend {
+    type Texture = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+    fn dimensions(&self) -> (u32, u32) {
+        crate::capture::wgc::WgcCaptureBackend::dimensions(self)
+    }
+
+    fn arm_first_frame_deadline(&mut self) {
+        crate::capture::wgc::WgcCaptureBackend::arm_first_frame_deadline(self);
+    }
+
+    fn set_cursor_mode(&mut self, mode: StreamCursorMode) -> Option<StreamCursorMode> {
+        crate::capture::wgc::WgcCaptureBackend::set_cursor_mode(self, mode)
+    }
+
+    fn acquire_frame(
+        &mut self,
+        timeout_ms: u32,
+    ) -> Result<Option<WindowPipelineFrame<Self::Texture>>, crate::capture::CaptureError> {
+        use crate::capture::CaptureBackend;
+        CaptureBackend::acquire_frame(self, timeout_ms).map(|opt| {
+            opt.map(|frame| WindowPipelineFrame {
+                texture: frame.texture,
+                width: frame.width,
+                height: frame.height,
+                capture_ts_us: frame.capture_ts_us,
+                force_idr: frame.force_idr,
+            })
+        })
+    }
+
+    fn composite_rect(&self) -> deskpane_protocol::RemoteWindowRect {
+        crate::capture::wgc::WgcCaptureBackend::composite_rect(self)
+    }
+
+    fn now_capture_ts_us(&self) -> u64 {
+        crate::capture::wgc::WgcCaptureBackend::now_capture_ts_us(self)
+    }
+}
+
+#[cfg(windows)]
+struct WindowsWindowEncode {
+    converter: crate::color::d3d11_nv12::D3d11Nv12Converter,
+    encoder: Box<dyn crate::encode::HardwareVideoEncoder>,
+}
+
+#[cfg(windows)]
+impl WindowEncodeOps<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> for WindowsWindowEncode {
+    type Surface = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+    fn codec(&self) -> VideoCodec {
+        self.encoder.codec()
+    }
+
+    fn tier(&self) -> EncoderTier {
+        self.encoder.tier()
+    }
+
+    fn last_surface(&self) -> Option<Self::Surface> {
+        self.converter.last_output_texture().cloned()
+    }
+
+    fn convert(
+        &mut self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Result<Self::Surface, String> {
+        self.converter.convert(texture, None)
+    }
+
+    fn encode(
+        &mut self,
+        surface: &Self::Surface,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedVideoFrame>, String> {
+        self.encoder
+            .encode_nv12(surface, capture_ts_us, force_idr)
+            .map_err(|err| err.to_string())
+    }
+
+    fn drain_ready(&mut self) -> Result<Vec<EncodedVideoFrame>, String> {
+        self.encoder.drain_ready().map_err(|err| err.to_string())
+    }
+}
+
+#[cfg(windows)]
+struct WindowsWindowOps<'a> {
+    config: &'a StreamPipelineConfig,
+    hwnd: u64,
+    pid: u32,
+    include_popups: bool,
+    fps: u32,
+}
+
+#[cfg(windows)]
+impl WindowPipelineOps for WindowsWindowOps<'_> {
+    type Backend = crate::capture::wgc::WgcCaptureBackend;
+    type Encode = WindowsWindowEncode;
+
+    fn open_backend(
+        &mut self,
+        mode: StreamCursorMode,
+    ) -> Result<Self::Backend, crate::capture::CaptureError> {
+        crate::capture::wgc::WgcCaptureBackend::new(
+            self.config.stream_id,
+            self.hwnd,
+            self.pid,
+            self.include_popups,
+            mode,
+        )
+    }
+
+    fn open_encode(
+        &mut self,
+        backend: &Self::Backend,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self::Encode, deskpane_protocol::VideoEncoderDiagnostics), String> {
+        use crate::{
+            color::d3d11_nv12::D3d11Nv12Converter,
+            encode::{create_encoder_with_diagnostics, policy},
+        };
+        let initial_bps = |tier: EncoderTier| {
+            self.config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
+                quality::initial_target(ctrl.target_bps.load(Ordering::Acquire), tier)
+            })
+        };
+        let converter = match D3d11Nv12Converter::new(
+            backend.device(),
+            backend.context(),
+            width,
+            height,
+            self.config.color_matrix,
+        ) {
+            Ok(conv) => conv,
+            Err(err) => {
+                self.log_error("nv12_converter_open", &err);
+                return Err(err);
+            }
+        };
+        let (encoder, diag) = match create_encoder_with_diagnostics(
+            backend.device(),
+            (width, height),
+            self.fps,
+            &self.config.codec_prefs,
+            self.config.recovery.is_some(),
+            self.config.color_matrix,
+            policy::PixelFormat::Nv12,
+            None,
+            initial_bps,
+        ) {
+            Ok(ok) => ok,
+            Err((err, _)) => {
+                // Keep the encoder diagnostics detail out of the wire
+                // reason; the raw error (with HRESULT) goes to host logs.
+                self.log_error("encoder_open", &err);
+                return Err(err.to_string());
+            }
+        };
+        Ok((WindowsWindowEncode { converter, encoder }, diag.to_wire()))
+    }
+
+    fn log_error(&mut self, stage: &str, err: &dyn std::fmt::Display) {
+        log_window_pipeline_error(self.config.stream_id, self.hwnd, self.pid, stage, err);
+    }
+}
+
 /// Isolated single-window WGC capture -> D3D11 NV12 -> hardware/MFT encoder pipeline.
 /// Never falls back to full-desktop DXGI capture on any error, minimize, or protection state.
 #[cfg(windows)]
@@ -1637,14 +2208,7 @@ fn run_windows_window_pipeline<F>(
 ) where
     F: FnMut(StreamPipelineEvent) -> bool,
 {
-    use std::time::{Duration, Instant};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-
-    use crate::{
-        capture::{wgc::WgcCaptureBackend, CaptureBackend, CaptureError},
-        color::d3d11_nv12::D3d11Nv12Converter,
-        encode::{create_encoder_with_diagnostics, policy},
-    };
 
     let Some(capture) = config.window_capture.as_ref() else {
         let _ = on_event(StreamPipelineEvent::Error {
@@ -1657,350 +2221,24 @@ fn run_windows_window_pipeline<F>(
     let com_initialized = com_hr.is_ok();
     let stream_id = config.stream_id;
     let fps = config.max_fps.clamp(15, 120);
-    let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
-    let mut recovery = WindowRecovery::default();
-    let mut requested = config.cursor_mode;
-    let mut cursor_mode = requested;
-
-    while !stop.load(Ordering::Acquire) {
-        // Bind before creating the frame pool. On retirement drop the pool,
-        // converter, cached surface and codec together, including delayed output.
-        let Some(generation) = capture.snapshot() else {
-            std::thread::sleep(Duration::from_millis(16));
-            continue;
-        };
-        let desired = requested_cursor(draw_cursor);
-        if desired != requested {
-            requested = desired;
-            cursor_mode = requested;
-        }
-        let mut backend = match open_window_capture(&mut cursor_mode, |mode| {
-            WgcCaptureBackend::new(stream_id, hwnd, pid, include_popups, mode)
-        }) {
-            Ok(mut b) => {
-                if recovery.arm_first_frame_on_open() {
-                    b.arm_first_frame_deadline();
-                }
-                b
-            }
-            Err(CaptureError::WindowClosed(_)) => {
-                let _ = on_event(StreamPipelineEvent::WindowClosed {
-                    stream_id,
-                    reason: "deskpane:app_window_closed".into(),
-                });
-                break;
-            }
-            Err(err) => {
-                log_window_pipeline_error(stream_id, hwnd, pid, "backend_create", &err);
-                let reason = window_unavailable_reason(&err);
-                if !recovery.on_failure(stream_id, reason, false, &stop, on_event) {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        let (mut cur_w, mut cur_h) = backend.dimensions();
-        let initial_bps = |tier: EncoderTier| {
-            config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
-                quality::initial_target(ctrl.target_bps.load(Ordering::Acquire), tier)
-            })
-        };
-
-        let open_encode = |backend: &WgcCaptureBackend, w: u32, h: u32| {
-            let conv = match D3d11Nv12Converter::new(
-                backend.device(),
-                backend.context(),
-                w,
-                h,
-                config.color_matrix,
-            ) {
-                Ok(conv) => conv,
-                Err(err) => {
-                    log_window_pipeline_error(stream_id, hwnd, pid, "nv12_converter_open", &err);
-                    return Err(err.to_string());
-                }
-            };
-            let (enc, diag) = match create_encoder_with_diagnostics(
-                backend.device(),
-                (w, h),
-                fps,
-                &config.codec_prefs,
-                config.recovery.is_some(),
-                config.color_matrix,
-                policy::PixelFormat::Nv12,
-                None,
-                initial_bps,
-            ) {
-                Ok(ok) => ok,
-                Err((err, _)) => {
-                    // Keep the encoder diagnostics detail out of the wire
-                    // reason; the raw error (with HRESULT) goes to host logs.
-                    log_window_pipeline_error(stream_id, hwnd, pid, "encoder_open", &err);
-                    return Err(err.to_string());
-                }
-            };
-            Ok::<_, String>((conv, enc, diag))
-        };
-
-        let (mut converter, mut encoder, diag) = match open_encode(&backend, cur_w, cur_h) {
-            Ok(ok) => ok,
-            Err(err) => {
-                // `open_encode` already logged the precise stage and raw error.
-                let _ = &err;
-                if !recovery.on_failure(
-                    stream_id,
-                    "deskpane:app_capture_failed",
-                    backend.awaiting_first_frame(),
-                    &stop,
-                    on_event,
-                ) {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        if !on_event(StreamPipelineEvent::EncoderDiagnostics {
-            stream_id,
-            diagnostics: diag.to_wire(),
-        }) {
-            break;
-        }
-        let mut started = false;
-        let mut captured_frame = false;
-        let mut last_rect = None;
-        let mut next_due = Instant::now();
-        let mut capture_clock = MonotonicCaptureClock::default();
-        let mut window_cursor = WindowCursor::new(cursor_mode);
-        let mut closed = false;
-        while generation.current() && !stop.load(Ordering::Acquire) {
-            let now = Instant::now();
-            if now < next_due {
-                std::thread::sleep((next_due - now).min(Duration::from_millis(4)));
-                continue;
-            }
-            next_due = now + frame_interval;
-
-            let desired = requested_cursor(draw_cursor);
-            if desired != requested {
-                requested = desired;
-                let Some(effective) = backend.set_cursor_mode(desired) else {
-                    // Retry the requested mode through open_window_capture,
-                    // which also handles unsupported cursor suppression.
-                    cursor_mode = desired;
-                    if !recovery.on_failure(
-                        stream_id,
-                        "deskpane:app_capture_failed",
-                        true,
-                        &stop,
-                        on_event,
-                    ) {
-                        closed = true;
-                    }
-                    break;
-                };
-                if effective != cursor_mode {
-                    captured_frame = false;
-                }
-                cursor_mode = effective;
-            }
-            let frame = match backend.acquire_frame(16) {
-                Ok(Some(f)) => f,
-                Ok(None) => {
-                    // Drain any delayed encoder output even on a static screen,
-                    // and fulfill an explicit IDR request from the last converted surface
-                    // using the same QPC capture time base as moving frames.
-                    let last_nv12 = converter.last_output_texture().cloned();
-                    let static_ts_us = backend.now_capture_ts_us();
-                    let pending = drain_window_idle_step(
-                        &mut encoder,
-                        &force_idr,
-                        last_nv12.as_ref(),
-                        |enc, surface| {
-                            let ts = capture_clock.next(static_ts_us);
-                            window_cursor.submit_surface(ts);
-                            enc.encode_nv12(surface, ts, true)
-                        },
-                        |enc| enc.drain_ready(),
-                    );
-                    match pending {
-                        Ok(frames) => {
-                            if captured_frame && !backend.awaiting_first_frame() && !frames.is_empty() {
-                                recovery.note_usable_frame();
-                            }
-                            for encoded in frames {
-                                let mode = window_cursor.output(encoded.capture_ts_us);
-                                if !on_event(StreamPipelineEvent::CursorFrame(encoded, generation.clone(), mode)) {
-                                    closed = true;
-                                    break;
-                                }
-                            }
-                            if closed {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            log_window_pipeline_error(stream_id, hwnd, pid, "idle_drain", &err);
-                            if !recovery.on_failure(
-                                stream_id,
-                                "deskpane:app_capture_failed",
-                                backend.awaiting_first_frame(),
-                                &stop,
-                                on_event,
-                            ) {
-                                closed = true;
-                            }
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                Err(CaptureError::WindowClosed(_)) => {
-                    let _ = on_event(StreamPipelineEvent::WindowClosed {
-                        stream_id,
-                        reason: "deskpane:app_window_closed".into(),
-                    });
-                    closed = true;
-                    break;
-                }
-                Err(err) => {
-                    log_window_pipeline_error(stream_id, hwnd, pid, "acquire_frame", &err);
-                    let reason = window_unavailable_reason(&err);
-                    if !recovery.on_failure(
-                        stream_id,
-                        reason,
-                        backend.awaiting_first_frame(),
-                        &stop,
-                        on_event,
-                    ) {
-                        closed = true;
-                    }
-                    break;
-                }
-            };
-
-            if !generation.current() {
-                break;
-            }
-            let rect = backend.composite_rect();
-            if Some(rect) != last_rect {
-                last_rect = Some(rect);
-                if !on_event(StreamPipelineEvent::CompositeRect { stream_id, rect }) {
-                    closed = true;
-                    break;
-                }
-            }
-
-            if (frame.width, frame.height) != (cur_w, cur_h) {
-                cur_w = frame.width;
-                cur_h = frame.height;
-                match open_encode(&backend, cur_w, cur_h) {
-                    Ok((next_conv, next_enc, next_diag)) => {
-                        converter = next_conv;
-                        encoder = next_enc;
-                        force_idr.store(true, Ordering::Release);
-                        let _ = on_event(StreamPipelineEvent::EncoderDiagnostics {
-                            stream_id,
-                            diagnostics: next_diag.to_wire(),
-                        });
-                        started = false;
-                    }
-                    Err(err) => {
-                        // `open_encode` already logged the precise stage and raw error.
-                        let _ = &err;
-                        if !recovery.on_failure(
-                            stream_id,
-                            "deskpane:app_capture_failed",
-                            backend.awaiting_first_frame(),
-                            &stop,
-                            on_event,
-                        ) {
-                            closed = true;
-                        }
-                        break;
-                    }
-                }
-            }
-
-            // Announce the actual canvas once the first frame is known.
-            // A resize can retire this run, even for identical coded dimensions.
-            if !started {
-                window_cursor = WindowCursor::new(cursor_mode);
-                if !on_event(StreamPipelineEvent::Started {
-                    stream_id,
-                    codec: encoder.codec(),
-                    tier: encoder.tier(),
-                    width: cur_w,
-                    height: cur_h,
-                    fps,
-                    cursor_mode,
-                }) {
-                    closed = true;
-                    break;
-                }
-                if !generation.current() {
-                    break;
-                }
-                started = true;
-            }
-            let nv12 = match converter.convert(&frame.texture, None) {
-                Ok(tex) => tex,
-                Err(err) => {
-                    log_window_pipeline_error(stream_id, hwnd, pid, "nv12_convert", &err);
-                    if !recovery.on_failure(
-                        stream_id,
-                        "deskpane:app_capture_failed",
-                        backend.awaiting_first_frame(),
-                        &stop,
-                        on_event,
-                    ) {
-                        closed = true;
-                    }
-                    break;
-                }
-            };
-            let need_idr = frame.force_idr || force_idr.swap(false, Ordering::AcqRel);
-            let frame_ts_us = capture_clock.next(frame.capture_ts_us);
-            window_cursor.captured(frame_ts_us, cursor_mode);
-            match encoder.encode_nv12(&nv12, frame_ts_us, need_idr) {
-                Ok(frames) => {
-                    captured_frame = true;
-                    if !frames.is_empty() {
-                        recovery.note_usable_frame();
-                    }
-                    for encoded in frames {
-                        let mode = window_cursor.output(encoded.capture_ts_us);
-                        if !on_event(StreamPipelineEvent::CursorFrame(encoded, generation.clone(), mode)) {
-                            closed = true;
-                            break;
-                        }
-                    }
-                    if closed {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    log_window_pipeline_error(stream_id, hwnd, pid, "encode", &err);
-                    if !recovery.on_failure(
-                        stream_id,
-                        "deskpane:app_capture_failed",
-                        backend.awaiting_first_frame(),
-                        &stop,
-                        on_event,
-                    ) {
-                        closed = true;
-                    }
-                    break;
-                }
-            }
-        }
-        if closed {
-            break;
-        }
-    }
-
-    let _ = on_event(StreamPipelineEvent::Stopped { stream_id });
+    let mut ops = WindowsWindowOps {
+        config: &config,
+        hwnd,
+        pid,
+        include_popups,
+        fps,
+    };
+    run_window_pipeline_loop(
+        &mut ops,
+        capture,
+        stream_id,
+        fps,
+        config.cursor_mode,
+        draw_cursor,
+        &stop,
+        &force_idr,
+        on_event,
+    );
     if com_initialized {
         unsafe { CoUninitialize() };
     }
@@ -2259,7 +2497,7 @@ fn repeated_window_read_failures_back_off_deduplicate_cancel_and_reset_on_recove
         open_window_capture(&mut mode, |_| Ok(())).unwrap();
         let err = CaptureError::Backend(format!("WGC TryGetNextFrame: {RO_E_CLOSED:#x}"));
         let reason = window_unavailable_reason(&err);
-        let (notify, delay) = recovery.record_failure(reason, false);
+        let (notify, delay) = recovery.record_failure(reason);
         if let Some(msg) = notify {
             notices.push(msg);
         }
@@ -2290,8 +2528,8 @@ fn repeated_window_read_failures_back_off_deduplicate_cancel_and_reset_on_recove
     let keep_going = recovery.on_failure(
         7,
         "deskpane:app_capture_failed",
-        false,
         &stop,
+        sleep_cancellable,
         &mut |ev| {
             events.push(ev);
             true
@@ -2308,7 +2546,7 @@ fn repeated_window_read_failures_back_off_deduplicate_cancel_and_reset_on_recove
     // Only a usable frame resets backoff and notification deduplication.
     recovery.note_usable_frame();
     assert!(!recovery.arm_first_frame_on_open());
-    let (notify, delay) = recovery.record_failure("deskpane:app_capture_failed", false);
+    let (notify, delay) = recovery.record_failure("deskpane:app_capture_failed");
     assert_eq!(notify.as_deref(), Some("deskpane:app_capture_failed"));
     assert_eq!(delay, WINDOW_RETRY_BASE);
 
@@ -2345,6 +2583,7 @@ fn cursor_refresh_timeout_rearms_first_frame_deadline_across_empty_reopens_until
     // idle IDR before the first replacement frame keeps the previous tag.
     mode = RemoteOnly;
     watch.arm(t0);
+    recovery.note_refresh_pending();
     assert_eq!(mode, RemoteOnly);
     let force_idr = Arc::new(AtomicBool::new(true));
     let idr_ts = drain_window_idle_step(
@@ -2366,16 +2605,18 @@ fn cursor_refresh_timeout_rearms_first_frame_deadline_across_empty_reopens_until
     let t_rev = t0 + Duration::from_secs(1);
     mode = LocalSynced;
     watch.arm(t_rev);
+    recovery.note_refresh_pending();
     assert_eq!(mode, LocalSynced);
     assert!(!watch.timed_out(t0 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT));
     mode = RemoteOnly;
     let t_sw = t_rev + Duration::from_millis(500);
     watch.arm(t_sw);
+    recovery.note_refresh_pending();
 
     // Empty pool #1 times out at its deadline -> arms recovery first-frame tracking.
     let t_to1 = t_sw + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT;
     assert!(watch.timed_out(t_to1));
-    let (notify1, delay1) = recovery.record_failure("deskpane:app_capture_failed", watch.is_armed());
+    let (notify1, delay1) = recovery.record_failure("deskpane:app_capture_failed");
     assert_eq!(notify1.as_deref(), Some("deskpane:app_capture_failed"));
     assert_eq!(delay1, WINDOW_RETRY_BASE);
     assert!(recovery.arm_first_frame_on_open());
@@ -2396,7 +2637,7 @@ fn cursor_refresh_timeout_rearms_first_frame_deadline_across_empty_reopens_until
     // instead of hanging blank forever, suppresses duplicate notice, backs off.
     let t_to2 = t_open1 + CURSOR_REFRESH_FIRST_FRAME_TIMEOUT;
     assert!(watch.timed_out(t_to2));
-    let (notify2, delay2) = recovery.record_failure("deskpane:app_capture_failed", watch.is_armed());
+    let (notify2, delay2) = recovery.record_failure("deskpane:app_capture_failed");
     assert_eq!(notify2, None);
     assert_eq!(delay2, WINDOW_RETRY_BASE * 2);
     assert!(recovery.arm_first_frame_on_open());
@@ -2417,6 +2658,559 @@ fn cursor_refresh_timeout_rearms_first_frame_deadline_across_empty_reopens_until
 
     // Subsequent long static idle never triggers a false timeout or rebuild.
     assert!(!watch.timed_out(t_open2 + Duration::from_secs(300)));
+}
+
+#[cfg(test)]
+mod window_pipeline_loop_tests {
+    use super::*;
+    use crate::capture::{wgc::CursorRefreshWatch, CaptureError};
+    use deskpane_protocol::{RemoteWindowRect, VideoEncoderDiagnostics};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FirstFrameFault {
+        Convert,
+        ResizeOpenEncode,
+        Encode,
+    }
+
+    struct SimClock {
+        now: Instant,
+    }
+
+    impl SimClock {
+        fn new() -> Rc<RefCell<Self>> {
+            Rc::new(RefCell::new(Self {
+                now: Instant::now(),
+            }))
+        }
+
+        fn now(&self) -> Instant {
+            self.now
+        }
+
+        fn advance(&mut self, dt: Duration) {
+            self.now += dt;
+        }
+    }
+
+    enum FakeAcquire {
+        Empty,
+        Frame { width: u32, height: u32, id: u32 },
+        Err(CaptureError),
+    }
+
+    struct FakeBackend {
+        clock: Rc<RefCell<SimClock>>,
+        mode: StreamCursorMode,
+        watch: CursorRefreshWatch,
+        armed_on_open: Rc<RefCell<Vec<bool>>>,
+        open_idx: usize,
+        acquires: VecDeque<FakeAcquire>,
+        ts_us: u64,
+        empty_ticks: u32,
+        static_idle_stop: Option<(u32, Arc<AtomicBool>)>,
+    }
+
+    impl WindowBackendOps for FakeBackend {
+        type Texture = u32;
+
+        fn dimensions(&self) -> (u32, u32) {
+            (640, 480)
+        }
+
+        fn arm_first_frame_deadline(&mut self) {
+            self.watch.arm(self.clock.borrow().now());
+            self.armed_on_open.borrow_mut()[self.open_idx] = true;
+        }
+
+        fn set_cursor_mode(&mut self, mode: StreamCursorMode) -> Option<StreamCursorMode> {
+            if mode == self.mode {
+                return Some(mode);
+            }
+            self.mode = mode;
+            self.watch.arm(self.clock.borrow().now());
+            Some(mode)
+        }
+
+        fn acquire_frame(
+            &mut self,
+            timeout_ms: u32,
+        ) -> Result<Option<WindowPipelineFrame<Self::Texture>>, CaptureError> {
+            let next = self.acquires.pop_front().unwrap_or(FakeAcquire::Empty);
+            match next {
+                FakeAcquire::Frame { width, height, id } => {
+                    // Matches WgcCaptureBackend::acquire_frame clearing cursor_refresh
+                    // right before returning Ok(Some(CapturedGpuFrame)).
+                    self.watch.clear();
+                    self.ts_us += 16_667;
+                    Ok(Some(WindowPipelineFrame {
+                        texture: id,
+                        width,
+                        height,
+                        capture_ts_us: self.ts_us,
+                        force_idr: false,
+                    }))
+                }
+                FakeAcquire::Empty => {
+                    self.clock
+                        .borrow_mut()
+                        .advance(Duration::from_millis(u64::from(timeout_ms)));
+                    if self.watch.timed_out(self.clock.borrow().now()) {
+                        return Err(CaptureError::Backend(
+                            "WGC cursor mode refresh timed out waiting for first frame".into(),
+                        ));
+                    }
+                    self.empty_ticks += 1;
+                    if let Some((limit, stop)) = &self.static_idle_stop {
+                        if self.empty_ticks >= *limit {
+                            stop.store(true, Ordering::Release);
+                        }
+                    }
+                    Ok(None)
+                }
+                FakeAcquire::Err(err) => Err(err),
+            }
+        }
+
+        fn composite_rect(&self) -> RemoteWindowRect {
+            RemoteWindowRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            }
+        }
+
+        fn now_capture_ts_us(&self) -> u64 {
+            self.ts_us + 1000
+        }
+    }
+
+    struct FakeEncode {
+        width: u32,
+        height: u32,
+        last_surface: Option<u32>,
+        fail_convert_id: Option<u32>,
+        fail_encode_id: Option<u32>,
+        buffer_first_encode: bool,
+        buffered: Vec<EncodedVideoFrame>,
+    }
+
+    impl FakeEncode {
+        fn make_frame(&self, ts_us: u64, is_idr: bool) -> EncodedVideoFrame {
+            EncodedVideoFrame {
+                recovery: crate::encode::Recovery::Normal,
+                codec: VideoCodec::H264,
+                is_idr,
+                capture_ts_us: ts_us,
+                width: self.width,
+                height: self.height,
+                annex_b: vec![0, 0, 0, 1, 0x65],
+            }
+        }
+    }
+
+    impl WindowEncodeOps<u32> for FakeEncode {
+        type Surface = u32;
+
+        fn codec(&self) -> VideoCodec {
+            VideoCodec::H264
+        }
+
+        fn tier(&self) -> EncoderTier {
+            EncoderTier::MediaFoundationSw
+        }
+
+        fn last_surface(&self) -> Option<Self::Surface> {
+            self.last_surface
+        }
+
+        fn convert(&mut self, texture: &u32) -> Result<Self::Surface, String> {
+            if self.fail_convert_id == Some(*texture) {
+                self.fail_convert_id = None;
+                return Err("injected nv12_convert failure".into());
+            }
+            self.last_surface = Some(*texture);
+            Ok(*texture)
+        }
+
+        fn encode(
+            &mut self,
+            surface: &Self::Surface,
+            capture_ts_us: u64,
+            force_idr: bool,
+        ) -> Result<Vec<EncodedVideoFrame>, String> {
+            if self.fail_encode_id == Some(*surface) {
+                self.fail_encode_id = None;
+                return Err("injected encode failure".into());
+            }
+            let frame = self.make_frame(capture_ts_us, force_idr);
+            if self.buffer_first_encode {
+                self.buffer_first_encode = false;
+                self.buffered.push(frame);
+                return Ok(Vec::new());
+            }
+            Ok(vec![frame])
+        }
+
+        fn drain_ready(&mut self) -> Result<Vec<EncodedVideoFrame>, String> {
+            Ok(std::mem::take(&mut self.buffered))
+        }
+    }
+
+    type FakeOpenSpec = Result<(VecDeque<FakeAcquire>, Option<(u32, Arc<AtomicBool>)>), CaptureError>;
+
+    struct FakeOps {
+        clock: Rc<RefCell<SimClock>>,
+        opens: VecDeque<FakeOpenSpec>,
+        open_modes: Vec<StreamCursorMode>,
+        armed_on_open: Rc<RefCell<Vec<bool>>>,
+        retry_delays: Vec<Duration>,
+        fail_convert_id_on_open: Option<(usize, u32)>,
+        fail_resize_open_encode_on_open: Option<usize>,
+        fail_encode_id_on_open: Option<(usize, u32)>,
+        buffer_first_encode_on_open: Option<usize>,
+        next_open_idx: usize,
+        encode_call_in_open: usize,
+    }
+
+    impl FakeOps {
+        fn fake_diag() -> VideoEncoderDiagnostics {
+            VideoEncoderDiagnostics {
+                backend: Some("fake".into()),
+                preference: "auto".into(),
+                pixel_format: "nv12".into(),
+                fallback_used: false,
+                recovery_retry_used: false,
+                last_failure: None,
+                attempts: Vec::new(),
+            }
+        }
+    }
+
+    impl WindowPipelineOps for FakeOps {
+        type Backend = FakeBackend;
+        type Encode = FakeEncode;
+
+        fn open_backend(&mut self, mode: StreamCursorMode) -> Result<Self::Backend, CaptureError> {
+            let open_idx = self.next_open_idx;
+            self.next_open_idx += 1;
+            self.encode_call_in_open = 0;
+            self.open_modes.push(mode);
+            self.armed_on_open.borrow_mut().push(false);
+            let (acquires, static_idle_stop) = self
+                .opens
+                .pop_front()
+                .expect("unexpected extra open_backend")?;
+            Ok(FakeBackend {
+                clock: self.clock.clone(),
+                mode,
+                watch: CursorRefreshWatch::default(),
+                armed_on_open: self.armed_on_open.clone(),
+                open_idx,
+                acquires,
+                ts_us: (open_idx as u64 + 1) * 1_000_000,
+                empty_ticks: 0,
+                static_idle_stop,
+            })
+        }
+
+        fn open_encode(
+            &mut self,
+            backend: &Self::Backend,
+            width: u32,
+            height: u32,
+        ) -> Result<(Self::Encode, VideoEncoderDiagnostics), String> {
+            let call = self.encode_call_in_open;
+            self.encode_call_in_open += 1;
+            if call > 0 && self.fail_resize_open_encode_on_open == Some(backend.open_idx) {
+                return Err("injected resize open_encode failure".into());
+            }
+            let fail_convert_id = self
+                .fail_convert_id_on_open
+                .and_then(|(idx, id)| (idx == backend.open_idx).then_some(id));
+            let fail_encode_id = self
+                .fail_encode_id_on_open
+                .and_then(|(idx, id)| (idx == backend.open_idx).then_some(id));
+            Ok((
+                FakeEncode {
+                    width,
+                    height,
+                    last_surface: None,
+                    fail_convert_id,
+                    fail_encode_id,
+                    buffer_first_encode: self.buffer_first_encode_on_open == Some(backend.open_idx),
+                    buffered: Vec::new(),
+                },
+                Self::fake_diag(),
+            ))
+        }
+
+        fn log_error(&mut self, _stage: &str, _err: &dyn std::fmt::Display) {}
+
+        fn now(&self) -> Instant {
+            self.clock.borrow().now()
+        }
+
+        fn sleep_retry(&mut self, delay: Duration, stop: &AtomicBool) -> bool {
+            self.retry_delays.push(delay);
+            self.clock.borrow_mut().advance(delay);
+            !stop.load(Ordering::Acquire)
+        }
+
+        fn sleep_pacing(&mut self, delay: Duration) {
+            self.clock.borrow_mut().advance(delay);
+        }
+    }
+
+    #[test]
+    fn window_pipeline_loop_rearms_deadline_after_first_frame_convert_resize_and_encode_failures() {
+        use StreamCursorMode::{LocalSynced, RemoteOnly};
+
+        for fault in [
+            FirstFrameFault::Convert,
+            FirstFrameFault::ResizeOpenEncode,
+            FirstFrameFault::Encode,
+        ] {
+            let clock = SimClock::new();
+            let capture = WindowCapture::default();
+            let draw_cursor = Arc::new(AtomicBool::new(false)); // LocalSynced
+            let stop = Arc::new(AtomicBool::new(false));
+            let force_idr = Arc::new(AtomicBool::new(false));
+
+            // Open #0 (no prior failures):
+            //   1. Healthy LocalSynced frame (640x480, id=1).
+            //   2. Switch cursor mode to RemoteOnly + request IDR on empty pool ->
+            //      old-texture IDR must keep LocalSynced tag and NOT count as recovery.
+            //   3. First post-switch GPU frame (id=2) arrives (clearing backend CursorRefreshWatch!)
+            //      and then fails in convert / resize open_encode / encode.
+            // Open #1 (same mode RemoteOnly): completely empty pool -> must arm deadline & time out!
+            // Open #2 (same mode RemoteOnly): second empty pool -> must arm deadline & time out!
+            // Open #3 (same mode RemoteOnly): delivers valid RemoteOnly frame (id=3), then sits
+            //   static for 4000 empty ticks (~64s virtual time) with zero false timeouts/reopens.
+            let post_switch_dims = if fault == FirstFrameFault::ResizeOpenEncode {
+                (800, 600)
+            } else {
+                (640, 480)
+            };
+            let open0 = VecDeque::from([
+                FakeAcquire::Frame {
+                    width: 640,
+                    height: 480,
+                    id: 1,
+                },
+                FakeAcquire::Empty, // idle IDR on old surface while replacement pool is empty
+                FakeAcquire::Frame {
+                    width: post_switch_dims.0,
+                    height: post_switch_dims.1,
+                    id: 2,
+                },
+            ]);
+            let open3 = VecDeque::from([FakeAcquire::Frame {
+                width: 640,
+                height: 480,
+                id: 3,
+            }]);
+
+            let mut ops = FakeOps {
+                clock,
+                opens: VecDeque::from([
+                    Ok((open0, None)),
+                    Ok((VecDeque::new(), None)),
+                    Ok((VecDeque::new(), None)),
+                    Ok((open3, Some((4_000, stop.clone())))),
+                ]),
+                open_modes: Vec::new(),
+                armed_on_open: Rc::new(RefCell::new(Vec::new())),
+                retry_delays: Vec::new(),
+                fail_convert_id_on_open: (fault == FirstFrameFault::Convert).then_some((0, 2)),
+                fail_resize_open_encode_on_open: (fault == FirstFrameFault::ResizeOpenEncode)
+                    .then_some(0),
+                fail_encode_id_on_open: (fault == FirstFrameFault::Encode).then_some((0, 2)),
+                buffer_first_encode_on_open: None,
+                next_open_idx: 0,
+                encode_call_in_open: 0,
+            };
+
+            let mut cursor_frames: Vec<(bool, Option<StreamCursorMode>)> = Vec::new();
+            let mut unavailable_reasons: Vec<String> = Vec::new();
+            let mut stopped = false;
+
+            run_window_pipeline_loop(
+                &mut ops,
+                &capture,
+                1,
+                60,
+                LocalSynced,
+                &draw_cursor,
+                &stop,
+                &force_idr,
+                &mut |event| {
+                    match event {
+                        StreamPipelineEvent::CursorFrame(frame, _, mode) => {
+                            cursor_frames.push((frame.is_idr, mode));
+                            if cursor_frames.len() == 1 {
+                                // Switch cursor mode and request an idle IDR before the first
+                                // replacement frame arrives.
+                                draw_cursor.store(true, Ordering::Release); // RemoteOnly
+                                force_idr.store(true, Ordering::Release);
+                            }
+                        }
+                        StreamPipelineEvent::WindowUnavailable { reason, .. } => {
+                            unavailable_reasons.push(reason);
+                        }
+                        StreamPipelineEvent::Stopped { .. } => {
+                            stopped = true;
+                        }
+                        _ => {}
+                    }
+                    true
+                },
+            );
+
+            assert!(stopped);
+            // Frame 1: initial LocalSynced.
+            // Frame 2: old-texture idle IDR while awaiting replacement pool -> stays LocalSynced!
+            // Frame 3: first fresh usable output after recovery -> RemoteOnly!
+            assert_eq!(
+                cursor_frames,
+                [(false, Some(LocalSynced)), (true, Some(LocalSynced)), (false, Some(RemoteOnly))]
+            );
+            // Same-mode reopens #1, #2, #3 must each have armed their first-frame deadline,
+            // while initial clean open #0 did not.
+            assert_eq!(ops.open_modes, [LocalSynced, RemoteOnly, RemoteOnly, RemoteOnly]);
+            assert_eq!(*ops.armed_on_open.borrow(), [false, true, true, true]);
+            // Duplicate WindowUnavailable notices must stay suppressed across all 3 failures.
+            assert_eq!(unavailable_reasons, ["deskpane:app_capture_failed"]);
+            assert_eq!(
+                ops.retry_delays,
+                [
+                    Duration::from_millis(180),
+                    Duration::from_millis(360),
+                    Duration::from_millis(720),
+                ]
+            );
+            // Remaining opens queue must be empty (no false reopen during the 64s static idle).
+            assert!(ops.opens.is_empty());
+        }
+    }
+
+    #[test]
+    fn window_pipeline_loop_backs_off_repeated_read_failures_buffered_recovery_and_window_close() {
+        use StreamCursorMode::LocalSynced;
+
+        let clock = SimClock::new();
+        let capture = WindowCapture::default();
+        let draw_cursor = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let force_idr = Arc::new(AtomicBool::new(false));
+
+        let mut opens = VecDeque::new();
+        // 6 repeated successful opens whose first frame read fails with RO_E_CLOSED.
+        for _ in 0..6 {
+            opens.push_back(Ok((
+                VecDeque::from([FakeAcquire::Err(CaptureError::Backend(
+                    "WGC TryGetNextFrame: 0x80000013".into(),
+                ))]),
+                None,
+            )));
+        }
+        // Open #6: frame arrives, encoder buffers it (returns empty), then idle_drain emits it
+        // on the next empty tick -> recovery resets ONLY after idle_drain emits output.
+        // Next tick fails with RO_E_CLOSED again -> must start fresh at 180ms + new notice!
+        opens.push_back(Ok((
+            VecDeque::from([
+                FakeAcquire::Frame {
+                    width: 640,
+                    height: 480,
+                    id: 10,
+                },
+                FakeAcquire::Empty,
+                FakeAcquire::Err(CaptureError::Backend(
+                    "WGC TryGetNextFrame: 0x80000013".into(),
+                )),
+            ]),
+            None,
+        )));
+        // Open #7: window closes immediately -> WindowClosed + Stopped with zero backoff!
+        opens.push_back(Ok((
+            VecDeque::from([FakeAcquire::Err(CaptureError::WindowClosed(
+                "WGC item closed by Windows".into(),
+            ))]),
+            None,
+        )));
+
+        let mut ops = FakeOps {
+            clock,
+            opens,
+            open_modes: Vec::new(),
+            armed_on_open: Rc::new(RefCell::new(Vec::new())),
+            retry_delays: Vec::new(),
+            fail_convert_id_on_open: None,
+            fail_resize_open_encode_on_open: None,
+            fail_encode_id_on_open: None,
+            buffer_first_encode_on_open: Some(6),
+            next_open_idx: 0,
+            encode_call_in_open: 0,
+        };
+
+        let mut unavailable = Vec::new();
+        let mut frames = 0usize;
+        let mut window_closed = false;
+        let mut stopped = false;
+
+        run_window_pipeline_loop(
+            &mut ops,
+            &capture,
+            2,
+            60,
+            LocalSynced,
+            &draw_cursor,
+            &stop,
+            &force_idr,
+            &mut |event| {
+                match event {
+                    StreamPipelineEvent::CursorFrame(..) => frames += 1,
+                    StreamPipelineEvent::WindowUnavailable { reason, .. } => {
+                        unavailable.push(reason);
+                    }
+                    StreamPipelineEvent::WindowClosed { .. } => window_closed = true,
+                    StreamPipelineEvent::Stopped { .. } => stopped = true,
+                    _ => {}
+                }
+                true
+            },
+        );
+
+        assert_eq!(frames, 1);
+        assert!(window_closed);
+        assert!(stopped);
+        // One deduplicated notice across the 6 consecutive failures, then one fresh notice
+        // after buffered recovery succeeded; WindowClosed emits no WindowUnavailable.
+        assert_eq!(
+            unavailable,
+            ["deskpane:app_capture_failed", "deskpane:app_capture_failed"]
+        );
+        // 6 escalating delays capped at 2s, then reset back to 180ms after recovery;
+        // WindowClosed adds no delay.
+        assert_eq!(
+            ops.retry_delays,
+            [
+                Duration::from_millis(180),
+                Duration::from_millis(360),
+                Duration::from_millis(720),
+                Duration::from_millis(1440),
+                WINDOW_RETRY_MAX,
+                WINDOW_RETRY_MAX,
+                Duration::from_millis(180),
+            ]
+        );
+        assert!(ops.opens.is_empty());
+    }
 }
 
 #[cfg(test)]
