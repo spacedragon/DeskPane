@@ -55,7 +55,7 @@ use super::backend::{
 };
 use super::geometry::{
     compute_compensated_resize_rect, BoundsRect, PendingMoveTracker, PendingSizeCorrection,
-    PerWindowGeometryRunner, ProbeBudgetTracker, ResizeContext,
+    PerWindowGeometryRunner, ProbeBudgetTracker, ResizeContext, SubmitOutcome,
 };
 use super::ownership::{
     belongs_to_window_tree_with_foreground, evaluate_audio_isolation, foreground_belongs_to_tree,
@@ -215,18 +215,18 @@ struct GeometryState {
 }
 
 impl GeometryState {
-    fn try_consume_owned_probe_budgets(
+    fn check_owned_probe_targets(
         &mut self,
         window_id: &str,
         submitter: Option<&str>,
-    ) -> bool {
+    ) -> Option<(Option<u64>, Option<u64>)> {
         let mv_seq = self.deferred_moves.get(window_id).map(|&(s, ..)| s);
         let rs_seq = self
             .pending_size_corrections
             .get(window_id)
             .map(|e| e.request_seq);
         if mv_seq.is_none() && rs_seq.is_none() {
-            return false;
+            return None;
         }
         let owns_mv = mv_seq.is_some()
             && submitter.is_none_or(|s| {
@@ -238,33 +238,156 @@ impl GeometryState {
             });
         if !owns_mv && !owns_rs {
             // Another stream owns the pending geometry; do not spend its probe budget.
+            return None;
+        }
+        let owned_mv = if let Some(seq) = mv_seq.filter(|_| owns_mv) {
+            if self.probe_budgets.has_move_budget(window_id, seq) {
+                Some(seq)
+            } else {
+                self.cancel_move_state(window_id);
+                None
+            }
+        } else {
+            None
+        };
+        let owned_rs = if let Some(seq) = rs_seq.filter(|_| owns_rs) {
+            if self.probe_budgets.has_resize_budget(window_id, seq) {
+                Some(seq)
+            } else {
+                self.cancel_resize_state(window_id);
+                None
+            }
+        } else {
+            None
+        };
+        (owned_mv.is_some() || owned_rs.is_some()).then_some((owned_mv, owned_rs))
+    }
+
+    /// Charges unresponsive probe budgets strictly for the exact `(op, seq)`
+    /// entries checked before probing, never touching newer sequences or
+    /// another stream's operations.
+    fn record_unresponsive_probe(
+        &mut self,
+        window_id: &str,
+        submitter: Option<&str>,
+        probed_mv_seq: Option<u64>,
+        probed_rs_seq: Option<u64>,
+    ) {
+        if let Some(seq) = probed_mv_seq {
+            let still_owned = self.deferred_moves.get(window_id).is_some_and(|&(s, ..)| s == seq)
+                && submitter.is_none_or(|s| {
+                    self.move_submitters.get(window_id).map(String::as_str) == Some(s)
+                });
+            if still_owned && !self.probe_budgets.consume_move(window_id, seq) {
+                self.cancel_move_state(window_id);
+            }
+        }
+        if let Some(seq) = probed_rs_seq {
+            let still_owned = self
+                .pending_size_corrections
+                .get(window_id)
+                .is_some_and(|e| e.request_seq == seq)
+                && submitter.is_none_or(|s| {
+                    self.resize_submitters.get(window_id).map(String::as_str) == Some(s)
+                });
+            if still_owned && !self.probe_budgets.consume_resize(window_id, seq) {
+                self.cancel_resize_state(window_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn try_consume_owned_probe_budgets(
+        &mut self,
+        window_id: &str,
+        submitter: Option<&str>,
+    ) -> bool {
+        let Some((mv_seq, rs_seq)) = self.check_owned_probe_targets(window_id, submitter) else {
+            return false;
+        };
+        self.record_unresponsive_probe(window_id, submitter, mv_seq, rs_seq);
+        true
+    }
+
+    fn completed_move_seq(&self, window_id: &str) -> u64 {
+        self.move_completed_seqs
+            .get(window_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn cancel_move_if_seq(&mut self, window_id: &str, seq: u64) -> bool {
+        if self.current_move_seq(window_id) == seq {
+            self.cancel_move_state(window_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_resize_if_seq(&mut self, window_id: &str, seq: u64) -> bool {
+        if self.current_resize_seq(window_id) == seq {
+            self.cancel_resize_state(window_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions an unsettled move whose worker failed or timed out into a
+    /// bounded `deferred_moves` retry so `pending_moves` never strands future
+    /// resizes permanently. Never touches a newer request sequence.
+    fn requeue_move_on_failure(
+        &mut self,
+        window_id: &str,
+        seq: u64,
+        x: i32,
+        y: i32,
+        max_retries: u8,
+    ) -> bool {
+        if self.current_move_seq(window_id) != seq || self.completed_move_seq(window_id) >= seq {
             return false;
         }
-        let mv_ok = if let Some(seq) = mv_seq.filter(|_| owns_mv) {
-            if self.probe_budgets.consume_move(window_id, seq) {
-                true
-            } else {
-                // Expire ONLY the owned matching move atomically by bumping its seq
-                // under the same lock so a fresh submission arriving concurrently is
-                // never cancelled (workers check seq before calling SetWindowPos).
-                self.cancel_move_state(window_id);
-                false
-            }
+        if max_retries == 0 {
+            self.cancel_move_state(window_id);
+            return false;
+        }
+        if !self.deferred_moves.contains_key(window_id) {
+            self.deferred_moves
+                .insert(window_id.to_string(), (seq, x, y, max_retries));
+            self.probe_budgets.reset_move(window_id, seq);
+        }
+        true
+    }
+
+    /// Transitions an uncompleted resize whose worker failed or timed out into
+    /// bounded `deferred_apply` recovery so it never waits forever on a
+    /// completion that cannot arrive. Never touches a newer request sequence.
+    fn requeue_resize_on_failure(
+        &mut self,
+        window_id: &str,
+        seq: u64,
+        fallback_retries: u8,
+    ) -> bool {
+        if self.current_resize_seq(window_id) != seq || self.completed_resize_seq(window_id) >= seq
+        {
+            return false;
+        }
+        if fallback_retries == 0 {
+            self.cancel_resize_state(window_id);
+            return false;
+        }
+        if let Some(entry) = self
+            .pending_size_corrections
+            .get_mut(window_id)
+            .filter(|e| e.request_seq == seq)
+        {
+            entry.deferred_apply = true;
+            entry.retries_left = entry.retries_left.min(fallback_retries);
+            true
         } else {
             false
-        };
-        let rs_ok = if let Some(seq) = rs_seq.filter(|_| owns_rs) {
-            if self.probe_budgets.consume_resize(window_id, seq) {
-                true
-            } else {
-                // Expire ONLY the owned matching resize atomically under the same lock.
-                self.cancel_resize_state(window_id);
-                false
-            }
-        } else {
-            false
-        };
-        mv_ok || rs_ok
+        }
     }
     fn bump_move_seq(&mut self, window_id: &str) -> u64 {
         let seq = self
@@ -380,14 +503,14 @@ impl WindowsRemoteAppBackend {
             self.clear_window_pending(window_id);
             return false;
         };
-        let proceed = self
+        let Some((probed_mv_seq, probed_rs_seq)) = self
             .geometry
             .lock()
             .unwrap()
-            .try_consume_owned_probe_budgets(window_id, submitter);
-        if !proceed {
+            .check_owned_probe_targets(window_id, submitter)
+        else {
             return false;
-        }
+        };
         if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err() {
             self.clear_window_pending(window_id);
             return false;
@@ -396,8 +519,19 @@ impl WindowsRemoteAppBackend {
         if unsafe { IsIconic(raw_hwnd) != 0 || IsZoomed(raw_hwnd) != 0 } {
             return false;
         }
-        // Probe responsiveness strictly OUTSIDE `handoff_mu`.
-        unsafe { is_window_responsive(raw_hwnd, 100) }
+        // Probe responsiveness strictly OUTSIDE `handoff_mu`. Healthy polls
+        // never burn the unresponsive-probe budget; only failed probes charge
+        // the exact matching `(op, seq)` checked before probing.
+        let responsive = unsafe { is_window_responsive(raw_hwnd, 100) };
+        if !responsive {
+            self.geometry.lock().unwrap().record_unresponsive_probe(
+                window_id,
+                submitter,
+                probed_mv_seq,
+                probed_rs_seq,
+            );
+        }
+        responsive
     }
 
     fn refresh_catalog(&self) -> Vec<CatalogTarget> {
@@ -907,16 +1041,28 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             // Execute synchronous SetWindowPos on the per-window bounded coalescing worker
             // so stalls never block other windows or handoff_mu, and superseded/handoff
             // operations skip the native write.
-            self.geometry_runner.submit_resize(
+            let submit_outcome = self.geometry_runner.submit_resize_checked(
                 window_id,
                 FOCUS_ACTIVATION_TIMEOUT,
                 move |job_epoch, cur_epoch| {
                     let target = hwnd_val as HWND;
-                    if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
-                        || verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err()
-                        || IsZoomed(target) != 0
-                    {
-                        geom.lock().unwrap().mark_resize_completed(&wid, seq);
+                    if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch {
+                        return;
+                    }
+                    if IsZoomed(target) != 0 {
+                        let mut g = geom.lock().unwrap();
+                        if cur_epoch.load(std::sync::atomic::Ordering::Acquire) == job_epoch {
+                            g.cancel_resize_if_seq(&wid, seq);
+                        }
+                        return;
+                    }
+                    if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err() {
+                        // Transient validation failure: keep bounded deferred_apply recovery
+                        // instead of marking a cancelled/failed write complete.
+                        let mut g = geom.lock().unwrap();
+                        if cur_epoch.load(std::sync::atomic::Ordering::Acquire) == job_epoch {
+                            g.requeue_resize_on_failure(&wid, seq, 2);
+                        }
                         return;
                     }
                     if let Some((fresh_raw, fresh_vis)) = read_window_rects(target) {
@@ -1025,6 +1171,12 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     }
                 },
             );
+            if submit_outcome != SubmitOutcome::Completed {
+                self.geometry
+                    .lock()
+                    .unwrap()
+                    .requeue_resize_on_failure(window_id, seq, 2);
+            }
         }
         self.inspect_window(window_id)
             .map(|i| i.info)
@@ -1108,11 +1260,10 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     (Some((seq, x, y, next_r)), false)
                 }
                 Some((seq, ..)) => {
-                    // Exhausted retries: invalidate queued move job and clear tracker entry.
-                    g.deferred_moves.remove(window_id);
-                    g.pending_moves.remove_seq(window_id, seq);
-                    g.bump_move_seq(window_id);
-                    (None, true)
+                    // Exhausted retries: invalidate queued move job, owner, budget,
+                    // and tracker entry atomically by sequence.
+                    let cancelled = g.cancel_move_if_seq(window_id, seq);
+                    (None, cancelled)
                 }
                 None => (None, false),
             }
@@ -1131,8 +1282,16 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                     let target = hwnd_val as HWND;
                     if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
                         || geom.lock().unwrap().current_move_seq(&wid) != mv_seq
-                        || verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err()
                     {
+                        return;
+                    }
+                    if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err() {
+                        if next_mv_retries == 0 {
+                            let mut g = geom.lock().unwrap();
+                            if cur_epoch.load(std::sync::atomic::Ordering::Acquire) == job_epoch {
+                                g.cancel_move_if_seq(&wid, mv_seq);
+                            }
+                        }
                         return;
                     }
                     let ok = SetWindowPos(
@@ -1156,14 +1315,23 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                             g.probe_budgets.remove_move(&wid);
                         }
                         g.mark_move_completed(&wid, mv_seq);
+                    } else if next_mv_retries == 0 {
+                        g.cancel_move_if_seq(&wid, mv_seq);
                     }
                 },
             );
-            if !completed {
-                if next_mv_retries == 0 {
-                    self.geometry.lock().unwrap().cancel_move_state(window_id);
+            if !completed && next_mv_retries == 0 {
+                let cancelled = self
+                    .geometry
+                    .lock()
+                    .unwrap()
+                    .cancel_move_if_seq(window_id, mv_seq);
+                if cancelled {
                     self.geometry_runner.cancel_move(window_id);
                 }
+                return None;
+            }
+            if !completed {
                 return None;
             }
         }
@@ -1378,8 +1546,14 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
             },
         );
         if !completed && next_retries == 0 {
-            self.geometry.lock().unwrap().cancel_resize_state(window_id);
-            self.geometry_runner.cancel_resize(window_id);
+            let cancelled = self
+                .geometry
+                .lock()
+                .unwrap()
+                .cancel_resize_if_seq(window_id, current_seq);
+            if cancelled {
+                self.geometry_runner.cancel_resize(window_id);
+            }
             return None;
         }
         self.inspect_window(window_id).map(|i| i.info)
@@ -1418,7 +1592,7 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
         let wid = window_id.to_string();
         let hwnd_val = hwnd as usize;
         // Execute synchronous SetWindowPos on the per-window bounded coalescing worker.
-        self.geometry_runner.submit_move(
+        let submit_outcome = self.geometry_runner.submit_move_checked(
             window_id,
             FOCUS_ACTIVATION_TIMEOUT,
             move |job_epoch, cur_epoch| unsafe {
@@ -1428,32 +1602,46 @@ impl RemoteAppBackend for WindowsRemoteAppBackend {
                 {
                     return;
                 }
-                if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_ok() {
-                    let ok = SetWindowPos(
-                        target,
-                        null_mut(),
-                        x,
-                        y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                if verify_live_hwnd(hwnd, expected_pid, expected_ctime).is_err() {
+                    // Never strand `pending_moves` when pre-write validation fails:
+                    // transition into bounded retry so healthy polls either recover
+                    // the move or expire it and unblock subsequent resizes.
                     let mut g = geom.lock().unwrap();
-                    if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
-                        || g.current_move_seq(&wid) != seq
-                    {
-                        return;
+                    if cur_epoch.load(std::sync::atomic::Ordering::Acquire) == job_epoch {
+                        g.requeue_move_on_failure(&wid, seq, x, y, 2);
                     }
-                    if ok == 0 {
-                        // Preserve latest destination for bounded retry instead of dropping it;
-                        // a newer move supersedes this entry via `deferred_moves.remove`.
-                        g.deferred_moves.insert(wid.clone(), (seq, x, y, 2));
-                    } else {
-                        g.mark_move_completed(&wid, seq);
-                    }
+                    return;
+                }
+                let ok = SetWindowPos(
+                    target,
+                    null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let mut g = geom.lock().unwrap();
+                if cur_epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch
+                    || g.current_move_seq(&wid) != seq
+                {
+                    return;
+                }
+                if ok == 0 {
+                    // Preserve latest destination for bounded retry instead of dropping it;
+                    // a newer move supersedes this entry via `deferred_moves.remove`.
+                    g.requeue_move_on_failure(&wid, seq, x, y, 2);
+                } else {
+                    g.mark_move_completed(&wid, seq);
                 }
             },
         );
+        if submit_outcome != SubmitOutcome::Completed {
+            self.geometry
+                .lock()
+                .unwrap()
+                .requeue_move_on_failure(window_id, seq, x, y, 2);
+        }
         self.inspect_window(window_id)
             .map(|i| i.info)
             .ok_or_else(|| "deskpane:app_window_closed".into())
@@ -2717,5 +2905,99 @@ mod tests {
             }
             assert!(g.deferred_moves.contains_key(wid));
         }
+    }
+
+    #[test]
+    fn move_and_resize_failures_recover_without_stranding_or_stale_cancellation() {
+        let wid = "win:00001000:4100:1";
+        let mut g = GeometryState::default();
+
+        // 1. First move records pending_moves then fails pre-write validation or spawn:
+        //    must transition into bounded deferred_moves instead of stranding pending_moves.
+        let mv1 = g.bump_move_seq(wid);
+        g.move_submitters.insert(wid.into(), "stream-a".into());
+        g.probe_budgets.reset_move(wid, mv1);
+        g.pending_moves.record(wid, mv1, (2000, 100));
+        assert!(g.requeue_move_on_failure(wid, mv1, 2000, 100, 2));
+        assert!(g.deferred_moves.contains_key(wid));
+        assert!(!g.pending_moves.is_destination_settled(wid));
+
+        // Healthy polls (check without record_unresponsive_probe) must NOT burn budget.
+        for _ in 0..6 {
+            assert_eq!(
+                g.check_owned_probe_targets(wid, Some("stream-a")),
+                Some((Some(mv1), None))
+            );
+        }
+        assert!(g.probe_budgets.has_move_budget(wid, mv1));
+
+        // Retries exhausting clears pending_moves, owner, and budget so resize is unblocked.
+        assert!(g.cancel_move_if_seq(wid, mv1));
+        assert!(g.pending_moves.is_destination_settled(wid));
+        assert!(!g.deferred_moves.contains_key(wid));
+        assert!(!g.move_submitters.contains_key(wid));
+
+        // 2. Stale failure or stale unresponsive probe from mv2 cannot affect mv3.
+        let mv2 = g.bump_move_seq(wid);
+        g.move_submitters.insert(wid.into(), "stream-a".into());
+        g.probe_budgets.reset_move(wid, mv2);
+        g.pending_moves.record(wid, mv2, (2100, 120));
+        g.deferred_moves.insert(wid.into(), (mv2, 2100, 120, 2));
+        let stale_probe = g.check_owned_probe_targets(wid, Some("stream-a"));
+        assert_eq!(stale_probe, Some((Some(mv2), None)));
+
+        let mv3 = g.bump_move_seq(wid);
+        g.move_submitters.insert(wid.into(), "stream-b".into());
+        g.probe_budgets.reset_move(wid, mv3);
+        g.pending_moves.record(wid, mv3, (2200, 140));
+        g.deferred_moves.insert(wid.into(), (mv3, 2200, 140, 2));
+
+        assert!(!g.requeue_move_on_failure(wid, mv2, 2100, 120, 2));
+        assert!(!g.cancel_move_if_seq(wid, mv2));
+        g.record_unresponsive_probe(wid, Some("stream-a"), Some(mv2), None);
+        assert!(g.deferred_moves.get(wid).is_some_and(|&(s, x, y, _)| (s, x, y) == (mv3, 2200, 140)));
+        assert!(g.probe_budgets.has_move_budget(wid, mv3));
+
+        // 3. Resize submission/validation failure marks deferred_apply true with bounded retries;
+        //    stale resize failure cannot touch a newer resize sequence.
+        let rs1 = g.bump_resize_seq(wid);
+        g.resize_submitters.insert(wid.into(), "stream-b".into());
+        g.probe_budgets.reset_resize(wid, rs1);
+        g.pending_size_corrections.insert(
+            wid.into(),
+            PendingSizeCorrection {
+                request_seq: rs1,
+                desired_vis: (1600, 900),
+                effective_target: (1600, 900),
+                issued_outer: (1620, 910),
+                issued_insets: (10, 0, 20, 10),
+                deferred_apply: false,
+                retries_left: 3,
+                stable_polls_left: 2,
+            },
+        );
+        assert!(g.requeue_resize_on_failure(wid, rs1, 2));
+        let entry = g.pending_size_corrections.get(wid).unwrap();
+        assert!(entry.deferred_apply);
+        assert_eq!(entry.retries_left, 2);
+
+        let rs2 = g.bump_resize_seq(wid);
+        g.pending_size_corrections.insert(
+            wid.into(),
+            PendingSizeCorrection {
+                request_seq: rs2,
+                desired_vis: (1400, 800),
+                effective_target: (1400, 800),
+                issued_outer: (1420, 810),
+                issued_insets: (10, 0, 20, 10),
+                deferred_apply: false,
+                retries_left: 3,
+                stable_polls_left: 2,
+            },
+        );
+        assert!(!g.requeue_resize_on_failure(wid, rs1, 2));
+        assert!(!g.cancel_resize_if_seq(wid, rs1));
+        assert_eq!(g.pending_size_corrections.get(wid).unwrap().request_seq, rs2);
+        assert!(!g.pending_size_corrections.get(wid).unwrap().deferred_apply);
     }
 }

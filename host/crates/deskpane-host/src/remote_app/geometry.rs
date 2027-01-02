@@ -45,6 +45,14 @@ impl ProbeBudgetTracker {
             .insert(window_id.to_string(), (seq, DEFAULT_PROBE_BUDGET));
     }
 
+    pub fn has_move_budget(&self, window_id: &str, seq: u64) -> bool {
+        Self::has_budget(&self.moves, window_id, seq)
+    }
+
+    pub fn has_resize_budget(&self, window_id: &str, seq: u64) -> bool {
+        Self::has_budget(&self.resizes, window_id, seq)
+    }
+
     pub fn consume_move(&mut self, window_id: &str, seq: u64) -> bool {
         Self::consume(&mut self.moves, window_id, seq)
     }
@@ -64,6 +72,13 @@ impl ProbeBudgetTracker {
     pub fn remove_window(&mut self, window_id: &str) {
         self.moves.remove(window_id);
         self.resizes.remove(window_id);
+    }
+
+    fn has_budget(map: &HashMap<String, (u64, u8)>, window_id: &str, seq: u64) -> bool {
+        match map.get(window_id) {
+            Some((budget_seq, left)) if *budget_seq == seq => *left > 0,
+            _ => true,
+        }
     }
 
     fn consume(map: &mut HashMap<String, (u64, u8)>, window_id: &str, seq: u64) -> bool {
@@ -96,17 +111,27 @@ pub struct BoundsRect {
     pub bottom: i32,
 }
 
+/// Outcome returned by `PerWindowGeometryRunner::submit_*_checked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    Completed,
+    TimedOut,
+    SpawnFailed,
+}
+
 #[derive(Default)]
 struct SlotQueue {
-    /// Latest coalesced move and resize jobs (at most one of each waiting).
-    pending_move: Option<(u64, GeometryJob)>,
-    pending_resize: Option<(u64, GeometryJob)>,
+    /// Latest coalesced move and resize jobs (at most one of each waiting),
+    /// tagged with `(epoch, job_id, job)`.
+    pending_move: Option<(u64, u64, GeometryJob)>,
+    pending_resize: Option<(u64, u64, GeometryJob)>,
 }
 
 struct WindowGeometrySlot {
     busy: AtomicBool,
     move_epoch: AtomicU64,
     resize_epoch: AtomicU64,
+    next_job_id: AtomicU64,
     queue: Mutex<SlotQueue>,
 }
 
@@ -116,18 +141,19 @@ impl WindowGeometrySlot {
             busy: AtomicBool::new(false),
             move_epoch: AtomicU64::new(0),
             resize_epoch: AtomicU64::new(0),
+            next_job_id: AtomicU64::new(1),
             queue: Mutex::new(SlotQueue::default()),
         }
     }
 
     fn take_next(&self) -> Option<(bool, u64, GeometryJob)> {
         let mut q = self.queue.lock().unwrap();
-        if let Some((epoch, job)) = q.pending_move.take() {
+        if let Some((epoch, _job_id, job)) = q.pending_move.take() {
             Some((true, epoch, job))
         } else {
             q.pending_resize
                 .take()
-                .map(|(epoch, job)| (false, epoch, job))
+                .map(|(epoch, _job_id, job)| (false, epoch, job))
         }
     }
 }
@@ -206,6 +232,16 @@ impl PerWindowGeometryRunner {
         timeout: Duration,
         job: impl FnOnce(u64, &AtomicU64) + Send + 'static,
     ) -> bool {
+        self.submit_move_checked(window_id, timeout, job) == SubmitOutcome::Completed
+    }
+
+    /// Like `submit_move`, but distinguishes worker thread spawn failure from timeout.
+    pub fn submit_move_checked(
+        &self,
+        window_id: &str,
+        timeout: Duration,
+        job: impl FnOnce(u64, &AtomicU64) + Send + 'static,
+    ) -> SubmitOutcome {
         self.submit(window_id, true, timeout, job)
     }
 
@@ -218,6 +254,16 @@ impl PerWindowGeometryRunner {
         timeout: Duration,
         job: impl FnOnce(u64, &AtomicU64) + Send + 'static,
     ) -> bool {
+        self.submit_resize_checked(window_id, timeout, job) == SubmitOutcome::Completed
+    }
+
+    /// Like `submit_resize`, but distinguishes worker thread spawn failure from timeout.
+    pub fn submit_resize_checked(
+        &self,
+        window_id: &str,
+        timeout: Duration,
+        job: impl FnOnce(u64, &AtomicU64) + Send + 'static,
+    ) -> SubmitOutcome {
         self.submit(window_id, false, timeout, job)
     }
 
@@ -227,13 +273,14 @@ impl PerWindowGeometryRunner {
         is_move: bool,
         timeout: Duration,
         job: impl FnOnce(u64, &AtomicU64) + Send + 'static,
-    ) -> bool {
+    ) -> SubmitOutcome {
         let slot = self.slot_for(window_id);
         let epoch = if is_move {
             slot.move_epoch.load(Ordering::Acquire)
         } else {
             slot.resize_epoch.load(Ordering::Acquire)
         };
+        let job_id = slot.next_job_id.fetch_add(1, Ordering::AcqRel);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let wrapped: GeometryJob = Box::new(move |job_epoch, cur_epoch| {
             if cur_epoch.load(Ordering::Acquire) == job_epoch {
@@ -245,9 +292,9 @@ impl PerWindowGeometryRunner {
         {
             let mut q = slot.queue.lock().unwrap();
             if is_move {
-                q.pending_move = Some((epoch, wrapped));
+                q.pending_move = Some((epoch, job_id, wrapped));
             } else {
-                q.pending_resize = Some((epoch, wrapped));
+                q.pending_resize = Some((epoch, job_id, wrapped));
             }
         }
 
@@ -277,12 +324,32 @@ impl PerWindowGeometryRunner {
                 }
             });
             if spawned.is_err() {
+                // Only clear our own unstarted job; never touch a newer concurrent enqueue.
+                let mut q = slot.queue.lock().unwrap();
+                if is_move {
+                    if q.pending_move
+                        .as_ref()
+                        .is_some_and(|(_, id, _)| *id == job_id)
+                    {
+                        q.pending_move = None;
+                    }
+                } else if q
+                    .pending_resize
+                    .as_ref()
+                    .is_some_and(|(_, id, _)| *id == job_id)
+                {
+                    q.pending_resize = None;
+                }
                 slot.busy.store(false, Ordering::Release);
-                return false;
+                return SubmitOutcome::SpawnFailed;
             }
         }
 
-        done_rx.recv_timeout(timeout).is_ok()
+        if done_rx.recv_timeout(timeout).is_ok() {
+            SubmitOutcome::Completed
+        } else {
+            SubmitOutcome::TimedOut
+        }
     }
 }
 

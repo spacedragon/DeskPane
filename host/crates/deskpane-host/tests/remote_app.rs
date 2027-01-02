@@ -7197,6 +7197,379 @@ async fn split_active_streams_preserve_deferred_move_and_resize_across_both_poll
     }
 }
 
+#[tokio::test]
+async fn failed_first_move_with_poll_tick_recovers_and_unblocks_resize_across_split_and_revoke() {
+    use deskpane_host::remote_app::geometry::{
+        PendingMoveTracker, ProbeBudgetTracker,
+    };
+    use deskpane_host::remote_app::LaunchError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct RecoveryState {
+        pending_submitter: Option<String>,
+        move_owner: Option<String>,
+        resize_owner: Option<String>,
+        move_seq: u64,
+        move_completed_seq: u64,
+        resize_seq: u64,
+        pending_moves: PendingMoveTracker,
+        deferred_move: Option<(u64, i32, i32, u8)>,
+        pending_resize: Option<(u64, u32, u32, u8)>,
+        budgets: ProbeBudgetTracker,
+        applied_move: Option<(i32, i32)>,
+        applied_resize: Option<(u32, u32)>,
+    }
+
+    struct FaultInjectedBackend {
+        inner: MockRemoteAppBackend,
+        move_failures_left: AtomicUsize,
+        healthy_polls_seen: AtomicUsize,
+        state: Mutex<RecoveryState>,
+    }
+
+    impl RemoteAppBackend for FaultInjectedBackend {
+        fn supported(&self) -> bool {
+            self.inner.supported()
+        }
+        fn process_audio_supported(&self) -> bool {
+            self.inner.process_audio_supported()
+        }
+        fn list_catalog(&self) -> Result<Vec<RemoteAppEntry>, String> {
+            self.inner.list_catalog()
+        }
+        fn list_windows(&self) -> Result<Vec<deskpane_protocol::RemoteWindowInfo>, String> {
+            self.inner.list_windows()
+        }
+        fn launch_app(
+            &self,
+            app_id: &str,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, LaunchError> {
+            self.inner.launch_app(app_id)
+        }
+        fn inspect_window(
+            &self,
+            window_id: &str,
+        ) -> Option<deskpane_host::remote_app::WindowInspection> {
+            self.inner.inspect_window(window_id)
+        }
+        fn hit_test(
+            &self,
+            window_id: &str,
+            x: i32,
+            y: i32,
+        ) -> deskpane_host::remote_app::HitTestOutcome {
+            self.inner.hit_test(window_id, x, y)
+        }
+        fn focus_window(&self, window_id: &str, restore: bool) -> Result<(), String> {
+            self.inner.focus_window(window_id, restore)
+        }
+        fn set_geometry_submitter(&self, _window_id: &str, submitter: &str) {
+            self.state.lock().unwrap().pending_submitter = Some(submitter.to_string());
+        }
+        fn move_window(
+            &self,
+            window_id: &str,
+            x: i32,
+            y: i32,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            let mut st = self.state.lock().unwrap();
+            st.move_owner = st.pending_submitter.take();
+            st.move_seq += 1;
+            let seq = st.move_seq;
+            st.budgets.reset_move(window_id, seq);
+            st.pending_moves.record(window_id, seq, (x, y));
+            // Simulate transient worker pre-write validation / thread spawn failure:
+            // must transition into bounded `deferred_move` instead of stranding `pending_moves`.
+            if self.move_failures_left.load(Ordering::Acquire) > 0 {
+                self.move_failures_left.fetch_sub(1, Ordering::AcqRel);
+                st.deferred_move = Some((seq, x, y, 2));
+            } else {
+                st.deferred_move = None;
+                st.move_completed_seq = seq;
+                st.pending_moves.complete_up_to(window_id, seq);
+                st.applied_move = Some((x, y));
+            }
+            drop(st);
+            self.inner
+                .inspect_window(window_id)
+                .map(|i| i.info)
+                .ok_or_else(|| "deskpane:app_window_closed".into())
+        }
+        fn resize_window(
+            &self,
+            window_id: &str,
+            width: u32,
+            height: u32,
+        ) -> Result<deskpane_protocol::RemoteWindowInfo, String> {
+            let mut st = self.state.lock().unwrap();
+            st.resize_owner = st.pending_submitter.take();
+            st.resize_seq += 1;
+            let seq = st.resize_seq;
+            st.budgets.reset_resize(window_id, seq);
+            if !st.pending_moves.is_destination_settled(window_id) || st.deferred_move.is_some() {
+                st.pending_resize = Some((seq, width, height, 2));
+            } else {
+                st.pending_resize = None;
+                st.applied_resize = Some((width, height));
+            }
+            drop(st);
+            self.inner
+                .inspect_window(window_id)
+                .map(|i| i.info)
+                .ok_or_else(|| "deskpane:app_window_closed".into())
+        }
+        fn cancel_pending_geometry_for(&self, window_id: &str, submitter: &str) {
+            let mut st = self.state.lock().unwrap();
+            if st.move_owner.as_deref() == Some(submitter) {
+                if let Some((seq, ..)) = st.deferred_move.take() {
+                    st.pending_moves.remove_seq(window_id, seq);
+                }
+                st.move_seq += 1;
+                st.move_owner = None;
+                st.budgets.remove_move(window_id);
+            }
+            if st.resize_owner.as_deref() == Some(submitter) {
+                st.pending_resize = None;
+                st.resize_seq += 1;
+                st.resize_owner = None;
+                st.budgets.remove_resize(window_id);
+            }
+        }
+        fn has_pending_geometry(&self, _window_id: &str) -> bool {
+            let st = self.state.lock().unwrap();
+            st.deferred_move.is_some() || st.pending_resize.is_some()
+        }
+        fn prepare_pending_geometry_for(&self, window_id: &str, submitter: &str) -> bool {
+            let st = self.state.lock().unwrap();
+            let mv_ok = st
+                .deferred_move
+                .is_some_and(|(seq, ..)| st.budgets.has_move_budget(window_id, seq))
+                && st.move_owner.as_deref() == Some(submitter);
+            let rs_ok = st
+                .pending_resize
+                .is_some_and(|(seq, ..)| st.budgets.has_resize_budget(window_id, seq))
+                && st.resize_owner.as_deref() == Some(submitter);
+            if mv_ok || rs_ok {
+                // Healthy window: must NOT consume unresponsive probe budget.
+                self.healthy_polls_seen.fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        }
+        fn apply_pending_size_correction(
+            &self,
+            window_id: &str,
+        ) -> Option<deskpane_protocol::RemoteWindowInfo> {
+            let mut st = self.state.lock().unwrap();
+            if let Some((seq, x, y, retries)) = st.deferred_move.take() {
+                if self.move_failures_left.load(Ordering::Acquire) > 0 {
+                    self.move_failures_left.fetch_sub(1, Ordering::AcqRel);
+                    if retries > 0 {
+                        st.deferred_move = Some((seq, x, y, retries - 1));
+                    } else {
+                        st.pending_moves.remove_seq(window_id, seq);
+                        st.move_seq += 1;
+                        st.move_owner = None;
+                        st.budgets.remove_move(window_id);
+                    }
+                    return None;
+                }
+                st.move_completed_seq = seq;
+                st.pending_moves.complete_up_to(window_id, seq);
+                st.budgets.remove_move(window_id);
+                st.applied_move = Some((x, y));
+            }
+            if st.pending_moves.is_destination_settled(window_id) {
+                if let Some((_rs_seq, w, h, _)) = st.pending_resize.take() {
+                    st.budgets.remove_resize(window_id);
+                    st.applied_resize = Some((w, h));
+                }
+            }
+            drop(st);
+            self.inner.inspect_window(window_id).map(|i| i.info)
+        }
+        fn request_quit_window(&self, window_id: &str) -> Result<bool, String> {
+            self.inner.request_quit_window(window_id)
+        }
+    }
+
+    let wid = "win:00001000:4100:1";
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path().to_path_buf()).unwrap();
+    let mut state = HostState::default();
+    for (id, tok) in [("mac-a", "tok-a"), ("mac-b", "tok-b")] {
+        state.paired_clients.push(PairedClient {
+            kind: deskpane_protocol::code::Kind::App,
+            client_id: id.into(),
+            client_name: id.into(),
+            auth_token: tok.into(),
+            clipboard_enabled: true,
+            terminal_enabled: true,
+            file_transfer_enabled: true,
+            gamepad_enabled: true,
+            gamepad_revision: 0,
+            paired_at_unix: 1,
+        });
+    }
+    store.save_state(&state).unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    // Fail initial move + 1 retry, then recover on real `poll_tick`.
+    let backend = Arc::new(FaultInjectedBackend {
+        inner: MockRemoteAppBackend::with_sample_apps(),
+        move_failures_left: AtomicUsize::new(2),
+        healthy_polls_seen: AtomicUsize::new(0),
+        state: Mutex::new(RecoveryState::default()),
+    });
+    let mut rt = HostRuntime::new(store, state, desktop, None);
+    rt.remote_app_backend = backend.clone();
+    let rt = Arc::new(rt);
+
+    // Stream 1 sends a move that fails transiently.
+    let mut s1 = spawn_session(rt.clone());
+    write_message(
+        &mut s1,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: wid.into(),
+                },
+                stream_id: Some(1),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w1) = recv(&mut s1).await else {
+        panic!("expected Welcome for stream 1");
+    };
+    let sid1 = w1.remote_app.unwrap().stream_id;
+
+    // Stream 2 stays active on the same client for split ownership.
+    let mut s2 = spawn_session(rt.clone());
+    write_message(
+        &mut s2,
+        &app_hello(
+            "mac-a",
+            "tok-a",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: wid.into(),
+                },
+                stream_id: Some(2),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(w2) = recv(&mut s2).await else {
+        panic!("expected Welcome for stream 2");
+    };
+    let sid2 = w2.remote_app.unwrap().stream_id;
+
+    write_message(
+        &mut s1,
+        &WireMessage::v1(MessageBody::RemoteAppMove(RemoteAppMove {
+            stream_id: sid1,
+            x: 2000,
+            y: 100,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv(&mut s1).await;
+
+    write_message(
+        &mut s2,
+        &WireMessage::v1(MessageBody::RemoteAppResize(RemoteAppResize {
+            stream_id: sid2,
+            width: 1600,
+            height: 900,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv(&mut s2).await;
+
+    // Wait for real `session.rs` `poll_tick` loop (250ms cadence) to retry the move,
+    // recover, settle `pending_moves`, and apply stream 2's waiting resize!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let done = {
+            let st = backend.state.lock().unwrap();
+            st.applied_move == Some((2000, 100))
+                && st.applied_resize == Some((1600, 900))
+                && st.pending_moves.is_destination_settled(wid)
+        };
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    {
+        let st = backend.state.lock().unwrap();
+        assert_eq!(st.applied_move, Some((2000, 100)));
+        assert_eq!(st.applied_resize, Some((1600, 900)));
+        assert!(st.pending_moves.is_destination_settled(wid));
+    }
+    assert!(backend.healthy_polls_seen.load(Ordering::Acquire) >= 2);
+
+    // Queue another failing move on mac-a, then revoke via mac-b takeover:
+    // revoked owner's pending geometry must be cleared immediately.
+    backend.move_failures_left.store(4, Ordering::Release);
+    write_message(
+        &mut s1,
+        &WireMessage::v1(MessageBody::RemoteAppMove(RemoteAppMove {
+            stream_id: sid1,
+            x: 2400,
+            y: 200,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv(&mut s1).await;
+    assert!(backend.state.lock().unwrap().deferred_move.is_some());
+
+    let mut sb = spawn_session(rt.clone());
+    write_message(
+        &mut sb,
+        &app_hello(
+            "mac-b",
+            "tok-b",
+            SessionRequest::RemoteApp {
+                target: RemoteAppTarget::Attach {
+                    window_id: wid.into(),
+                },
+                stream_id: Some(3),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let _ = recv(&mut sb).await;
+    write_message(&mut sb, &WireMessage::v1(MessageBody::RemoteAppTakeover))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while backend.state.lock().unwrap().deferred_move.is_some()
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let st = backend.state.lock().unwrap();
+        assert!(st.deferred_move.is_none());
+        assert!(st.pending_moves.is_destination_settled(wid));
+    }
+
+    drop(s1);
+    drop(s2);
+    drop(sb);
+}
+
 #[test]
 fn deferred_resize_preserves_original_size_across_display_limits_and_retry_exhaustion_cancels_job() {
     use deskpane_host::remote_app::geometry::{
